@@ -1,3 +1,10 @@
+//! Application startup and orchestration for the binary.
+//!
+//! This layer owns the order in which identity storage, contact persistence,
+//! relay configuration, logging, the chat transport, and the terminal UI are
+//! initialized. It passes values between those layers without leaking their
+//! implementation details into the domain model.
+
 mod chat_session;
 
 use std::env;
@@ -21,12 +28,20 @@ use crate::{
 
 use chat_session::{ChatSession, ChatSessionStartup};
 
+/// Local identity produced by startup.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BootstrapData {
+    /// Canonical local peer identity exposed by the current MVP.
     pub peer_id: PeerId,
+    /// Whether this invocation created and persisted a new device identity.
     pub created: bool,
 }
 
+/// Loads an existing device secret or creates and persists a new one.
+///
+/// The returned [`BootstrapData`] describes the secret that the transport will
+/// use. New secret bytes stay wrapped in `Zeroizing` until they reach the key
+/// store; the Iroh key handed back to the caller is then owned by the session.
 fn bootstrap_identity<K: DeviceKeyStore + ?Sized>(
     keys: &mut K,
 ) -> Result<(BootstrapData, SecretKey)> {
@@ -53,10 +68,21 @@ fn bootstrap_identity<K: DeviceKeyStore + ?Sized>(
     ))
 }
 
+/// Bootstraps only the identity portion of startup.
+///
+/// Used by tests and callers that inspect first-run behavior without starting
+/// logging, storage repositories, or the TUI.
 pub fn bootstrap<K: DeviceKeyStore + ?Sized>(keys: &mut K) -> Result<BootstrapData> {
     Ok(bootstrap_identity(keys)?.0)
 }
 
+/// Runs the selected CLI command, and for the default command the full TUI
+/// application lifecycle.
+///
+/// Startup loads or creates the device identity, initializes secret-safe
+/// logging, reads contacts and relay configuration, starts the chat session,
+/// and then runs the TUI. Shutdown is attempted after the TUI returns; the TUI
+/// and transport results are both preserved so neither failure is discarded.
 pub async fn run(cli: Cli) -> Result<()> {
     match cli.command {
         None => {

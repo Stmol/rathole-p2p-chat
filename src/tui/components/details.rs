@@ -1,3 +1,9 @@
+//! Contact-session and relay-configuration detail panel.
+//!
+//! The panel renders configuration and local session observations only. It makes
+//! no reachability claim: relay rows show local enabled state, and contact rows
+//! show the selected path and recovery schedule that the session published.
+
 use std::time::Duration;
 
 use ratatui::{
@@ -21,9 +27,12 @@ use crate::tui::{
     theme::{UiTheme, panel_block_with_theme},
 };
 
+/// Text shown for a value the session has not observed yet.
 const UNAVAILABLE: &str = "unavailable";
+/// Text shown while a value is still being derived for the current session.
 const DETECTING: &str = "detecting";
 
+/// Renders the details panel for the active sidebar tab.
 pub fn render_details(
     frame: &mut Frame,
     area: Rect,

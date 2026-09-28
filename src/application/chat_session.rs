@@ -1,3 +1,11 @@
+//! Bridge between TUI effects, persisted contacts, relay configuration, and the
+//! live chat transport.
+//!
+//! [`ChatSession`] owns one background [`SessionRuntime`] task. The runtime
+//! serializes contact and relay persistence, transport rebuilds, and UI effects
+//! while forwarding incoming messages and connection observations back to the
+//! TUI as commands.
+
 use std::time::Instant;
 
 use anyhow::Result;
@@ -23,8 +31,15 @@ use crate::{
     tui::{ContactView, DeliveryState, RelayView, UiCommand, UiEffect},
 };
 
+/// Background owner of the application's chat transport and UI bridge.
+///
+/// Dropping this value does not synchronously tear down the transport; callers
+/// use [`ChatSession::shutdown`] so the runtime can close its endpoint and join
+/// its task explicitly.
 pub(crate) struct ChatSession {
+    /// One-shot signal used to request runtime shutdown.
     shutdown_tx: oneshot::Sender<()>,
+    /// Join handle of the task that owns the session runtime.
     join: JoinHandle<Result<()>>,
 }
 
@@ -151,26 +166,46 @@ impl ChatSession {
     }
 }
 
+/// Mutable event-loop state owned by the background chat-session task.
+///
+/// The runtime receives UI effects and transport events from asynchronous
+/// channels and emits synchronous UI commands. It is the only owner of the
+/// in-memory contact and relay snapshots used for persistence decisions, and it
+/// is the single place where a transport rebuild is applied or refused.
 struct SessionRuntime<R> {
     /// Device secret, retained so a transport rebuild keeps the same peer id.
     secret_key: SecretKey,
+    /// Live endpoint owner, replaced only by a successful rebuild.
     transport: ChatTransport,
+    /// Client view used for state-sensitive sends and contact checks.
     client: ChatClient,
+    /// Incoming messages accepted by the transport.
     incoming_rx: mpsc::Receiver<IncomingText>,
+    /// Runtime connection and recovery observations from peer sessions.
     connection_events_rx: mpsc::UnboundedReceiver<PeerConnectionEvent>,
+    /// Effects emitted by the TUI.
     effect_rx: mpsc::Receiver<UiEffect>,
+    /// Synchronous command channel consumed by the TUI loop.
     command_tx: std::sync::mpsc::Sender<UiCommand>,
+    /// Current persisted contact snapshot used for stale-event guards.
     contacts: Vec<Contact>,
     /// Local relay configuration, including disabled entries.
     relays: Vec<RelayServer>,
+    /// Contact persistence.
     repository: R,
+    /// Relay configuration persistence.
     relay_repository: Box<dyn RelayRepository + Send + Sync>,
     /// Transport configuration currently applied to the live endpoint.
     transport_config: ChatTransportConfig,
+    /// One-shot shutdown receiver for the runtime loop.
     shutdown_rx: oneshot::Receiver<()>,
 }
 
 impl<R: ContactRepository> SessionRuntime<R> {
+    /// Selects over shutdown, transport input, connection events, and UI effects.
+    ///
+    /// When the loop ends, transport shutdown is awaited before the result is
+    /// returned, so the application never leaves the endpoint owner detached.
     async fn run(mut self) -> Result<()> {
         logging::log_event("session", "session_runtime_started", LogFields::default());
         loop {
@@ -212,6 +247,10 @@ impl<R: ContactRepository> SessionRuntime<R> {
         result
     }
 
+    /// Forwards connection changes only for contacts still present locally.
+    ///
+    /// This guard stops a late event from resurrecting a removed contact in the
+    /// TUI after the allowlist and repository were already updated.
     fn handle_connection_event(&self, event: PeerConnectionEvent) {
         if !self
             .contacts

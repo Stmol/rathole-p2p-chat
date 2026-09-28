@@ -1,3 +1,16 @@
+//! Chat transport facade: protocol limits, transport policy, and the public
+//! client/handle types used by the application layer.
+//!
+//! The module owns one Iroh endpoint per process and one peer session per
+//! contact. Transport set and relay selection are fixed by Iroh at bind time, so
+//! a policy change rebuilds the endpoint with the same device secret; that keeps
+//! the peer ID and stored contacts valid while dropping live connections, which
+//! each session then re-establishes through its recovery schedule.
+//!
+//! Wire-protocol concerns live in `crate::protocol`; this module may not add
+//! fields to a frame, and never re-sends a message whose delivery outcome is
+//! unknown, because the v1 protocol has no receiver-side deduplication.
+
 mod delivery;
 mod framing;
 mod iroh_stream;
@@ -29,15 +42,32 @@ use crate::protocol::{MessageId, RejectionCode, ValidationError};
 
 use transport::TransportInner;
 
+/// Converts configured relay servers into the relay URLs Iroh accepts.
+///
+/// Unusable URLs are an error rather than a skipped entry: silently dropping a
+/// relay would change which servers the endpoint contacts.
+pub use transport::relay_urls_from_servers;
+
+/// ALPN identifier for the v1 chat protocol.
 pub const CHAT_ALPN: &[u8] = b"rathole/chat/1";
+/// Capacity of the queue carrying accepted inbound messages to the session.
 pub const INCOMING_QUEUE_CAPACITY: usize = 64;
+/// Capacity of the queue carrying admitted outbound messages to their streams.
 pub const OUTGOING_QUEUE_CAPACITY: usize = 64;
+/// Maximum number of concurrent inbound peer sessions.
+///
+/// A permit is held for the lifetime of the session, so this bounds how many
+/// remote peers can occupy the endpoint at once.
 pub const MAX_INBOUND_SESSIONS: usize = 64;
+/// Maximum number of concurrently handled inbound streams.
 pub const MAX_INBOUND_STREAM_HANDLERS: usize = 64;
 #[doc(hidden)]
 pub const MAX_INBOUND_HANDLERS: usize = MAX_INBOUND_SESSIONS;
+/// Maximum number of outbound dials allowed to be in flight at once.
 pub const MAX_OUTBOUND_DIALS: usize = 8;
+/// Budget for handling one inbound message stream end to end.
 pub const INBOUND_STREAM_TIMEOUT: Duration = Duration::from_secs(5);
+/// Environment variable that selects the startup transport mode.
 pub const PATH_MODE_ENV: &str = "RATHOLE_IROH_PATH_MODE";
 
 #[cfg(not(test))]
@@ -113,11 +143,19 @@ impl Default for DialRetryPolicy {
     }
 }
 
+/// Cheap, cloneable handle for application-side transport operations.
+///
+/// A clone shares the one endpoint and its peer sessions; it grants no
+/// authority beyond the allowlist checks performed on every send.
 #[derive(Clone)]
 pub struct ChatClient {
     inner: Arc<TransportInner>,
 }
 
+/// Owner of the Iroh endpoint and its inbound accept task.
+///
+/// Exactly one instance exists per process. Dropping it does not stop the
+/// accept task, so shutdown must go through [`ChatTransport::shutdown`].
 pub struct ChatTransport {
     inner: Arc<TransportInner>,
     accept_task: JoinHandle<()>,
@@ -128,9 +166,6 @@ pub struct ChatTransport {
 /// This is a local policy input, not a report of the path Iroh actually
 /// selected. Each mode maps to a concrete transport composition described by
 /// [`TransportPlan`].
-/// Converts configured relay servers into the relay URLs Iroh accepts.
-pub use transport::relay_urls_from_servers;
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum IrohPathMode {
     /// Relays plus direct IP paths. Iroh picks the best usable path and falls

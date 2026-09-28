@@ -1,3 +1,9 @@
+//! Terminal UI lifecycle, event loop, and component composition.
+//!
+//! The TUI owns presentation state and terminal resources. It sends `UiEffect`
+//! values to the application session and applies incoming `UiCommand` values
+//! through `TuiApp`; network and storage work never runs inside a renderer.
+
 mod action;
 mod app;
 mod components;
@@ -25,6 +31,11 @@ use ratatui::{Terminal, backend::CrosstermBackend};
 pub(crate) use app::{TuiApp, UiCommand, UiEffect};
 pub(crate) use model::{ContactView, DeliveryState, RelayView, TuiData};
 
+/// Runs the terminal UI until the application requests quit.
+///
+/// Enables raw mode and the alternate screen, runs the event loop, and restores
+/// terminal state on every exit path. `created` selects the first-run identity
+/// modal; the session bridge remains responsible for interpreting effects.
 pub(crate) fn run(
     data: TuiData,
     effect_tx: tokio::sync::mpsc::Sender<UiEffect>,
@@ -126,8 +137,10 @@ fn run_loop(
     Ok(())
 }
 
+/// Maximum number of queued application commands applied in one frame.
 const COMMAND_DRAIN_LIMIT: usize = 64;
 
+/// Applies a bounded batch of incoming commands before the next render.
 fn drain_commands(app: &mut TuiApp, command_rx: &std::sync::mpsc::Receiver<UiCommand>) {
     for _ in 0..COMMAND_DRAIN_LIMIT {
         match command_rx.try_recv() {

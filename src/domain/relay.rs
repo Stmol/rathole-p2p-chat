@@ -4,6 +4,10 @@
 //! network work. The network layer converts an enabled [`RelayServer`] entry into
 //! the relay URL type Iroh accepts, so relay configuration can be stored,
 //! displayed, and edited without depending on the runtime.
+//!
+//! Relay configuration is a local policy input, not a report of reachability:
+//! nothing here claims that a relay is online or that the endpoint currently uses
+//! it.
 
 use serde::{Deserialize, Serialize};
 

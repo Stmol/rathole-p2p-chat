@@ -1,3 +1,10 @@
+//! Central TUI state machine and the typed command/effect boundary.
+//!
+//! [`TuiApp`] owns the shared `TuiData`, focus, overlay state, drafts, scroll
+//! offsets, and the selected UI configuration. It is the only component that
+//! applies [`UiCommand`] values to shared data; renderers receive immutable
+//! props and leave work to the application layer as [`UiEffect`] values.
+
 use std::time::Instant;
 
 use crate::domain::{
@@ -27,9 +34,15 @@ use super::{
     },
 };
 
+/// Work the TUI asks the application or session layer to perform.
+///
+/// Effects are produced by state transitions and dispatched once by the outer
+/// event loop, so rendering itself stays free of side effects.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum UiEffect {
+    /// Persists a validated new contact before it appears in the list.
     PersistContact(PeerId),
+    /// Removes a contact from storage and the live allowlist.
     RemoveContact(PeerId),
     /// Requests an immediate reconnect attempt for one contact.
     RetryContact(PeerId),
@@ -55,12 +68,21 @@ pub(crate) enum UiEffect {
     },
 }
 
+/// Update from the application or session layer that the TUI applies centrally.
+///
+/// Commands are the only path by which shared `TuiData` changes, so the TUI
+/// cannot observe a partially applied session update.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum UiCommand {
+    /// Adds a contact row after persistence succeeded.
     ContactAdded(ContactView),
+    /// Reports that the contact already existed and was not rewritten.
     ContactAlreadyExists(PeerId),
+    /// Removes a contact row and its local presentation state.
     ContactRemoved(PeerId),
+    /// Clears one in-memory transcript.
     ClearChat(ContactId),
+    /// Shows a transient status message in the footer.
     ShowStatus(String),
     /// Replaces the displayed relay rows after a configuration change.
     RelaysReplaced(Vec<RelayView>),
@@ -96,17 +118,31 @@ pub(crate) enum UiCommand {
     },
 }
 
+/// Mutable TUI application state and the component composition boundary.
+///
+/// Holds both the shared application data and the local presentation state that
+/// per-frame renderers receive as immutable props.
 #[derive(Debug)]
 pub struct TuiApp {
+    /// Set by the quit action and read by the outer event loop.
     pub should_quit: bool,
+    /// Panel that owns keyboard focus.
     pub focus: Panel,
+    /// Shared application-facing rows and transcripts.
     pub data: TuiData,
+    /// Immutable presentation preset used by every renderer.
     config: UiConfig,
+    /// Transient footer status text.
     status: Option<String>,
+    /// One effect waiting to be dispatched by the outer TUI loop.
     pending_effect: Option<UiEffect>,
+    /// Sidebar-local selection and animation state.
     sidebar: SidebarState,
+    /// Chat-local drafts, scroll positions, and send guards.
     chat: ChatState,
+    /// Details-local scroll state.
     details: DetailsState,
+    /// Modal and menu state.
     overlay: OverlayState,
 }
 

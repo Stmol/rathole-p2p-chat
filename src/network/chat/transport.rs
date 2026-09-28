@@ -1,3 +1,14 @@
+//! Iroh endpoint ownership: binding, relay and transport configuration, inbound
+//! acceptance, and outbound dialing.
+//!
+//! One [`super::ChatTransport`] owns exactly one endpoint for the process. The
+//! endpoint is the only place where local transport policy becomes a concrete
+//! Iroh configuration, and Iroh fixes that configuration at bind time, so a
+//! policy change replaces the endpoint rather than mutating it.
+//!
+//! Authorization happens here, against the authenticated Iroh `EndpointId` and
+//! the local allowlist. Nothing inside a CBOR document grants transport access.
+
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,

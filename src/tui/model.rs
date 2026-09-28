@@ -1,3 +1,10 @@
+//! Application-facing view data shared by the TUI and the session bridge.
+//!
+//! These types are deliberately free of Iroh, Ratatui, and storage dependencies,
+//! so the network layer can publish observations into them without the TUI
+//! depending on the runtime. Session diagnostics such as the selected path, the
+//! connection start, and recovery counters are runtime-only and never persisted.
+
 use std::{collections::BTreeMap, time::Instant};
 
 use crate::domain::{
@@ -9,7 +16,9 @@ use crate::domain::{
 use crate::network::chat::IrohPathMode;
 use crate::protocol::MessageId;
 
+/// Identity of a contact row; the same value addresses messages and transcripts.
 pub type ContactId = PeerId;
+/// Positional identity of a relay row in the current configuration list.
 pub type RelayId = usize;
 
 /// Runtime contact row shown in the sidebar and details panel.
@@ -30,6 +39,7 @@ pub struct ContactView {
 }
 
 impl ContactView {
+    /// Creates a disconnected row with no unread messages and idle recovery.
     pub fn from_peer_id(peer_id: PeerId) -> Self {
         Self {
             peer_id,
@@ -41,48 +51,82 @@ impl ContactView {
         }
     }
 
+    /// Returns the identity used to key drafts, transcripts, and sends.
     pub fn id(&self) -> ContactId {
         self.peer_id.clone()
     }
 }
 
+/// Runtime relay row shown in the sidebar and details panel.
+///
+/// The row reports local configuration only: `enabled` is the local policy flag,
+/// not an observation that the relay is reachable.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RelayView {
+    /// Position in the configuration list, used for sidebar selection.
     pub id: RelayId,
+    /// Relay URL in the textual form Iroh accepts.
     pub url: String,
+    /// Whether the relay came from the shipped set or from the local user.
     pub source: RelaySource,
+    /// Whether the transport may use this relay.
     pub enabled: bool,
 }
 
+/// Origin of one transcript row.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[allow(dead_code)]
 pub enum MessageSender {
+    /// Message composed and queued by this process.
     Local,
+    /// Message accepted from a remote contact.
     Contact,
 }
 
+/// Terminal or in-flight outcome of a locally sent message.
+///
+/// `Delivered` means the remote runtime accepted the message; it is not a read
+/// receipt, and no state here implies durable storage.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DeliveryState {
+    /// Admitted locally and awaiting a transport outcome.
     Pending,
+    /// Remote runtime accepted the message.
     Delivered,
+    /// Remote runtime rejected the message with a protocol code.
     Rejected,
+    /// No outcome arrived within the delivery budget.
     TimedOut,
+    /// Transport failed before an outcome was observed.
     Failed,
 }
 
+/// One row of an in-memory transcript.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MessageView {
+    /// Protocol identifier used to match settlements and rejections.
     pub message_id: MessageId,
+    /// Whether the row was sent locally or received from the contact.
     pub sender: MessageSender,
+    /// Display timestamp rendered from the sender's Unix-millisecond value.
     pub timestamp: String,
+    /// Message body held only in this process's memory.
     pub body: String,
+    /// Delivery state of a local row; remote rows leave this `None`.
     pub delivery: Option<DeliveryState>,
 }
 
+/// Complete application-facing snapshot rendered by one TUI frame.
+///
+/// Transcripts are online-only and in-memory: `TuiData` is rebuilt at startup
+/// and never restored from storage.
 #[derive(Clone, Debug)]
 pub struct TuiData {
+    /// Local peer identity displayed and shared by the user.
     pub own_peer_id: PeerId,
+    /// Contact rows in local configuration order.
     pub contacts: Vec<ContactView>,
+    /// Relay rows in local configuration order.
     pub relays: Vec<RelayView>,
     /// Transport mode currently applied to the live endpoint.
     ///
@@ -165,6 +209,7 @@ pub fn fit_peer_id(value: &str, max_chars: usize) -> String {
     format!("{first}…{last}")
 }
 
+/// Formats a Unix-millisecond timestamp as a UTC `HH:MM:SS` label.
 pub fn utc_time_label(unix_ms: i64) -> String {
     let seconds = unix_ms.div_euclid(1_000);
     let hours = seconds.div_euclid(3_600).rem_euclid(24);

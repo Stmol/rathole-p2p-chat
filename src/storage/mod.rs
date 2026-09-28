@@ -1,3 +1,10 @@
+//! Persistence boundaries for device identity, contacts, and relay configuration.
+//!
+//! Storage exposes traits so application startup can use the OS keychain in
+//! production and a file-backed profile in development. The selected profile
+//! controls only where the device secret lives; contacts and relay configuration
+//! are always file-backed documents.
+
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -13,15 +20,23 @@ pub use file::FileDeviceKeyStore;
 pub use keyring::{DeviceKeyStore, KeyringDeviceKeyStore};
 pub use relays_toml::{RelayRepository, TomlRelayRepository};
 
+/// Environment variable selecting the device-key storage profile.
 pub const STORAGE_PROFILE_ENV: &str = "RATHOLE_STORAGE_PROFILE";
 
+/// Storage policy selected during application bootstrap.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StorageProfile {
+    /// Stores the device secret in the operating-system keychain.
     Keychain,
+    /// Stores the device secret in the documented development file.
     DevFile,
 }
 
 impl StorageProfile {
+    /// Parses the profile environment value, defaulting to the keychain.
+    ///
+    /// Only the explicit `dev` value selects file storage; every other unknown
+    /// value is rejected so a deployment cannot silently use the fallback.
     pub fn from_env_value(value: Option<&str>) -> Result<Self> {
         match value.unwrap_or("keychain") {
             "keychain" => Ok(Self::Keychain),
@@ -32,6 +47,10 @@ impl StorageProfile {
         }
     }
 
+    /// Resolves the application data directory for this profile.
+    ///
+    /// The keychain profile uses platform-specific application directories; the
+    /// development profile uses `~/.config/rathole` as a predictable fixture root.
     pub fn data_dir(self) -> Result<PathBuf> {
         match self {
             Self::Keychain => app_data_dir(),
@@ -43,6 +62,10 @@ impl StorageProfile {
         }
     }
 
+    /// Creates the device-key backend associated with this profile.
+    ///
+    /// `data_dir` is used only by the file-backed profile; the keychain backend
+    /// stores its value through the operating-system credential service.
     pub fn device_key_store(self, data_dir: &Path) -> Result<Box<dyn DeviceKeyStore>> {
         match self {
             Self::Keychain => Ok(Box::new(KeyringDeviceKeyStore::new()?)),
@@ -53,10 +76,12 @@ impl StorageProfile {
     }
 }
 
+/// Builds the deterministic development data directory below a supplied home.
 pub(crate) fn dev_data_dir_from_home(home_dir: &Path) -> PathBuf {
     home_dir.join(".config").join("rathole")
 }
 
+/// Resolves the platform-specific local application data directory.
 pub fn app_data_dir() -> Result<PathBuf> {
     ProjectDirs::from("org", "rathole", "Rathole")
         .map(|directories| directories.data_local_dir().to_path_buf())
