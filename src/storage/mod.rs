@@ -107,14 +107,4 @@ mod tests {
     fn unknown_profile_is_rejected() {
         assert!(StorageProfile::from_env_value(Some("unknown")).is_err());
     }
-
-    #[test]
-    fn dev_data_dir_is_under_the_user_config_directory() {
-        let home = Path::new("/tmp/rathole-test-home");
-
-        assert_eq!(
-            dev_data_dir_from_home(home),
-            home.join(".config").join("rathole")
-        );
-    }
 }

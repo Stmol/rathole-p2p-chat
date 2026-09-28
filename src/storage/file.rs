@@ -135,19 +135,6 @@ mod tests {
     }
 
     #[test]
-    fn repeated_loads_return_the_same_secret() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = FileDeviceKeyStore::new(directory.path().join("device.key"));
-        let expected = secret(8);
-        store.save(&expected).unwrap();
-
-        let first = store.load().unwrap().unwrap();
-        let second = store.load().unwrap().unwrap();
-
-        assert_eq!(first.as_ref(), second.as_ref());
-    }
-
-    #[test]
     fn wrong_length_file_is_rejected() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("device.key");

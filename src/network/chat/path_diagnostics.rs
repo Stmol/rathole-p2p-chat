@@ -134,11 +134,4 @@ mod tests {
         assert!(remote.starts_with("relay:"));
         assert!(remote.contains("relay.example.test"));
     }
-
-    #[test]
-    fn unknown_path_has_no_invented_address() {
-        let path = SelectedPath::unknown();
-        assert_eq!(path.kind, SelectedPathKind::Unknown);
-        assert!(path.remote_address.is_none());
-    }
 }

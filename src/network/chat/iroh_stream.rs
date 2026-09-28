@@ -89,17 +89,3 @@ impl DeliveryStream for IrohDeliveryStream {
         let _ = self.recv.stop(0u32.into());
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Verifies the adapter satisfies the live delivery-stream contract
-    /// without requiring an endpoint to construct concrete Iroh stream halves.
-    fn assert_delivery_stream<T: DeliveryStream>() {}
-
-    #[test]
-    fn iroh_delivery_stream_implements_delivery_stream() {
-        assert_delivery_stream::<IrohDeliveryStream>();
-    }
-}

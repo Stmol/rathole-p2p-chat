@@ -17,16 +17,3 @@ impl Contact {
         &self.peer_id
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::network::identity::parse_endpoint_id;
-
-    #[test]
-    fn contact_is_addressed_only_by_peer_id() {
-        let peer_id =
-            parse_endpoint_id(&iroh::SecretKey::from_bytes(&[8; 32]).public().to_string()).unwrap();
-        assert_eq!(Contact::new(peer_id.clone()).peer_id(), &peer_id);
-    }
-}

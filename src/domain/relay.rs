@@ -85,18 +85,6 @@ mod tests {
         }
     }
 
-    /// A relay entry without an explicit `enabled` flag must be rejected.
-    ///
-    /// Completing it with a default would silently revive a relay the user had
-    /// switched off, so the schema requires every field.
-    #[test]
-    fn relay_entry_without_the_enabled_flag_is_rejected() {
-        let parsed = toml::from_str::<RelayServer>(
-            "url = \"https://relay.example.test.\"\nsource = \"user\"\n",
-        );
-        assert!(parsed.is_err());
-    }
-
     /// A fully specified relay entry round-trips.
     #[test]
     fn relay_entry_with_every_field_round_trips() {

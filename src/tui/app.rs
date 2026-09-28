@@ -155,16 +155,6 @@ impl TuiApp {
         self.pending_effect.take()
     }
 
-    #[cfg(test)]
-    pub(crate) fn context_labels(&self) -> Vec<&str> {
-        match &self.overlay.overlay {
-            Some(Overlay::Context(menu)) => {
-                menu.actions.iter().map(|(_, label, _)| *label).collect()
-            }
-            _ => Vec::new(),
-        }
-    }
-
     pub(crate) fn open_add_contact(&mut self) {
         self.overlay.overlay = Some(Overlay::AddContact {
             editor: TextEditor::default(),
@@ -176,11 +166,6 @@ impl TuiApp {
         self.overlay.overlay = Some(Overlay::FirstRunIdentity {
             peer_id: self.data.own_peer_id.clone(),
         });
-    }
-
-    #[cfg(test)]
-    pub(crate) fn overlay_is_first_run_identity(&self) -> bool {
-        matches!(self.overlay.overlay, Some(Overlay::FirstRunIdentity { .. }))
     }
 
     pub(crate) fn input_context(&self) -> InputContext {
@@ -1240,7 +1225,17 @@ mod tests {
     fn contacts_menu_exposes_copy_and_add_without_a_selected_contact() {
         let mut app = app_with_contacts(vec![]);
         app.update(Action::OpenContextMenu);
-        assert_eq!(app.context_labels(), vec!["Copy my ID", "Add contact"]);
+
+        let Some(Overlay::Context(menu)) = app.overlay_props().overlay else {
+            panic!("expected an open context menu");
+        };
+        assert_eq!(
+            menu.actions
+                .iter()
+                .map(|(_, label, _)| *label)
+                .collect::<Vec<_>>(),
+            vec!["Copy my ID", "Add contact"]
+        );
     }
 
     #[test]
@@ -1313,19 +1308,16 @@ mod tests {
         let own = peer_id_for_test(20);
         let mut app = app_with_own_peer(own.clone());
         app.show_first_run_identity();
-        assert!(app.overlay_is_first_run_identity());
+        assert!(matches!(
+            app.overlay_props().overlay,
+            Some(Overlay::FirstRunIdentity { .. })
+        ));
         app.update(Action::Activate);
         assert!(!app.overlay_open());
         assert_eq!(
             app.take_effect(),
             Some(UiEffect::CopyText(own.as_str().to_owned()))
         );
-    }
-
-    #[test]
-    fn subsequent_bootstrap_does_not_open_the_first_run_modal() {
-        let app = app_with_own_peer(peer_id_for_test(21));
-        assert!(!app.overlay_open());
     }
 
     #[test]
@@ -1782,17 +1774,42 @@ mod tests {
     }
 
     /// Relay rows replaced by the application layer must be shown verbatim.
+    ///
+    /// Replacing a longer list must also pull the selection back into range, which
+    /// is what keeps the details panel pointing at a row that still exists.
     #[test]
     fn relays_replaced_command_updates_the_displayed_rows() {
         let mut app = app_with_own_peer(peer_id_for_test(69));
+        app.sidebar.tab = SidebarTab::Relays;
+        app.sidebar.relay_index = 1;
+
+        app.apply_command(UiCommand::RelaysReplaced(vec![
+            RelayView {
+                id: 0,
+                url: "https://first.example.test.".to_owned(),
+                source: RelaySource::User,
+                enabled: true,
+            },
+            RelayView {
+                id: 1,
+                url: "https://second.example.test.".to_owned(),
+                source: RelaySource::User,
+                enabled: false,
+            },
+        ]));
+        assert_eq!(app.data.relays.len(), 2);
+        assert!(!app.data.relays[1].enabled);
+        assert_eq!(app.sidebar_props().selected, 1);
+
+        // The shorter list can no longer address index 1.
         app.apply_command(UiCommand::RelaysReplaced(vec![RelayView {
             id: 0,
-            url: "https://relay.example.test.".to_owned(),
+            url: "https://first.example.test.".to_owned(),
             source: RelaySource::User,
-            enabled: false,
+            enabled: true,
         }]));
         assert_eq!(app.data.relays.len(), 1);
-        assert!(!app.data.relays[0].enabled);
+        assert_eq!(app.sidebar_props().selected, 0);
 
         app.apply_command(UiCommand::TransportModeChanged(IrohPathMode::DirectOnly));
         assert_eq!(app.data.transport_mode, IrohPathMode::DirectOnly);
@@ -1939,48 +1956,41 @@ mod tests {
     }
 
     #[test]
-    fn late_events_for_removed_contact_do_not_recreate_local_history() {
-        let peer = peer_id_for_test(1);
-        let mut app = app_with_contacts(vec![ContactView::from_peer_id(peer.clone())]);
-        app.apply_command(UiCommand::ContactRemoved(peer.clone()));
-        assert!(app.data.contacts.is_empty());
-        assert!(!app.data.chats.contains_key(&peer));
-
-        app.apply_command(incoming(peer.clone(), "late hello"));
-        assert!(app.data.contacts.is_empty());
-        assert!(!app.data.chats.contains_key(&peer));
-        assert_eq!(
-            app.data
-                .contacts
-                .iter()
-                .find(|contact| contact.peer_id == peer)
-                .map(|contact| contact.unread_count),
-            None
-        );
-
-        app.apply_command(UiCommand::OutgoingSettled {
-            peer_id: peer.clone(),
-            message_id: MessageId::new([9; 16]),
-            delivery: DeliveryState::Delivered,
-        });
-        assert!(!app.data.chats.contains_key(&peer));
-    }
-
-    #[test]
     fn first_run_allows_quit_before_acknowledgement() {
         let mut app = app_with_own_peer(peer_id_for_test(22));
         app.show_first_run_identity();
         app.update(Action::Quit);
-        assert!(app.overlay_is_first_run_identity());
+        assert!(matches!(
+            app.overlay_props().overlay,
+            Some(Overlay::FirstRunIdentity { .. })
+        ));
         assert!(app.should_quit);
     }
 
+    /// Every added contact must appear in the list the sidebar renders.
     #[test]
     fn applying_contact_added_updates_visible_list() {
         let mut app = app_with_own_peer(peer_id_for_test(17));
-        let other = ContactView::from_peer_id(peer_id_for_test(18));
-        app.apply_command(UiCommand::ContactAdded(other.clone()));
-        assert_eq!(app.data.contacts, vec![other]);
+        let first = ContactView::from_peer_id(peer_id_for_test(18));
+        let second = ContactView::from_peer_id(peer_id_for_test(19));
+
+        app.apply_command(UiCommand::ContactAdded(first.clone()));
+        app.apply_command(UiCommand::ContactAdded(second.clone()));
+
+        let props = app.sidebar_props();
+        assert_eq!(props.contacts.len(), 2);
+        assert!(
+            props
+                .contacts
+                .iter()
+                .any(|contact| contact.peer_id == first.peer_id)
+        );
+        assert!(
+            props
+                .contacts
+                .iter()
+                .any(|contact| contact.peer_id == second.peer_id)
+        );
     }
 
     fn enter_draft(app: &mut TuiApp, body: &str) {

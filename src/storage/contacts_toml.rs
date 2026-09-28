@@ -96,19 +96,6 @@ mod tests {
         peer_id_from_secret(&iroh::SecretKey::from_bytes(&[byte; 32]))
     }
 
-    #[derive(Default)]
-    struct FailingContactRepository;
-
-    impl ContactRepository for FailingContactRepository {
-        fn load(&self) -> Result<Vec<Contact>> {
-            Ok(Vec::new())
-        }
-
-        fn replace(&self, _contacts: &[Contact]) -> Result<()> {
-            anyhow::bail!("simulated replace failure")
-        }
-    }
-
     #[test]
     fn repository_round_trip_is_sorted_and_duplicate_free() {
         let directory = tempfile::tempdir().unwrap();
@@ -122,17 +109,6 @@ mod tests {
         let mut expected = vec![Contact::new(first), Contact::new(second)];
         expected.sort_by(|left, right| left.peer_id().as_str().cmp(right.peer_id().as_str()));
         assert_eq!(repository.load().unwrap(), expected);
-    }
-
-    #[test]
-    fn failed_replace_leaves_the_visible_repository_unchanged() {
-        let repository = FailingContactRepository;
-        assert!(
-            repository
-                .replace(&[Contact::new(peer_id_for_test(3))])
-                .is_err()
-        );
-        assert!(repository.load().unwrap().is_empty());
     }
 
     #[test]

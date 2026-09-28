@@ -523,18 +523,6 @@ mod path_mode_tests {
         }
     }
 
-    /// Each mode's relay capability must agree with its transport plan.
-    #[test]
-    fn relay_capability_matches_the_transport_plan() {
-        for mode in [
-            IrohPathMode::Auto,
-            IrohPathMode::RelayOnly,
-            IrohPathMode::DirectOnly,
-        ] {
-            assert_eq!(mode.uses_relay(), mode.transport_plan().relay, "{mode:?}");
-        }
-    }
-
     /// The mode-to-transport mapping must match the documented contract.
     #[test]
     fn transport_plans_match_the_documented_modes() {

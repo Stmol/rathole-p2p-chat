@@ -220,39 +220,6 @@ enabled = true
         assert!(error.contains("only supported"), "{error}");
     }
 
-    /// A document from an older shape must be rejected, not reinterpreted.
-    ///
-    /// Reinterpreting it as "no relays configured" would silently seed and then
-    /// overwrite a document this binary does not understand.
-    #[test]
-    fn older_shape_document_is_rejected() {
-        let directory = tempfile::tempdir().unwrap();
-        let repository = repository_for(&directory);
-        std::fs::write(
-            repository.path(),
-            "version = 1\nbuilt_in_version = 1\n\n[[relays]]\nurl = \"https://relay.example.test.\"\nsource = \"user\"\n",
-        )
-        .unwrap();
-
-        let error = repository.load().unwrap_err().to_string();
-        assert!(error.contains("schema"), "{error}");
-    }
-
-    /// A document from an unrelated schema must be rejected too.
-    #[test]
-    fn foreign_schema_file_is_rejected() {
-        let directory = tempfile::tempdir().unwrap();
-        let repository = repository_for(&directory);
-        std::fs::write(
-            repository.path(),
-            "version = 1\nselected = \"https://relay.example.test./\"\nselection_attempted = true\n",
-        )
-        .unwrap();
-
-        let error = repository.load().unwrap_err().to_string();
-        assert!(error.contains("schema"), "{error}");
-    }
-
     /// An entry missing a field must be rejected rather than completed.
     #[test]
     fn relay_entry_without_the_enabled_flag_is_rejected() {

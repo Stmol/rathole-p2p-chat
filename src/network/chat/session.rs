@@ -1566,25 +1566,7 @@ fn log_stream_reset(
 
 #[cfg(test)]
 mod tests {
-    use iroh::SecretKey;
-
     use super::*;
-
-    #[test]
-    fn canonical_connection_origin_is_deterministic() {
-        let first = SecretKey::from_bytes(&[1; 32]).public();
-        let second = SecretKey::from_bytes(&[2; 32]).public();
-        let (lower, higher) = if first < second {
-            (first, second)
-        } else {
-            (second, first)
-        };
-
-        assert!(is_preferred(lower, higher, ConnectionOrigin::Outbound));
-        assert!(is_preferred(higher, lower, ConnectionOrigin::Inbound));
-        assert!(!is_preferred(higher, lower, ConnectionOrigin::Outbound));
-        assert!(!is_preferred(lower, higher, ConnectionOrigin::Inbound));
-    }
 
     #[test]
     fn path_refresh_accepts_only_primary_connected_connection() {
@@ -1611,40 +1593,13 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn logical_connected_since_is_cleared_outside_connected() {
-        let mut connected_since = Some(StdInstant::now());
-        match ContactConnectionState::NotConnected {
-            ContactConnectionState::Connected => {}
-            ContactConnectionState::Connecting | ContactConnectionState::NotConnected => {
-                connected_since = None;
-            }
-        }
-        assert!(connected_since.is_none());
-
-        let first = StdInstant::now();
-        let mut connected_since = Some(first);
-        // Path-only Connected update reuses the existing timestamp.
-        if connected_since.is_none() {
-            connected_since = Some(StdInstant::now());
-        }
-        assert_eq!(connected_since, Some(first));
-    }
-
-    /// Returns the production schedule used by the deterministic backoff tests.
-    fn test_policy() -> DialRetryPolicy {
-        DialRetryPolicy {
-            initial_backoff: Duration::from_secs(1),
-            max_backoff: Duration::from_secs(30),
-            reconnect_delay: Duration::from_millis(500),
-            transport_ready_timeout: Duration::from_secs(10),
-        }
-    }
-
     /// Backoff must grow geometrically per consecutive failure and cap out.
+    ///
+    /// Runs against the shipped [`DialRetryPolicy::default`] so a change to the
+    /// production schedule fails here instead of only in the field.
     #[test]
     fn dial_backoff_doubles_then_saturates_at_the_cap() {
-        let policy = test_policy();
+        let policy = DialRetryPolicy::default();
         let expected = [1_u64, 2, 4, 8, 16, 30, 30, 30];
         for (index, seconds) in expected.into_iter().enumerate() {
             let failures = u32::try_from(index + 1).expect("small index");

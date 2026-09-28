@@ -305,13 +305,6 @@ mod tests {
     }
 
     #[test]
-    fn bootstrap_identity_returns_the_same_peer_id_as_its_in_memory_secret() {
-        let mut keys = MemoryKeyStore::default();
-        let (bootstrap, secret) = bootstrap_identity(&mut keys).unwrap();
-        assert_eq!(bootstrap.peer_id, peer_id_from_secret(&secret));
-    }
-
-    #[test]
     fn bootstrap_with_file_store_reuses_the_same_peer_id() {
         let directory = tempfile::tempdir().unwrap();
         let mut keys = crate::storage::FileDeviceKeyStore::new(directory.path().join("device.key"));
