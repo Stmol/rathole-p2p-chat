@@ -72,6 +72,8 @@ pub fn render(frame: &mut Frame, app: &TuiApp) {
 
 #[cfg(test)]
 mod tests {
+    use crate::network::chat::IrohPathMode;
+
     use ratatui::{Terminal, backend::TestBackend};
 
     use super::*;
@@ -95,6 +97,7 @@ mod tests {
                 own_peer_id: peer_id_for_test(0),
                 contacts: vec![contact],
                 relays: Vec::new(),
+                transport_mode: IrohPathMode::Auto,
                 chats: Default::default(),
             },
             UiConfig::default(),

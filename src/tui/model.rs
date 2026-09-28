@@ -1,15 +1,32 @@
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, time::Instant};
 
-use crate::domain::{contact::Contact, identity::PeerId, relay::RelaySource};
+use crate::domain::{
+    connection::{ContactConnectionState, ContactRecovery, SelectedPath},
+    contact::Contact,
+    identity::PeerId,
+    relay::RelaySource,
+};
+use crate::network::chat::IrohPathMode;
 use crate::protocol::MessageId;
 
 pub type ContactId = PeerId;
 pub type RelayId = usize;
 
+/// Runtime contact row shown in the sidebar and details panel.
+///
+/// Path, address, `connected_since`, and recovery values are session diagnostics
+/// only. They are never restored from contact storage.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ContactView {
     pub peer_id: PeerId,
     pub unread_count: usize,
+    pub connection_state: ContactConnectionState,
+    /// Observed selected transport path for the current connected session.
+    pub selected_path: SelectedPath,
+    /// Monotonic start of the current logical `Connected` session, when active.
+    pub connected_since: Option<Instant>,
+    /// Outbound dial recovery diagnostics for the current session.
+    pub recovery: ContactRecovery,
 }
 
 impl ContactView {
@@ -17,6 +34,10 @@ impl ContactView {
         Self {
             peer_id,
             unread_count: 0,
+            connection_state: ContactConnectionState::NotConnected,
+            selected_path: SelectedPath::unknown(),
+            connected_since: None,
+            recovery: ContactRecovery::idle(),
         }
     }
 
@@ -63,18 +84,50 @@ pub struct TuiData {
     pub own_peer_id: PeerId,
     pub contacts: Vec<ContactView>,
     pub relays: Vec<RelayView>,
+    /// Transport mode currently applied to the live endpoint.
+    ///
+    /// Displayed and used to build the transport menu. It is deliberately not a
+    /// local expectation: the application layer only reports a mode once the
+    /// endpoint has actually been rebuilt with it.
+    pub transport_mode: IrohPathMode,
     pub chats: BTreeMap<ContactId, Vec<MessageView>>,
 }
 
 impl TuiData {
+    /// Builds the complete runtime view for one application start.
+    ///
+    /// Contacts and relays come from local configuration; the transport mode
+    /// comes from the configuration the endpoint was actually bound with. Every
+    /// session diagnostic starts empty because none of it is persisted.
+    pub fn from_configuration(
+        own_peer_id: PeerId,
+        contacts: Vec<Contact>,
+        relays: Vec<RelayView>,
+        transport_mode: IrohPathMode,
+    ) -> Self {
+        let mut data = Self::from_contacts(own_peer_id, contacts);
+        data.relays = relays;
+        data.transport_mode = transport_mode;
+        data
+    }
+
+    /// Builds a view with contacts only, used by previews and unit fixtures.
+    ///
+    /// The transport mode defaults to [`IrohPathMode::Auto`] and no relay rows are
+    /// present, matching an application state before configuration is applied.
     pub fn from_contacts(own_peer_id: PeerId, contacts: Vec<Contact>) -> Self {
         Self {
             own_peer_id,
             contacts: contacts
                 .into_iter()
-                .map(|contact| ContactView::from_peer_id(contact.peer_id().clone()))
+                .map(|contact| {
+                    let mut view = ContactView::from_peer_id(contact.peer_id().clone());
+                    view.connection_state = ContactConnectionState::Connecting;
+                    view
+                })
                 .collect(),
             relays: Vec::new(),
+            transport_mode: IrohPathMode::Auto,
             chats: BTreeMap::new(),
         }
     }
@@ -150,5 +203,24 @@ mod tests {
     #[test]
     fn utc_time_label_uses_utc_clock_fields_without_a_timezone_dependency() {
         assert_eq!(utc_time_label(3_661_000), "01:01 UTC");
+    }
+
+    #[test]
+    fn from_contacts_marks_startup_contacts_as_connecting() {
+        let own = peer_id_from_secret(&iroh::SecretKey::from_bytes(&[40; 32]));
+        let peer = peer_id_from_secret(&iroh::SecretKey::from_bytes(&[41; 32]));
+        let data = TuiData::from_contacts(own.clone(), vec![Contact::new(peer.clone())]);
+
+        assert_eq!(data.own_peer_id, own);
+        assert_eq!(data.contacts.len(), 1);
+        assert_eq!(data.contacts[0].peer_id, peer);
+        assert_eq!(
+            data.contacts[0].connection_state,
+            ContactConnectionState::Connecting
+        );
+        assert_eq!(
+            ContactView::from_peer_id(peer).connection_state,
+            ContactConnectionState::NotConnected
+        );
     }
 }

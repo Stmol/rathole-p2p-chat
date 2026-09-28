@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{sync::atomic::Ordering, time::Duration};
 
 use iroh::{Endpoint, EndpointAddr, SecretKey, TransportAddr, endpoint::presets};
 use tokio::sync::{mpsc, oneshot};
@@ -9,9 +9,11 @@ use super::transport::{
     inbound_session_budget, set_test_route,
 };
 use super::{
-    CHAT_ALPN, ChatClient, ChatTransport, DeliveryError, INBOUND_STREAM_TIMEOUT, IncomingText,
-    OUTGOING_QUEUE_CAPACITY,
+    CHAT_ALPN, ChatClient, ChatTransport, ChatTransportConfig, DeliveryError, DialRetryPolicy,
+    INBOUND_STREAM_TIMEOUT, IncomingText, MAX_OUTBOUND_DIALS, OUTGOING_QUEUE_CAPACITY,
+    PeerConnectionEvent,
 };
+use crate::domain::connection::{ContactConnectionState, SelectedPathKind};
 use crate::domain::identity::PeerId;
 use crate::network::identity::peer_id_from_secret;
 use crate::protocol::{
@@ -26,18 +28,69 @@ struct TestPeer {
     transport: ChatTransport,
     client: ChatClient,
     incoming: mpsc::Receiver<IncomingText>,
+    connection_events: mpsc::UnboundedReceiver<PeerConnectionEvent>,
+}
+
+fn handshake_transport_config() -> ChatTransportConfig {
+    ChatTransportConfig {
+        dial_timeout: Duration::from_secs(5),
+        ..Default::default()
+    }
 }
 
 async fn local_peer(secret: SecretKey, contacts: impl IntoIterator<Item = PeerId>) -> TestPeer {
+    local_peer_with_config(secret, contacts, handshake_transport_config()).await
+}
+
+async fn local_peer_with_config(
+    secret: SecretKey,
+    contacts: impl IntoIterator<Item = PeerId>,
+    config: ChatTransportConfig,
+) -> TestPeer {
     let peer_id = peer_id_from_secret(&secret);
     let endpoint_id = secret.public();
-    let (transport, client, incoming) = ChatTransport::start(secret, contacts).await.unwrap();
+    let (transport, client, incoming, connection_events) =
+        ChatTransport::start_with_config(secret, contacts, config, Vec::new())
+            .await
+            .unwrap();
     TestPeer {
         peer_id,
         endpoint_id,
         transport,
         client,
         incoming,
+        connection_events,
+    }
+}
+
+async fn wait_for_peer_state(peer: &TestPeer, remote: &PeerId, expected: ContactConnectionState) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if peer.client.connection_state(remote).await == Some(expected) {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {expected:?} for {remote:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn wait_for_connection_event(
+    events: &mut mpsc::UnboundedReceiver<PeerConnectionEvent>,
+    peer_id: &PeerId,
+    expected: ContactConnectionState,
+) -> PeerConnectionEvent {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let event = tokio::time::timeout_at(deadline, events.recv())
+            .await
+            .expect("timed out waiting for connection event")
+            .expect("connection event channel closed");
+        if &event.peer_id == peer_id && event.state == expected {
+            return event;
+        }
     }
 }
 
@@ -83,11 +136,99 @@ async fn direct_loopback_endpoint_addr(endpoint: &Endpoint) -> EndpointAddr {
     }
 }
 
+/// Verifies an invalid inbound stream receives no application receipt.
+///
+/// Delivery policy resets protocol failures, so Iroh may report either a reset
+/// transport error or an early end of stream. Both are failures to receive an
+/// `Accepted` or `Rejected` document and are therefore the required outcome.
+async fn assert_invalid_stream_has_no_receipt(recv: &mut iroh::endpoint::RecvStream) {
+    let result = tokio::time::timeout(Duration::from_secs(2), read_document(recv)).await;
+    assert!(
+        matches!(result, Ok(Err(_))),
+        "invalid inbound stream unexpectedly received a receipt: {result:?}"
+    );
+}
+
 async fn connect_test_routes(alice: &TestPeer, bob: &TestPeer) {
     let alice_addr = direct_loopback_addr(&alice.transport).await;
     let bob_addr = direct_loopback_addr(&bob.transport).await;
     set_test_route(alice.transport.inner(), bob.endpoint_id, bob_addr).await;
     set_test_route(bob.transport.inner(), alice.endpoint_id, alice_addr).await;
+}
+
+/// Returns a transport config with a fast but still bounded recovery schedule.
+///
+/// Recovery tests shorten every delay rather than changing production values, so
+/// the shipped [`DialRetryPolicy`] remains the only user-facing contract.
+fn retry_config() -> ChatTransportConfig {
+    ChatTransportConfig {
+        dial_timeout: Duration::from_millis(100),
+        retry: DialRetryPolicy {
+            initial_backoff: Duration::from_millis(20),
+            max_backoff: Duration::from_millis(50),
+            reconnect_delay: Duration::from_millis(10),
+            transport_ready_timeout: Duration::from_millis(20),
+        },
+        ..Default::default()
+    }
+}
+
+/// Returns a transport config whose first scheduled retry is effectively never.
+///
+/// Used by tests that assert an exact attempt count or that an explicit request —
+/// not the schedule — caused the next attempt.
+fn deferred_retry_config() -> ChatTransportConfig {
+    ChatTransportConfig {
+        dial_timeout: Duration::from_millis(100),
+        retry: DialRetryPolicy {
+            initial_backoff: Duration::from_secs(30),
+            max_backoff: Duration::from_secs(30),
+            reconnect_delay: Duration::from_secs(30),
+            transport_ready_timeout: Duration::from_millis(20),
+        },
+        ..Default::default()
+    }
+}
+
+/// Returns an [`EndpointAddr`] whose only address has no listener.
+///
+/// The port is bound and immediately released, so a dial reaches a closed port on
+/// loopback and fails fast without leaving a listener behind.
+async fn unreachable_addr(endpoint_id: EndpointId) -> EndpointAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    EndpointAddr::from_parts(endpoint_id, vec![TransportAddr::Ip(addr)])
+}
+
+/// Waits until the transport has recorded at least `expected` dial attempts.
+async fn wait_for_dial_attempts(peer: &TestPeer, expected: usize) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let attempts = peer.transport.dial_attempt_count();
+        if attempts >= expected {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {expected} dial attempts; observed {attempts}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Orders two device secrets so that the first is the preferred dialer.
+///
+/// The session keeps exactly one connection by preferring the lower endpoint id
+/// as the outbound side. A recovery test must therefore make the peer under test
+/// the lower id, otherwise the passive peer would drain the connection the active
+/// peer just established and never report `Connected`.
+fn order_dialer_first(first: SecretKey, second: SecretKey) -> (SecretKey, SecretKey) {
+    if first.public() < second.public() {
+        (first, second)
+    } else {
+        (second, first)
+    }
 }
 
 async fn local_pair() -> (TestPeer, TestPeer) {
@@ -96,10 +237,171 @@ async fn local_pair() -> (TestPeer, TestPeer) {
     let alice_id = peer_id_from_secret(&alice_secret);
     let bob_id = peer_id_from_secret(&bob_secret);
 
-    let alice = local_peer(alice_secret, [bob_id]).await;
-    let bob = local_peer(bob_secret, [alice_id]).await;
+    let alice = local_peer(alice_secret, []).await;
+    let bob = local_peer(bob_secret, []).await;
     connect_test_routes(&alice, &bob).await;
+    alice
+        .transport
+        .replace_contacts([bob_id.clone()])
+        .await
+        .unwrap();
+    bob.transport
+        .replace_contacts([alice_id.clone()])
+        .await
+        .unwrap();
+    wait_for_peer_state(&alice, &bob_id, ContactConnectionState::Connected).await;
+    wait_for_peer_state(&bob, &alice_id, ContactConnectionState::Connected).await;
     (alice, bob)
+}
+
+#[tokio::test]
+async fn connected_session_emits_selected_path_diagnostics_and_preserves_duration() {
+    let (mut alice, bob) = local_pair().await;
+
+    let connected = wait_for_connection_event(
+        &mut alice.connection_events,
+        &bob.peer_id,
+        ContactConnectionState::Connected,
+    )
+    .await;
+    assert!(connected.connected_since.is_some());
+    // Direct loopback routes typically select an IP path; accept relay/custom too
+    // as long as the diagnostic is populated from a live snapshot.
+    assert!(
+        matches!(
+            connected.selected_path.kind,
+            crate::domain::connection::SelectedPathKind::DirectIp
+                | crate::domain::connection::SelectedPathKind::Relay
+                | crate::domain::connection::SelectedPathKind::Custom
+                | crate::domain::connection::SelectedPathKind::Unknown
+        ),
+        "unexpected path kind: {:?}",
+        connected.selected_path.kind
+    );
+    if connected.selected_path.kind != crate::domain::connection::SelectedPathKind::Unknown {
+        let address = connected
+            .selected_path
+            .remote_address
+            .as_deref()
+            .expect("selected path should expose a remote address");
+        assert!(
+            address.starts_with("ip:")
+                || address.starts_with("relay:")
+                || address.starts_with("custom:"),
+            "unexpected address format: {address}"
+        );
+    }
+
+    let first_since = connected.connected_since;
+
+    // Drain any immediate path-refresh events and ensure the logical timestamp is reused.
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+    while let Ok(Some(event)) =
+        tokio::time::timeout_at(deadline, alice.connection_events.recv()).await
+    {
+        if event.state == ContactConnectionState::Connected {
+            assert_eq!(event.connected_since, first_since);
+        }
+    }
+
+    // Query API remains state-only.
+    assert_eq!(
+        alice.client.connection_state(&bob.peer_id).await,
+        Some(ContactConnectionState::Connected)
+    );
+
+    alice.transport.shutdown().await.unwrap();
+    bob.transport.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn connected_session_admits_first_message_without_path_kind_gate() {
+    let (alice, mut bob) = local_pair().await;
+
+    // Connected is sufficient for admission; send_text does not wait for DirectIp.
+    assert_eq!(
+        alice.client.connection_state(&bob.peer_id).await,
+        Some(ContactConnectionState::Connected)
+    );
+    let handle = alice
+        .client
+        .send_text(bob.peer_id.clone(), "first without path gate")
+        .await
+        .expect("connected session should admit send without waiting for DirectIp");
+    let incoming = tokio::time::timeout(Duration::from_secs(5), bob.incoming.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(incoming.message_id, handle.message_id);
+    assert_eq!(handle.wait().await.unwrap().message_id, incoming.message_id);
+
+    alice.transport.shutdown().await.unwrap();
+    bob.transport.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn active_delivery_keeps_single_outcome_through_path_refreshes() {
+    let (mut alice, mut bob) = local_pair().await;
+    let first_since = wait_for_connection_event(
+        &mut alice.connection_events,
+        &bob.peer_id,
+        ContactConnectionState::Connected,
+    )
+    .await
+    .connected_since;
+
+    let recv = tokio::spawn(async move { bob.incoming.recv().await });
+    let handle = alice
+        .client
+        .send_text(bob.peer_id.clone(), "in flight during path refresh")
+        .await
+        .unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(event)) =
+            tokio::time::timeout(Duration::from_millis(50), alice.connection_events.recv()).await
+        {
+            assert_ne!(event.state, ContactConnectionState::NotConnected);
+            if event.state == ContactConnectionState::Connected {
+                assert_eq!(event.connected_since, first_since);
+            }
+        }
+    }
+
+    let incoming = recv.await.unwrap().unwrap();
+    let receipt = handle.wait().await.unwrap();
+    assert_eq!(receipt.message_id, incoming.message_id);
+    assert_eq!(
+        alice.client.connection_state(&bob.peer_id).await,
+        Some(ContactConnectionState::Connected)
+    );
+
+    alice.transport.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn path_refreshes_preserve_connected_since_across_kind_changes() {
+    let (mut alice, bob) = local_pair().await;
+    let first_since = wait_for_connection_event(
+        &mut alice.connection_events,
+        &bob.peer_id,
+        ContactConnectionState::Connected,
+    )
+    .await
+    .connected_since;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+    while let Ok(Some(event)) =
+        tokio::time::timeout_at(deadline, alice.connection_events.recv()).await
+    {
+        if event.state == ContactConnectionState::Connected {
+            assert_eq!(event.connected_since, first_since);
+        }
+    }
+
+    alice.transport.shutdown().await.unwrap();
+    bob.transport.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -120,6 +422,12 @@ async fn authorised_contacts_exchange_unicode_text_and_an_ack() {
     assert_eq!(incoming.body, "Привет, 👋\nRathole");
     assert_eq!(incoming.message_id, handle.message_id);
     assert_eq!(handle.wait().await.unwrap().message_id, incoming.message_id);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), bob.incoming.recv())
+            .await
+            .is_err(),
+        "one inbound Text must publish exactly one IncomingText"
+    );
 
     alice.transport.shutdown().await.unwrap();
     bob.transport.shutdown().await.unwrap();
@@ -133,8 +441,15 @@ async fn subsequent_delivery_after_idle_keeps_the_connection_alive() {
         .send_text(bob.peer_id.clone(), "before idle")
         .await
         .unwrap();
+    let first_message_id = first.message_id;
     assert_eq!(bob.incoming.recv().await.unwrap().body, "before idle");
-    first.wait().await.unwrap();
+    let first_receipt = first.wait().await.unwrap();
+    assert_eq!(first_receipt.message_id, first_message_id);
+    assert_eq!(
+        alice.client.connection_state(&bob.peer_id).await,
+        Some(ContactConnectionState::Connected),
+        "a matching Accepted receipt must leave the primary connection reusable"
+    );
 
     tokio::time::sleep(INBOUND_STREAM_TIMEOUT + Duration::from_millis(250)).await;
 
@@ -143,8 +458,9 @@ async fn subsequent_delivery_after_idle_keeps_the_connection_alive() {
         .send_text(bob.peer_id.clone(), "after idle")
         .await
         .unwrap();
+    let second_message_id = second.message_id;
     assert_eq!(bob.incoming.recv().await.unwrap().body, "after idle");
-    second.wait().await.unwrap();
+    assert_eq!(second.wait().await.unwrap().message_id, second_message_id);
 
     alice.transport.shutdown().await.unwrap();
     bob.transport.shutdown().await.unwrap();
@@ -223,9 +539,17 @@ async fn one_peer_session_preserves_queue_order_across_two_message_streams() {
 
 #[tokio::test]
 async fn unauthorised_sender_gets_unknown_contact_without_delivery() {
-    let mut alice = local_peer(SecretKey::from_bytes(&[61; 32]), []).await;
-    let bob = local_peer(SecretKey::from_bytes(&[62; 32]), [alice.peer_id.clone()]).await;
-    connect_test_routes(&alice, &bob).await;
+    let (mut alice, bob) = local_pair().await;
+    // Update only the live allowlist: `replace_contacts` intentionally tears
+    // down removed sessions, while this test must exercise the exchange-time
+    // authorisation callback on an otherwise healthy accepted connection.
+    alice
+        .transport
+        .inner()
+        .contacts
+        .replace_peer_ids([])
+        .await
+        .unwrap();
 
     let result = bob
         .client
@@ -242,6 +566,33 @@ async fn unauthorised_sender_gets_unknown_contact_without_delivery() {
         tokio::time::timeout(Duration::from_millis(50), alice.incoming.recv())
             .await
             .is_err()
+    );
+    assert_eq!(
+        bob.client.connection_state(&alice.peer_id).await,
+        Some(ContactConnectionState::Connected),
+        "a rejected stream must not close its healthy peer connection"
+    );
+
+    alice
+        .transport
+        .inner()
+        .contacts
+        .replace_peer_ids([bob.peer_id.clone()])
+        .await
+        .unwrap();
+    let accepted = bob
+        .client
+        .send_text(alice.peer_id.clone(), "connection remains usable")
+        .await
+        .unwrap();
+    let incoming = tokio::time::timeout(Duration::from_secs(2), alice.incoming.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(incoming.message_id, accepted.message_id);
+    assert_eq!(
+        accepted.wait().await.unwrap().message_id,
+        incoming.message_id
     );
 
     alice.transport.shutdown().await.unwrap();
@@ -451,18 +802,95 @@ async fn oversized_declared_length_produces_no_incoming_message() {
 
     let bob_addr = direct_loopback_addr(&bob.transport).await;
     let connection = alice.connect(bob_addr, CHAT_ALPN).await.unwrap();
-    let (mut send, _recv) = connection.open_bi().await.unwrap();
+    let (mut send, mut recv) = connection.open_bi().await.unwrap();
     let oversized = ((MAX_FRAME_BYTES as u32) + 1).to_be_bytes();
     tokio::io::AsyncWriteExt::write_all(&mut send, &oversized)
         .await
         .unwrap();
     let _ = send.finish();
+    assert_invalid_stream_has_no_receipt(&mut recv).await;
 
     assert!(
         tokio::time::timeout(Duration::from_millis(200), bob.incoming.recv())
             .await
             .is_err()
     );
+
+    alice.close().await;
+    bob.transport.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn malformed_and_trailing_inbound_streams_reset_without_receipts() {
+    let alice_secret = SecretKey::from_bytes(&[73; 32]);
+    let bob_secret = SecretKey::from_bytes(&[74; 32]);
+    let alice_id = peer_id_from_secret(&alice_secret);
+    let mut bob = local_peer(bob_secret, [alice_id]).await;
+    let alice = Endpoint::builder(presets::N0)
+        .secret_key(alice_secret)
+        .alpns(vec![CHAT_ALPN.to_vec()])
+        .relay_mode(iroh::RelayMode::Disabled)
+        .clear_ip_transports()
+        .bind_addr("127.0.0.1:0")
+        .unwrap()
+        .bind()
+        .await
+        .unwrap();
+    let connection = alice
+        .connect(direct_loopback_addr(&bob.transport).await, CHAT_ALPN)
+        .await
+        .unwrap();
+
+    let (mut malformed_send, mut malformed_recv) = connection.open_bi().await.unwrap();
+    tokio::io::AsyncWriteExt::write_all(&mut malformed_send, &[0, 0, 0, 1, 0xff])
+        .await
+        .unwrap();
+    malformed_send.finish().unwrap();
+    assert_invalid_stream_has_no_receipt(&mut malformed_recv).await;
+
+    let (mut trailing_send, mut trailing_recv) = connection.open_bi().await.unwrap();
+    write_document(
+        &mut trailing_send,
+        &WireEnvelope::new(ChatFrame::text(MessageId::new([75; 16]), 1, "first").unwrap()),
+    )
+    .await
+    .unwrap();
+    tokio::io::AsyncWriteExt::write_all(&mut trailing_send, b"trailing")
+        .await
+        .unwrap();
+    trailing_send.finish().unwrap();
+    assert_invalid_stream_has_no_receipt(&mut trailing_recv).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), bob.incoming.recv())
+            .await
+            .is_err(),
+        "invalid streams must not publish IncomingText"
+    );
+
+    // A valid stream following both resets demonstrates that only each stream,
+    // rather than the accepted connection, was terminated.
+    let message_id = MessageId::new([76; 16]);
+    let (mut valid_send, mut valid_recv) = connection.open_bi().await.unwrap();
+    write_document(
+        &mut valid_send,
+        &WireEnvelope::new(ChatFrame::text(message_id, 2, "after reset").unwrap()),
+    )
+    .await
+    .unwrap();
+    valid_send.finish().unwrap();
+    let incoming = tokio::time::timeout(Duration::from_secs(2), bob.incoming.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(incoming.message_id, message_id);
+    let receipt = read_document(&mut valid_recv).await.unwrap();
+    assert!(matches!(
+        receipt.frame,
+        ChatFrame::Accepted {
+            message_id: received_id,
+            ..
+        } if received_id == message_id
+    ));
 
     alice.close().await;
     bob.transport.shutdown().await.unwrap();
@@ -494,9 +922,9 @@ async fn wrong_receipt_frame_resets_only_the_stream_and_keeps_the_session() {
             let (mut send, mut recv) = connection.accept_bi().await.unwrap();
             let envelope = read_document(&mut recv).await.unwrap();
             assert!(matches!(envelope.frame, ChatFrame::Text { .. }));
-            let bogus = WireEnvelope::new(
-                ChatFrame::text(MessageId::new([9; 16]), 0, "not a receipt").unwrap(),
-            );
+            // An Accepted receipt for another delivery violates the exchange
+            // correlation contract and must reset only this bidi stream.
+            let bogus = WireEnvelope::new(ChatFrame::accepted(MessageId::new([9; 16]), 0));
             write_document(&mut send, &bogus).await.unwrap();
             send.finish().unwrap();
             // Keep the connection alive until the peer has read the reply.
@@ -514,7 +942,7 @@ async fn wrong_receipt_frame_resets_only_the_stream_and_keeps_the_session() {
         })
     };
 
-    let alice = local_peer(alice_secret, [bob_peer_id.clone()]).await;
+    let alice = local_peer(alice_secret, []).await;
     let mut bob_addr = bob.addr();
     bob_addr.addrs.retain(|transport_addr| {
         matches!(
@@ -535,6 +963,12 @@ async fn wrong_receipt_frame_resets_only_the_stream_and_keeps_the_session() {
         });
     }
     set_test_route(alice.transport.inner(), bob_endpoint_id, bob_addr).await;
+    alice
+        .transport
+        .replace_contacts([bob_peer_id.clone()])
+        .await
+        .unwrap();
+    wait_for_peer_state(&alice, &bob_peer_id, ContactConnectionState::Connected).await;
 
     let result = alice
         .client
@@ -568,7 +1002,7 @@ async fn removing_contact_cancels_queued_outbound_deliveries() {
     let bob_peer_id = peer_id_from_secret(&bob_secret);
     let bob_endpoint_id = bob_secret.public();
 
-    let alice = local_peer(alice_secret, [bob_peer_id.clone()]).await;
+    let alice = local_peer(alice_secret, []).await;
     let bob = Endpoint::builder(presets::N0)
         .secret_key(bob_secret)
         .alpns(vec![CHAT_ALPN.to_vec()])
@@ -601,6 +1035,13 @@ async fn removing_contact_cancels_queued_outbound_deliveries() {
             connection.close(0u32.into(), b"test done");
         })
     };
+
+    alice
+        .transport
+        .replace_contacts([bob_peer_id.clone()])
+        .await
+        .unwrap();
+    wait_for_peer_state(&alice, &bob_peer_id, ContactConnectionState::Connected).await;
 
     let blocked = alice
         .client
@@ -642,12 +1083,6 @@ async fn removing_contact_cancels_queued_outbound_deliveries() {
             .await,
         Err(DeliveryError::NotAContact)
     ));
-    assert!(
-        tokio::time::timeout(Duration::from_millis(50), bob.accept())
-            .await
-            .is_err(),
-        "revoked sends should be rejected before any new dial"
-    );
 
     let _ = release_blocked_stream_tx.send(());
     accept_first.await.unwrap();
@@ -658,27 +1093,65 @@ async fn removing_contact_cancels_queued_outbound_deliveries() {
 
 #[tokio::test]
 async fn outbound_queue_full_returns_immediately() {
-    let (alice, bob) = local_pair().await;
-    let dead_listener = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let dead_addr = dead_listener.local_addr().unwrap();
+    let alice_secret = SecretKey::from_bytes(&[85; 32]);
+    let bob_secret = SecretKey::from_bytes(&[86; 32]);
+    let bob_peer_id = peer_id_from_secret(&bob_secret);
+    let bob_endpoint_id = bob_secret.public();
+
+    let alice = local_peer(alice_secret, []).await;
+    let bob = Endpoint::builder(presets::N0)
+        .secret_key(bob_secret)
+        .alpns(vec![CHAT_ALPN.to_vec()])
+        .relay_mode(iroh::RelayMode::Disabled)
+        .clear_ip_transports()
+        .bind_addr("127.0.0.1:0")
+        .unwrap()
+        .bind()
+        .await
+        .unwrap();
     set_test_route(
         alice.transport.inner(),
-        bob.endpoint_id,
-        EndpointAddr::from_parts(bob.endpoint_id, vec![TransportAddr::Ip(dead_addr)]),
+        bob_endpoint_id,
+        direct_loopback_endpoint_addr(&bob).await,
     )
     .await;
 
+    let (first_delivery_seen_tx, first_delivery_seen_rx) = oneshot::channel();
+    let (release_blocked_stream_tx, release_blocked_stream_rx) = oneshot::channel::<()>();
+    let accept_first = {
+        let bob = bob.clone();
+        tokio::spawn(async move {
+            let incoming = bob.accept().await.expect("incoming connection");
+            let connection = incoming.await.expect("connection");
+            let (_send, mut recv) = connection.accept_bi().await.expect("bidi stream");
+            let _ = read_document(&mut recv).await.expect("text frame");
+            let _ = first_delivery_seen_tx.send(());
+            let _ = release_blocked_stream_rx.await;
+            connection.close(0u32.into(), b"test done");
+        })
+    };
+
     alice
-        .client
-        .send_text(bob.peer_id.clone(), "active")
+        .transport
+        .replace_contacts([bob_peer_id.clone()])
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    wait_for_peer_state(&alice, &bob_peer_id, ContactConnectionState::Connected).await;
+
+    alice
+        .client
+        .send_text(bob_peer_id.clone(), "active")
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), first_delivery_seen_rx)
+        .await
+        .expect("active delivery should reach remote")
+        .unwrap();
 
     for index in 0..OUTGOING_QUEUE_CAPACITY {
         alice
             .client
-            .send_text(bob.peer_id.clone(), format!("fill-out-{index}"))
+            .send_text(bob_peer_id.clone(), format!("fill-out-{index}"))
             .await
             .unwrap();
     }
@@ -686,36 +1159,312 @@ async fn outbound_queue_full_returns_immediately() {
     assert!(matches!(
         alice
             .client
-            .send_text(bob.peer_id.clone(), "overflow")
+            .send_text(bob_peer_id.clone(), "overflow")
             .await,
         Err(DeliveryError::QueueFull)
     ));
 
+    let _ = release_blocked_stream_tx.send(());
+    accept_first.await.unwrap();
     alice.transport.shutdown().await.unwrap();
-    bob.transport.shutdown().await.unwrap();
+    bob.close().await;
+}
+
+/// A failed dial must be retried, and the session must recover on its own once
+/// the peer becomes reachable again.
+///
+/// Both directions of the test route start unreachable, so the successful
+/// connection can only come from the retry loop under test rather than from an
+/// inbound dial by the remote peer.
+#[tokio::test]
+async fn failed_dial_is_retried_until_the_peer_becomes_reachable() {
+    let (dialer_secret, listener_secret) = order_dialer_first(
+        SecretKey::from_bytes(&[93; 32]),
+        SecretKey::from_bytes(&[94; 32]),
+    );
+    let dialer_id = peer_id_from_secret(&dialer_secret);
+    let listener_id = peer_id_from_secret(&listener_secret);
+    let listener_endpoint_id = listener_secret.public();
+
+    let dialer = local_peer_with_config(dialer_secret, [], retry_config()).await;
+    let listener =
+        local_peer_with_config(listener_secret, [dialer_id.clone()], retry_config()).await;
+    let listener_addr = direct_loopback_addr(&listener.transport).await;
+
+    set_test_route(
+        dialer.transport.inner(),
+        listener_endpoint_id,
+        unreachable_addr(listener_endpoint_id).await,
+    )
+    .await;
+    set_test_route(
+        listener.transport.inner(),
+        dialer.endpoint_id,
+        unreachable_addr(dialer.endpoint_id).await,
+    )
+    .await;
+
+    dialer
+        .transport
+        .replace_contacts([listener_id.clone()])
+        .await
+        .unwrap();
+    wait_for_peer_state(&dialer, &listener_id, ContactConnectionState::NotConnected).await;
+    wait_for_dial_attempts(&dialer, 2).await;
+
+    // Make the listener reachable. The dialer must connect without further
+    // prompting, purely from its own recovery schedule.
+    set_test_route(
+        dialer.transport.inner(),
+        listener_endpoint_id,
+        listener_addr,
+    )
+    .await;
+    wait_for_peer_state(&dialer, &listener_id, ContactConnectionState::Connected).await;
+
+    dialer.transport.shutdown().await.unwrap();
+    listener.transport.shutdown().await.unwrap();
+}
+
+/// A failed dial must publish recovery diagnostics the UI can display.
+#[tokio::test]
+async fn failed_dial_publishes_retry_diagnostics() {
+    let dialer_secret = SecretKey::from_bytes(&[97; 32]);
+    let listener_secret = SecretKey::from_bytes(&[98; 32]);
+    let listener_id = peer_id_from_secret(&listener_secret);
+    let listener_endpoint_id = listener_secret.public();
+
+    let mut dialer = local_peer_with_config(dialer_secret, [], retry_config()).await;
+    set_test_route(
+        dialer.transport.inner(),
+        listener_endpoint_id,
+        unreachable_addr(listener_endpoint_id).await,
+    )
+    .await;
+    dialer
+        .transport
+        .replace_contacts([listener_id.clone()])
+        .await
+        .unwrap();
+
+    let event = wait_for_connection_event(
+        &mut dialer.connection_events,
+        &listener_id,
+        ContactConnectionState::NotConnected,
+    )
+    .await;
+
+    assert!(event.dial_failures >= 1, "a failed dial must be counted");
+    assert!(
+        event.next_dial_at.is_some(),
+        "a failed dial must schedule the next attempt"
+    );
+    assert!(
+        event.last_dial_error.is_some(),
+        "a failed dial must retain its cause for diagnostics"
+    );
+    assert_eq!(event.selected_path.kind, SelectedPathKind::Unknown);
+
+    dialer.transport.shutdown().await.unwrap();
+}
+
+/// Losing an established connection must trigger bounded outbound re-dialing.
+#[tokio::test]
+async fn lost_connection_triggers_redial() {
+    let (dialer_secret, listener_secret) = order_dialer_first(
+        SecretKey::from_bytes(&[95; 32]),
+        SecretKey::from_bytes(&[96; 32]),
+    );
+    let dialer_id = peer_id_from_secret(&dialer_secret);
+    let listener_id = peer_id_from_secret(&listener_secret);
+
+    let dialer = local_peer_with_config(dialer_secret, [], retry_config()).await;
+    let listener =
+        local_peer_with_config(listener_secret, [dialer_id.clone()], retry_config()).await;
+    connect_test_routes(&dialer, &listener).await;
+    dialer
+        .transport
+        .replace_contacts([listener_id.clone()])
+        .await
+        .unwrap();
+    wait_for_peer_state(&dialer, &listener_id, ContactConnectionState::Connected).await;
+    let attempts_while_connected = dialer.transport.dial_attempt_count();
+
+    // Closing the remote endpoint drops the working connection. The dialer must
+    // notice the loss and start re-dialing without any user action.
+    listener.transport.shutdown().await.unwrap();
+    wait_for_peer_state(&dialer, &listener_id, ContactConnectionState::NotConnected).await;
+    wait_for_dial_attempts(&dialer, attempts_while_connected + 1).await;
+
+    dialer.transport.shutdown().await.unwrap();
+}
+
+/// Recovery must stop once the session is shut down.
+#[tokio::test]
+async fn retry_stops_on_shutdown() {
+    let dialer_secret = SecretKey::from_bytes(&[99; 32]);
+    let listener_secret = SecretKey::from_bytes(&[100; 32]);
+    let listener_id = peer_id_from_secret(&listener_secret);
+    let listener_endpoint_id = listener_secret.public();
+
+    let dialer = local_peer_with_config(dialer_secret, [], retry_config()).await;
+    set_test_route(
+        dialer.transport.inner(),
+        listener_endpoint_id,
+        unreachable_addr(listener_endpoint_id).await,
+    )
+    .await;
+    dialer
+        .transport
+        .replace_contacts([listener_id.clone()])
+        .await
+        .unwrap();
+    wait_for_dial_attempts(&dialer, 2).await;
+
+    // The attempt counter lives in shared transport state, so it stays
+    // observable after the transport handle is consumed by shutdown.
+    let inner = dialer.transport.inner().clone();
+    dialer.transport.shutdown().await.unwrap();
+    let attempts_after_shutdown = inner.dial_attempts.load(Ordering::Acquire);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        inner.dial_attempts.load(Ordering::Acquire),
+        attempts_after_shutdown,
+        "a shut-down session must not schedule further dials"
+    );
+}
+
+/// Recovery must stop once the contact is removed from the local allowlist.
+#[tokio::test]
+async fn retry_stops_when_contact_is_removed() {
+    let dialer_secret = SecretKey::from_bytes(&[101; 32]);
+    let listener_secret = SecretKey::from_bytes(&[102; 32]);
+    let listener_id = peer_id_from_secret(&listener_secret);
+    let listener_endpoint_id = listener_secret.public();
+
+    let dialer = local_peer_with_config(dialer_secret, [], retry_config()).await;
+    set_test_route(
+        dialer.transport.inner(),
+        listener_endpoint_id,
+        unreachable_addr(listener_endpoint_id).await,
+    )
+    .await;
+    dialer
+        .transport
+        .replace_contacts([listener_id.clone()])
+        .await
+        .unwrap();
+    wait_for_dial_attempts(&dialer, 2).await;
+
+    let inner = dialer.transport.inner().clone();
+    dialer.transport.replace_contacts([]).await.unwrap();
+    assert_eq!(dialer.client.connection_state(&listener_id).await, None);
+    let attempts_after_removal = inner.dial_attempts.load(Ordering::Acquire);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        inner.dial_attempts.load(Ordering::Acquire),
+        attempts_after_removal,
+        "a removed contact must not be dialed again"
+    );
+
+    dialer.transport.shutdown().await.unwrap();
+}
+
+/// An explicit reconnect request must attempt immediately, not wait out backoff.
+#[tokio::test]
+async fn explicit_reconnect_attempts_without_waiting_for_backoff() {
+    let dialer_secret = SecretKey::from_bytes(&[103; 32]);
+    let listener_secret = SecretKey::from_bytes(&[104; 32]);
+    let listener_id = peer_id_from_secret(&listener_secret);
+    let listener_endpoint_id = listener_secret.public();
+
+    let dialer = local_peer_with_config(dialer_secret, [], deferred_retry_config()).await;
+    set_test_route(
+        dialer.transport.inner(),
+        listener_endpoint_id,
+        unreachable_addr(listener_endpoint_id).await,
+    )
+    .await;
+    dialer
+        .transport
+        .replace_contacts([listener_id.clone()])
+        .await
+        .unwrap();
+    wait_for_peer_state(&dialer, &listener_id, ContactConnectionState::NotConnected).await;
+    assert_eq!(dialer.transport.dial_attempt_count(), 1);
+
+    dialer.client.request_dial(&listener_id).await.unwrap();
+    wait_for_dial_attempts(&dialer, 2).await;
+
+    // An unknown contact cannot be reconnected explicitly.
+    let unknown = PeerId::from_canonical(SecretKey::from_bytes(&[105; 32]).public().to_string());
+    assert!(matches!(
+        dialer.client.request_dial(&unknown).await,
+        Err(DeliveryError::NotAContact)
+    ));
+
+    dialer.transport.shutdown().await.unwrap();
+}
+
+/// Rebuilding the transport for a new configuration must keep the peer identity.
+///
+/// A runtime transport-mode or relay change rebuilds the endpoint, so it relies
+/// on the same device secret producing the same `EndpointId`. Otherwise every
+/// stored contact would become invalid after a mode switch.
+#[tokio::test]
+async fn rebuilding_with_the_same_secret_preserves_the_peer_identity() {
+    let secret = SecretKey::from_bytes(&[121; 32]);
+    let peer_id = peer_id_from_secret(&secret);
+    let endpoint_id = secret.public();
+
+    let first = local_peer_with_config(secret.clone(), [], retry_config()).await;
+    assert_eq!(first.peer_id, peer_id);
+    assert_eq!(first.transport.endpoint().id(), endpoint_id);
+    first.transport.shutdown().await.unwrap();
+
+    // A second endpoint bound from the same secret reports the same identity and
+    // therefore accepts the same stored contacts.
+    let second = local_peer_with_config(secret, [], retry_config()).await;
+    assert_eq!(second.peer_id, peer_id);
+    assert_eq!(second.transport.endpoint().id(), endpoint_id);
+    second.transport.shutdown().await.unwrap();
 }
 
 #[tokio::test]
-async fn hung_dial_times_out_within_the_delivery_deadline() {
-    let alice_secret = SecretKey::from_bytes(&[93; 32]);
-    let bob_secret = SecretKey::from_bytes(&[94; 32]);
-    let bob_id = peer_id_from_secret(&bob_secret);
-    let bob_endpoint_id = bob_secret.public();
+async fn outbound_dials_are_bounded_by_shared_semaphore() {
+    use crate::network::identity::peer_id_to_endpoint_id;
 
-    let alice = local_peer(alice_secret, [bob_id.clone()]).await;
+    let alice_secret = SecretKey::from_bytes(&[99; 32]);
+    let alice = local_peer_with_config(alice_secret, [], ChatTransportConfig::default()).await;
+    let contact_count = MAX_OUTBOUND_DIALS + 4;
+    let mut contacts = Vec::with_capacity(contact_count);
+    for index in 0..contact_count {
+        let mut bytes = [110_u8; 32];
+        bytes[0] = index as u8;
+        let peer = peer_id_from_secret(&SecretKey::from_bytes(&bytes));
+        let endpoint_id = peer_id_to_endpoint_id(&peer).unwrap();
+        contacts.push(peer);
+        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+        set_test_route(
+            alice.transport.inner(),
+            endpoint_id,
+            EndpointAddr::from_parts(endpoint_id, vec![TransportAddr::Ip(dead_addr)]),
+        )
+        .await;
+    }
 
-    let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let dead_addr = dead_listener.local_addr().unwrap();
-    drop(dead_listener);
-
-    let unreachable = EndpointAddr::from_parts(bob_endpoint_id, vec![TransportAddr::Ip(dead_addr)]);
-    set_test_route(alice.transport.inner(), bob_endpoint_id, unreachable).await;
-
-    let handle = alice.client.send_text(bob_id, "stuck").await.unwrap();
-    let result = tokio::time::timeout(Duration::from_secs(2), handle.wait())
+    alice
+        .transport
+        .replace_contacts(contacts.clone())
         .await
-        .expect("delivery should not hang past test guard");
-    assert!(matches!(result, Err(DeliveryError::TimedOut)));
+        .unwrap();
+    for peer in &contacts {
+        wait_for_peer_state(&alice, peer, ContactConnectionState::NotConnected).await;
+    }
+    assert!(alice.transport.dial_peak_occupancy() <= MAX_OUTBOUND_DIALS);
+    assert_eq!(alice.transport.dial_attempt_count(), contact_count);
 
     alice.transport.shutdown().await.unwrap();
 }
@@ -725,6 +1474,10 @@ async fn inbound_session_budget_rejects_extra_connections() {
     let intruder_secret = SecretKey::from_bytes(&[96; 32]);
     let intruder_id = peer_id_from_secret(&intruder_secret);
     let alice = local_peer(SecretKey::from_bytes(&[95; 32]), [intruder_id]).await;
+    alice
+        .transport
+        .drop_session_for_test(intruder_secret.public())
+        .await;
     let alice_addr = direct_loopback_addr(&alice.transport).await;
     let _budget = exhaust_inbound_session_budget(alice.transport.inner()).await;
     assert_eq!(inbound_session_budget(alice.transport.inner()), 0);
@@ -744,7 +1497,7 @@ async fn inbound_session_budget_rejects_extra_connections() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(
         connection.open_bi().await.is_err(),
-        "server should close connections when the inbound handler budget is exhausted"
+        "server should close connections when the inbound session budget is exhausted"
     );
 
     alice.transport.shutdown().await.unwrap();

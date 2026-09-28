@@ -1,5 +1,12 @@
-use crate::domain::{identity::PeerId, relay::RelaySource};
+use std::time::Instant;
+
+use crate::domain::{
+    connection::{ContactConnectionState, ContactRecovery, SelectedPath},
+    identity::PeerId,
+    relay::RelaySource,
+};
 use crate::logging::{self, LogFields};
+use crate::network::chat::IrohPathMode;
 use crate::network::identity::parse_endpoint_id;
 use crate::protocol::MessageId;
 
@@ -11,11 +18,12 @@ use super::{
         props::{
             self, ChatProps, DetailsProps, FooterProps, InputContext, OverlayProps, SidebarProps,
         },
-        state::{ChatState, DetailsState, OverlayState, SidebarState},
+        state::{CONNECTING_FRAME_COUNT, ChatState, DetailsState, OverlayState, SidebarState},
     },
     config::UiConfig,
     model::{
-        ContactId, ContactView, DeliveryState, MessageSender, MessageView, TuiData, utc_time_label,
+        ContactId, ContactView, DeliveryState, MessageSender, MessageView, RelayView, TuiData,
+        utc_time_label,
     },
 };
 
@@ -23,8 +31,28 @@ use super::{
 pub(crate) enum UiEffect {
     PersistContact(PeerId),
     RemoveContact(PeerId),
+    /// Requests an immediate reconnect attempt for one contact.
+    RetryContact(PeerId),
+    /// Applies a new transport mode, rebuilding the endpoint when it changes.
+    SetTransportMode(IrohPathMode),
+    /// Enables or disables one configured relay, addressed by URL.
+    SetRelayEnabled {
+        url: String,
+        enabled: bool,
+    },
+    /// Adds a user relay after validation.
+    AddRelay {
+        url: String,
+    },
+    /// Removes a user relay.
+    RemoveRelay {
+        url: String,
+    },
     CopyText(String),
-    SendText { peer_id: PeerId, body: String },
+    SendText {
+        peer_id: PeerId,
+        body: String,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -32,10 +60,12 @@ pub(crate) enum UiCommand {
     ContactAdded(ContactView),
     ContactAlreadyExists(PeerId),
     ContactRemoved(PeerId),
-    ToggleRelay(usize),
-    RemoveRelay(usize),
     ClearChat(ContactId),
     ShowStatus(String),
+    /// Replaces the displayed relay rows after a configuration change.
+    RelaysReplaced(Vec<RelayView>),
+    /// Reports the transport mode the endpoint is actually bound with.
+    TransportModeChanged(IrohPathMode),
     OutgoingQueued {
         peer_id: PeerId,
         message_id: MessageId,
@@ -56,6 +86,13 @@ pub(crate) enum UiCommand {
         message_id: MessageId,
         sent_at_unix_ms: i64,
         body: String,
+    },
+    PeerConnectionStateChanged {
+        peer_id: PeerId,
+        state: ContactConnectionState,
+        selected_path: SelectedPath,
+        connected_since: Option<Instant>,
+        recovery: ContactRecovery,
     },
 }
 
@@ -98,6 +135,7 @@ impl TuiApp {
                 own_peer_id: peer_id_from_secret(&iroh::SecretKey::from_bytes(&[1; 32])),
                 contacts: Vec::new(),
                 relays: Vec::new(),
+                transport_mode: IrohPathMode::Auto,
                 chats: Default::default(),
             },
             UiConfig::default(),
@@ -150,7 +188,10 @@ impl TuiApp {
             focus: self.focus,
             chat_mode: self.chat.mode,
             overlay_open: self.overlay.overlay.is_some(),
-            overlay_text_entry: matches!(self.overlay.overlay, Some(Overlay::AddContact { .. })),
+            overlay_text_entry: matches!(
+                self.overlay.overlay,
+                Some(Overlay::AddContact { .. }) | Some(Overlay::AddRelay { .. })
+            ),
         }
     }
 
@@ -165,6 +206,7 @@ impl TuiApp {
             contacts: &self.data.contacts,
             relays: &self.data.relays,
             selected,
+            connecting_frame: self.sidebar.connecting_frame,
         }
     }
 
@@ -203,11 +245,19 @@ impl TuiApp {
             SidebarTab::Contacts => self.details.contacts_scroll,
             SidebarTab::Relays => self.details.relays_scroll,
         };
+        let contact = self.active_contact();
+        let connected_for = contact.and_then(|contact| {
+            contact
+                .connected_since
+                .map(|since| Instant::now().saturating_duration_since(since))
+        });
         DetailsProps {
             focused: self.focus == Panel::Details,
             tab: self.sidebar.tab,
-            contact: self.active_contact(),
+            contact,
             relay: self.active_relay(),
+            transport_mode: self.data.transport_mode,
+            connected_for,
             scroll,
         }
     }
@@ -302,6 +352,18 @@ impl TuiApp {
             };
     }
 
+    pub(crate) fn advance_connecting_animation(&mut self) {
+        if self
+            .data
+            .contacts
+            .iter()
+            .any(|contact| contact.connection_state == ContactConnectionState::Connecting)
+        {
+            self.sidebar.connecting_frame =
+                (self.sidebar.connecting_frame + 1) % CONNECTING_FRAME_COUNT;
+        }
+    }
+
     fn set_focus(&mut self, focus: Panel) {
         self.focus = focus;
         if focus != Panel::Chat {
@@ -327,6 +389,15 @@ impl TuiApp {
         self.sidebar
             .relay_index
             .min(self.data.relays.len().saturating_sub(1))
+    }
+
+    /// Keeps relay selection and scroll valid after the relay list changes.
+    ///
+    /// Called whenever the application layer replaces the relay rows, including
+    /// after a removal that shortens the list.
+    fn clamp_relay_selection(&mut self) {
+        self.sidebar.relay_index = self.clamped_relay_index();
+        self.details.relays_scroll = 0;
     }
 
     fn active_id(&self) -> Option<ContactId> {
@@ -399,43 +470,98 @@ impl TuiApp {
                         (MenuAction::CopyOwnId, "Copy my ID", true),
                         (MenuAction::AddContact, "Add contact", true),
                     ];
-                    if let Some(contact) = self.active_contact() {
-                        actions.push((
-                            MenuAction::RemoveContact(contact.id()),
-                            "Remove contact",
-                            true,
-                        ));
+                    if let Some(id) = self.active_contact().map(ContactView::id) {
+                        let reconnect = MenuAction::Reconnect(id.clone());
+                        let reconnectable = self.menu_action_enabled(&reconnect);
+                        actions.push((reconnect, "Reconnect", reconnectable));
+                        let action = MenuAction::RemoveContact(id);
+                        let removable = self.menu_action_enabled(&action);
+                        actions.push((action, "Remove contact", removable));
                     }
                     Some(actions)
                 }
-                SidebarTab::Relays => self.active_relay().map(|relay| {
-                    vec![
+                SidebarTab::Relays => {
+                    let mut actions = Vec::new();
+                    // The endpoint-level transport mode lives here because
+                    // changing it rebuilds the endpoint that carries relays.
+                    for mode in [
+                        IrohPathMode::Auto,
+                        IrohPathMode::RelayOnly,
+                        IrohPathMode::DirectOnly,
+                    ] {
+                        let action = MenuAction::SetTransportMode(mode);
+                        let selectable = self.menu_action_enabled(&action);
+                        actions.push((action, transport_menu_label(mode), selectable));
+                    }
+                    actions.push((MenuAction::AddRelay, "Add relay", true));
+                    if let Some(relay) = self.active_relay().map(|relay| {
                         (
-                            MenuAction::ToggleRelay(relay.id),
-                            if relay.enabled {
+                            relay.url.clone(),
+                            relay.enabled,
+                            MenuAction::RemoveRelay(relay.url.clone()),
+                        )
+                    }) {
+                        let (url, enabled, remove) = relay;
+                        actions.push((
+                            MenuAction::ToggleRelay(url),
+                            if enabled {
                                 "Disable relay"
                             } else {
                                 "Enable relay"
                             },
                             true,
-                        ),
-                        (
-                            MenuAction::RemoveRelay(relay.id),
-                            "Remove relay",
-                            matches!(relay.source, RelaySource::User),
-                        ),
-                    ]
-                }),
+                        ));
+                        let removable = self.menu_action_enabled(&remove);
+                        actions.push((remove, "Remove relay", removable));
+                    }
+                    Some(actions)
+                }
             },
-            Panel::Chat => self
-                .active_contact()
-                .map(|contact| vec![(MenuAction::ClearChat(contact.id()), "Clear chat", true)]),
+            Panel::Chat => {
+                let action = self
+                    .active_contact()
+                    .map(|contact| MenuAction::ClearChat(contact.id()));
+                action.map(|action| {
+                    let clearable = self.menu_action_enabled(&action);
+                    vec![(action, "Clear chat", clearable)]
+                })
+            }
         };
         if let Some(actions) = actions {
             self.overlay.overlay = Some(Overlay::Context(ContextMenu {
                 actions,
                 selected: 0,
             }));
+        }
+    }
+
+    fn menu_action_enabled(&self, action: &MenuAction) -> bool {
+        match action {
+            MenuAction::CopyOwnId | MenuAction::AddContact | MenuAction::AddRelay => true,
+            MenuAction::SetTransportMode(mode) => self.data.transport_mode != *mode,
+            MenuAction::ToggleRelay(url) => self.data.relays.iter().any(|relay| &relay.url == url),
+            MenuAction::Reconnect(id) => self
+                .data
+                .contacts
+                .iter()
+                .find(|contact| &contact.id() == id)
+                .is_some_and(|contact| {
+                    contact.connection_state == ContactConnectionState::NotConnected
+                }),
+            MenuAction::RemoveContact(id) | MenuAction::ClearChat(id) => self
+                .data
+                .contacts
+                .iter()
+                .find(|contact| &contact.id() == id)
+                .is_some_and(|contact| {
+                    contact.connection_state != ContactConnectionState::Connecting
+                }),
+            MenuAction::RemoveRelay(url) => self
+                .data
+                .relays
+                .iter()
+                .find(|relay| &relay.url == url)
+                .is_some_and(|relay| matches!(relay.source, RelaySource::User)),
         }
     }
 
@@ -454,6 +580,11 @@ impl TuiApp {
             return;
         }
 
+        if matches!(self.overlay.overlay, Some(Overlay::AddRelay { .. })) {
+            self.update_add_relay(action);
+            return;
+        }
+
         match action {
             Action::CloseOverlay => self.overlay.overlay = None,
             Action::Navigate(delta) => match self.overlay.overlay.as_mut() {
@@ -469,7 +600,10 @@ impl TuiApp {
             },
             Action::Activate => match self.overlay.overlay.clone() {
                 Some(Overlay::Context(menu)) => {
-                    if let Some((action, _, true)) = menu.actions.get(menu.selected).cloned() {
+                    if let Some((action, _, _)) = menu.actions.get(menu.selected).cloned() {
+                        if !self.menu_action_enabled(&action) {
+                            return;
+                        }
                         match action {
                             MenuAction::CopyOwnId => {
                                 self.pending_effect = Some(UiEffect::CopyText(
@@ -480,8 +614,38 @@ impl TuiApp {
                             MenuAction::AddContact => {
                                 self.open_add_contact();
                             }
-                            MenuAction::ToggleRelay(id) => {
-                                self.apply_command(UiCommand::ToggleRelay(id));
+                            MenuAction::AddRelay => {
+                                self.open_add_relay();
+                            }
+                            MenuAction::SetTransportMode(mode) => {
+                                // Switching transport is safe to request directly:
+                                // the application reports the new mode only after
+                                // the endpoint is actually rebuilt with it.
+                                self.pending_effect = Some(UiEffect::SetTransportMode(mode));
+                                self.overlay.overlay = None;
+                            }
+                            MenuAction::Reconnect(id) => {
+                                // Requesting a reconnect is not destructive, so it
+                                // is dispatched directly without a confirmation step.
+                                self.pending_effect = Some(UiEffect::RetryContact(id));
+                                self.overlay.overlay = None;
+                            }
+                            MenuAction::ToggleRelay(url) => {
+                                let enabled = self
+                                    .data
+                                    .relays
+                                    .iter()
+                                    .find(|relay| relay.url == url)
+                                    .map(|relay| relay.enabled)
+                                    .unwrap_or(false);
+                                self.pending_effect = Some(UiEffect::SetRelayEnabled {
+                                    url,
+                                    enabled: !enabled,
+                                });
+                                self.overlay.overlay = None;
+                            }
+                            MenuAction::RemoveRelay(url) => {
+                                self.pending_effect = Some(UiEffect::RemoveRelay { url });
                                 self.overlay.overlay = None;
                             }
                             other => {
@@ -497,7 +661,9 @@ impl TuiApp {
                     action,
                     confirm_selected: true,
                 }) => {
-                    self.apply_menu_action(action);
+                    if self.menu_action_enabled(&action) {
+                        self.apply_menu_action(action);
+                    }
                     self.overlay.overlay = None;
                 }
                 Some(Overlay::Confirm { .. }) => self.overlay.overlay = None,
@@ -526,6 +692,64 @@ impl TuiApp {
         if let Some(Overlay::AddContact { editor, error }) = self.overlay.overlay.as_mut() {
             mutate(editor);
             *error = None;
+        }
+    }
+
+    fn open_add_relay(&mut self) {
+        self.overlay.overlay = Some(Overlay::AddRelay {
+            editor: TextEditor::default(),
+            error: None,
+        });
+    }
+
+    fn update_add_relay(&mut self, action: Action) {
+        match action {
+            Action::CloseOverlay => self.overlay.overlay = None,
+            Action::InsertChar(ch) => self.edit_add_relay(|editor| editor.insert(ch)),
+            Action::Paste(text) => self.edit_add_relay(|editor| editor.paste(&text)),
+            Action::Backspace => self.edit_add_relay(TextEditor::backspace),
+            Action::Delete => self.edit_add_relay(TextEditor::delete),
+            Action::MoveCursor(delta) => self.edit_add_relay(|editor| editor.move_cursor(delta)),
+            Action::MoveCursorToStart => self.edit_add_relay(TextEditor::move_to_start),
+            Action::MoveCursorToEnd => self.edit_add_relay(TextEditor::move_to_end),
+            Action::Activate => self.submit_add_relay(),
+            _ => {}
+        }
+    }
+
+    fn edit_add_relay(&mut self, mutate: impl FnOnce(&mut TextEditor)) {
+        if let Some(Overlay::AddRelay { editor, error }) = self.overlay.overlay.as_mut() {
+            mutate(editor);
+            *error = None;
+        }
+    }
+
+    /// Validates the entered relay URL and requests its persistence.
+    ///
+    /// Validation happens here so the user gets an inline error instead of a
+    /// status line, and so the application layer only receives well-formed input.
+    /// Whether the relay is reachable is not checked: that is reported later by
+    /// the per-relay connection status.
+    fn submit_add_relay(&mut self) {
+        let Some(Overlay::AddRelay { editor, .. }) = self.overlay.overlay.clone() else {
+            return;
+        };
+        let text = editor.text().trim().to_owned();
+        if text.is_empty() {
+            self.set_add_relay_error("Relay URL must not be empty");
+            return;
+        }
+        if let Err(error) = text.parse::<iroh::RelayUrl>() {
+            self.set_add_relay_error(&format!("Invalid relay URL: {error}"));
+            return;
+        }
+        self.pending_effect = Some(UiEffect::AddRelay { url: text });
+        self.overlay.overlay = None;
+    }
+
+    fn set_add_relay_error(&mut self, message: &str) {
+        if let Some(Overlay::AddRelay { error, .. }) = self.overlay.overlay.as_mut() {
+            *error = Some(message.to_owned());
         }
     }
 
@@ -572,10 +796,30 @@ impl TuiApp {
             MenuAction::RemoveContact(id) => {
                 self.pending_effect = Some(UiEffect::RemoveContact(id));
             }
-            MenuAction::ToggleRelay(id) => self.apply_command(UiCommand::ToggleRelay(id)),
-            MenuAction::RemoveRelay(id) => self.apply_command(UiCommand::RemoveRelay(id)),
+            MenuAction::Reconnect(id) => {
+                self.pending_effect = Some(UiEffect::RetryContact(id));
+            }
+            MenuAction::SetTransportMode(mode) => {
+                self.pending_effect = Some(UiEffect::SetTransportMode(mode));
+            }
+            MenuAction::ToggleRelay(url) => {
+                let enabled = self
+                    .data
+                    .relays
+                    .iter()
+                    .find(|relay| relay.url == url)
+                    .map(|relay| relay.enabled)
+                    .unwrap_or(false);
+                self.pending_effect = Some(UiEffect::SetRelayEnabled {
+                    url,
+                    enabled: !enabled,
+                });
+            }
+            MenuAction::RemoveRelay(url) => {
+                self.pending_effect = Some(UiEffect::RemoveRelay { url });
+            }
             MenuAction::ClearChat(id) => self.apply_command(UiCommand::ClearChat(id)),
-            MenuAction::CopyOwnId | MenuAction::AddContact => {}
+            MenuAction::CopyOwnId | MenuAction::AddContact | MenuAction::AddRelay => {}
         }
     }
 
@@ -596,21 +840,25 @@ impl TuiApp {
                 self.status = Some("Contact already exists".to_owned());
             }
             UiCommand::ContactRemoved(id) => self.remove_contact_state(&id),
-            UiCommand::ToggleRelay(id) => {
-                if let Some(relay) = self.data.relays.iter_mut().find(|relay| relay.id == id) {
-                    relay.enabled = !relay.enabled;
-                }
+            UiCommand::RelaysReplaced(relays) => {
+                self.data.relays = relays;
+                self.clamp_relay_selection();
             }
-            UiCommand::RemoveRelay(id) => {
-                if let Some(index) = self.data.relays.iter().position(|relay| relay.id == id)
-                    && matches!(self.data.relays[index].source, RelaySource::User)
-                {
-                    self.data.relays.remove(index);
-                    self.sidebar.relay_index = self.clamped_relay_index();
-                    self.details.relays_scroll = 0;
-                }
+            UiCommand::TransportModeChanged(mode) => {
+                self.data.transport_mode = mode;
             }
             UiCommand::ClearChat(id) => {
+                let blocked = self
+                    .data
+                    .contacts
+                    .iter()
+                    .find(|contact| contact.id() == id)
+                    .is_some_and(|contact| {
+                        contact.connection_state == ContactConnectionState::Connecting
+                    });
+                if blocked {
+                    return;
+                }
                 if let Some(messages) = self.data.chats.get_mut(&id) {
                     messages.clear();
                     self.chat.scroll.insert(id, 0);
@@ -637,6 +885,36 @@ impl TuiApp {
                 sent_at_unix_ms,
                 body,
             } => self.append_incoming_message(peer_id, message_id, sent_at_unix_ms, body),
+            UiCommand::PeerConnectionStateChanged {
+                peer_id,
+                state,
+                selected_path,
+                connected_since,
+                recovery,
+            } => {
+                if let Some(contact) = self
+                    .data
+                    .contacts
+                    .iter_mut()
+                    .find(|contact| contact.peer_id == peer_id)
+                {
+                    contact.connection_state = state;
+                    contact.recovery = recovery;
+                    match state {
+                        ContactConnectionState::Connected => {
+                            contact.selected_path = selected_path;
+                            // Prefer the session-provided timestamp; keep an existing one
+                            // if a path-only update omits it so duration stays continuous.
+                            contact.connected_since = connected_since.or(contact.connected_since);
+                        }
+                        ContactConnectionState::Connecting
+                        | ContactConnectionState::NotConnected => {
+                            contact.selected_path = SelectedPath::unknown();
+                            contact.connected_since = None;
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -760,6 +1038,24 @@ impl TuiApp {
         if body.is_empty() {
             return;
         }
+        match self
+            .data
+            .contacts
+            .iter()
+            .find(|contact| contact.peer_id == peer_id)
+            .map(|contact| contact.connection_state)
+        {
+            Some(ContactConnectionState::Connecting) => {
+                self.status = Some("Peer connection is being checked".to_owned());
+                return;
+            }
+            Some(ContactConnectionState::NotConnected) => {
+                self.status = Some("Peer is not connected".to_owned());
+                return;
+            }
+            Some(ContactConnectionState::Connected) => {}
+            None => return,
+        }
         self.chat.pending_send.insert(peer_id.clone());
         self.pending_effect = Some(UiEffect::SendText { peer_id, body });
     }
@@ -779,6 +1075,19 @@ impl TuiApp {
     }
 }
 
+/// Short transport-mode label used in the relay context menu.
+///
+/// Separate from [`IrohPathMode::display_label`] because the menu needs a compact
+/// label that also reads as an action, while the details panel needs a
+/// descriptive mode name.
+fn transport_menu_label(mode: IrohPathMode) -> &'static str {
+    match mode {
+        IrohPathMode::Auto => "Transport: auto",
+        IrohPathMode::RelayOnly => "Transport: relay only",
+        IrohPathMode::DirectOnly => "Transport: direct only",
+    }
+}
+
 fn log_ui_command_applied(command: &UiCommand) {
     let (event, fields) = match command {
         UiCommand::ContactAdded(contact) => (
@@ -793,13 +1102,13 @@ fn log_ui_command_applied(command: &UiCommand) {
             "ui_command_contact_removed_applied",
             LogFields::default().peer(peer_id),
         ),
-        UiCommand::ToggleRelay(id) => (
-            "ui_command_toggle_relay_applied",
-            LogFields::default().detail("relay_id", id.to_string()),
+        UiCommand::RelaysReplaced(relays) => (
+            "ui_command_relays_replaced_applied",
+            LogFields::default().detail("relay_count", relays.len().to_string()),
         ),
-        UiCommand::RemoveRelay(id) => (
-            "ui_command_remove_relay_applied",
-            LogFields::default().detail("relay_id", id.to_string()),
+        UiCommand::TransportModeChanged(mode) => (
+            "ui_command_transport_mode_changed_applied",
+            LogFields::default().detail("path_mode", mode.as_str()),
         ),
         UiCommand::ClearChat(contact_id) => (
             "ui_command_clear_chat_applied",
@@ -852,6 +1161,18 @@ fn log_ui_command_applied(command: &UiCommand) {
                 .body_bytes(body.len())
                 .sent_at(*sent_at_unix_ms),
         ),
+        UiCommand::PeerConnectionStateChanged {
+            peer_id,
+            state,
+            selected_path,
+            ..
+        } => (
+            "ui_command_peer_connection_state_changed_applied",
+            LogFields::default()
+                .peer(peer_id)
+                .status(state.as_str())
+                .detail("path_kind", selected_path.kind.as_str()),
+        ),
     };
     logging::log_event("tui", event, fields);
 }
@@ -875,11 +1196,23 @@ fn move_index(current: usize, delta: i16, len: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
     use crate::network::identity::peer_id_from_secret;
 
     fn peer_id_for_test(byte: u8) -> PeerId {
         peer_id_from_secret(&iroh::SecretKey::from_bytes(&[byte; 32]))
+    }
+
+    fn connection_state_changed(peer_id: PeerId, state: ContactConnectionState) -> UiCommand {
+        UiCommand::PeerConnectionStateChanged {
+            peer_id,
+            state,
+            selected_path: SelectedPath::unknown(),
+            connected_since: None,
+            recovery: ContactRecovery::idle(),
+        }
     }
 
     fn app_with_contacts(contacts: Vec<ContactView>) -> TuiApp {
@@ -896,6 +1229,7 @@ mod tests {
                 own_peer_id: own,
                 contacts,
                 relays: Vec::new(),
+                transport_mode: IrohPathMode::Auto,
                 chats: Default::default(),
             },
             UiConfig::default(),
@@ -996,7 +1330,9 @@ mod tests {
 
     #[test]
     fn submit_emits_send_effect_but_keeps_draft_until_queue_admission() {
-        let mut app = app_with_contacts(vec![ContactView::from_peer_id(peer_id_for_test(1))]);
+        let mut contact = ContactView::from_peer_id(peer_id_for_test(1));
+        contact.connection_state = ContactConnectionState::Connected;
+        let mut app = app_with_contacts(vec![contact]);
         enter_draft(&mut app, "hello");
         app.update(Action::SubmitDraft);
         assert_eq!(
@@ -1007,6 +1343,16 @@ mod tests {
             })
         );
         assert_eq!(app.chat_props().draft, "hello");
+    }
+
+    #[test]
+    fn submit_while_not_connected_keeps_draft_and_skips_effect() {
+        let mut app = app_with_contacts(vec![ContactView::from_peer_id(peer_id_for_test(1))]);
+        enter_draft(&mut app, "hello");
+        app.update(Action::SubmitDraft);
+        assert_eq!(app.take_effect(), None);
+        assert_eq!(app.chat_props().draft, "hello");
+        assert_eq!(app.status(), Some("Peer is not connected"));
     }
 
     #[test]
@@ -1148,6 +1494,451 @@ mod tests {
     }
 
     #[test]
+    fn clear_chat_while_connecting_keeps_history() {
+        let peer = peer_id_for_test(37);
+        let mut contact = ContactView::from_peer_id(peer.clone());
+        contact.connection_state = ContactConnectionState::Connecting;
+        let mut app = app_with_contacts(vec![contact]);
+        seed_chat(&mut app, &peer, "keep me");
+
+        app.apply_command(UiCommand::ClearChat(peer.clone()));
+
+        assert_eq!(app.data.chats[&peer].len(), 1);
+        assert_eq!(app.data.chats[&peer][0].body, "keep me");
+    }
+
+    #[test]
+    fn open_clear_chat_menu_blocks_after_connected_becomes_connecting() {
+        let peer = peer_id_for_test(38);
+        let mut contact = ContactView::from_peer_id(peer.clone());
+        contact.connection_state = ContactConnectionState::Connected;
+        let mut app = app_with_contacts(vec![contact]);
+        seed_chat(&mut app, &peer, "keep me");
+        app.focus = Panel::Chat;
+
+        app.update(Action::OpenContextMenu);
+        app.apply_command(connection_state_changed(
+            peer.clone(),
+            ContactConnectionState::Connecting,
+        ));
+        app.update(Action::Activate);
+
+        assert!(matches!(app.overlay.overlay, Some(Overlay::Context(_))));
+        assert_eq!(app.data.chats[&peer].len(), 1);
+    }
+
+    /// A disconnected contact must expose a working explicit reconnect action.
+    #[test]
+    fn disconnected_contact_menu_requests_an_immediate_reconnect() {
+        let peer = peer_id_for_test(60);
+        let mut contact = ContactView::from_peer_id(peer.clone());
+        contact.connection_state = ContactConnectionState::NotConnected;
+        let mut app = app_with_contacts(vec![contact]);
+
+        app.update(Action::OpenContextMenu);
+        app.update(Action::Navigate(2));
+        app.update(Action::Activate);
+
+        assert!(app.overlay.overlay.is_none());
+        assert_eq!(app.take_effect(), Some(UiEffect::RetryContact(peer)));
+    }
+
+    /// A connected contact has nothing to reconnect, so the action is disabled.
+    #[test]
+    fn connected_contact_menu_disables_reconnect() {
+        let peer = peer_id_for_test(61);
+        let mut contact = ContactView::from_peer_id(peer.clone());
+        contact.connection_state = ContactConnectionState::Connected;
+        let mut app = app_with_contacts(vec![contact]);
+
+        app.update(Action::OpenContextMenu);
+        let Some(Overlay::Context(menu)) = app.overlay.overlay.as_ref() else {
+            panic!("expected a context menu");
+        };
+        let (action, label, enabled) = menu
+            .actions
+            .iter()
+            .find(|(action, _, _)| matches!(action, MenuAction::Reconnect(_)))
+            .expect("reconnect entry");
+        assert_eq!(*label, "Reconnect");
+        assert!(!enabled, "a connected contact must not offer reconnect");
+        assert_eq!(action, &MenuAction::Reconnect(peer));
+
+        app.update(Action::Navigate(2));
+        app.update(Action::Activate);
+        assert!(app.take_effect().is_none());
+    }
+
+    /// Connection updates must replace the stored recovery diagnostics.
+    #[test]
+    fn connection_updates_store_recovery_diagnostics() {
+        let peer = peer_id_for_test(62);
+        let mut app = app_with_contacts(vec![ContactView::from_peer_id(peer.clone())]);
+        let next_dial_at = Instant::now() + Duration::from_secs(4);
+
+        app.apply_command(UiCommand::PeerConnectionStateChanged {
+            peer_id: peer.clone(),
+            state: ContactConnectionState::NotConnected,
+            selected_path: SelectedPath::unknown(),
+            connected_since: None,
+            recovery: ContactRecovery {
+                dial_failures: 2,
+                next_dial_at: Some(next_dial_at),
+                last_dial_error: Some("dial failed".to_owned()),
+            },
+        });
+        assert_eq!(app.data.contacts[0].recovery.dial_failures, 2);
+        assert!(app.data.contacts[0].recovery.is_retrying());
+        assert_eq!(
+            app.data.contacts[0].recovery.next_dial_at,
+            Some(next_dial_at)
+        );
+
+        // A later successful connection publishes clean diagnostics.
+        app.apply_command(UiCommand::PeerConnectionStateChanged {
+            peer_id: peer,
+            state: ContactConnectionState::Connected,
+            selected_path: SelectedPath::unknown(),
+            connected_since: Some(Instant::now()),
+            recovery: ContactRecovery::idle(),
+        });
+        assert_eq!(app.data.contacts[0].recovery, ContactRecovery::idle());
+    }
+
+    /// The relay menu must expose every transport mode and mark the active one.
+    #[test]
+    fn relay_menu_exposes_transport_modes_with_the_current_one_disabled() {
+        let mut app = app_with_own_peer(peer_id_for_test(63));
+        app.data.relays = vec![RelayView {
+            id: 0,
+            url: "https://relay.example.test.".to_owned(),
+            source: RelaySource::BuiltIn,
+            enabled: true,
+        }];
+        app.data.transport_mode = IrohPathMode::RelayOnly;
+        app.update(Action::SelectSidebarTab(SidebarTab::Relays));
+        app.update(Action::OpenContextMenu);
+
+        let Some(Overlay::Context(menu)) = app.overlay.overlay.as_ref() else {
+            panic!("expected a relay context menu");
+        };
+        let modes: Vec<(IrohPathMode, bool)> = menu
+            .actions
+            .iter()
+            .filter_map(|(action, _, enabled)| match action {
+                MenuAction::SetTransportMode(mode) => Some((*mode, *enabled)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            modes,
+            vec![
+                (IrohPathMode::Auto, true),
+                (IrohPathMode::RelayOnly, false),
+                (IrohPathMode::DirectOnly, true),
+            ]
+        );
+    }
+
+    /// Selecting a transport mode must request it from the application layer.
+    #[test]
+    fn selecting_a_transport_mode_emits_the_requested_mode() {
+        let mut app = app_with_own_peer(peer_id_for_test(64));
+        app.update(Action::SelectSidebarTab(SidebarTab::Relays));
+        app.update(Action::OpenContextMenu);
+        app.update(Action::Navigate(2));
+        app.update(Action::Activate);
+
+        assert!(app.overlay.overlay.is_none());
+        assert_eq!(
+            app.take_effect(),
+            Some(UiEffect::SetTransportMode(IrohPathMode::DirectOnly))
+        );
+    }
+
+    /// The relay menu must address relays by URL and only allow removing user ones.
+    #[test]
+    fn relay_menu_offers_toggle_and_user_only_removal() {
+        let mut app = app_with_own_peer(peer_id_for_test(65));
+        app.data.relays = vec![
+            RelayView {
+                id: 0,
+                url: "https://built-in.example.test.".to_owned(),
+                source: RelaySource::BuiltIn,
+                enabled: true,
+            },
+            RelayView {
+                id: 1,
+                url: "https://user.example.test.".to_owned(),
+                source: RelaySource::User,
+                enabled: false,
+            },
+        ];
+        app.update(Action::SelectSidebarTab(SidebarTab::Relays));
+        app.sidebar.relay_index = 0;
+        app.update(Action::OpenContextMenu);
+
+        let Some(Overlay::Context(menu)) = app.overlay.overlay.as_ref() else {
+            panic!("expected a relay context menu");
+        };
+        let toggle = menu
+            .actions
+            .iter()
+            .find(|(action, _, _)| matches!(action, MenuAction::ToggleRelay(_)))
+            .expect("toggle entry");
+        assert_eq!(
+            toggle.0,
+            MenuAction::ToggleRelay("https://built-in.example.test.".to_owned())
+        );
+        assert!(toggle.2);
+        let remove = menu
+            .actions
+            .iter()
+            .find(|(action, _, _)| matches!(action, MenuAction::RemoveRelay(_)))
+            .expect("remove entry");
+        assert!(!remove.2, "a built-in relay must not be removable");
+    }
+
+    /// Toggling a relay must request the opposite of its current state.
+    #[test]
+    fn toggling_a_disabled_relay_requests_enabling_it() {
+        let mut app = app_with_own_peer(peer_id_for_test(66));
+        app.data.relays = vec![RelayView {
+            id: 0,
+            url: "https://relay.example.test.".to_owned(),
+            source: RelaySource::User,
+            enabled: false,
+        }];
+        app.update(Action::SelectSidebarTab(SidebarTab::Relays));
+        app.update(Action::OpenContextMenu);
+        // Transport modes occupy the first three entries, then Add relay.
+        app.update(Action::Navigate(4));
+        app.update(Action::Activate);
+
+        assert_eq!(
+            app.take_effect(),
+            Some(UiEffect::SetRelayEnabled {
+                url: "https://relay.example.test.".to_owned(),
+                enabled: true,
+            })
+        );
+    }
+
+    /// The add-relay modal must reject unusable input inline.
+    #[test]
+    fn add_relay_modal_rejects_invalid_urls_inline() {
+        let mut app = app_with_own_peer(peer_id_for_test(67));
+        app.update(Action::SelectSidebarTab(SidebarTab::Relays));
+        app.update(Action::OpenContextMenu);
+        app.update(Action::Navigate(3));
+        app.update(Action::Activate);
+        assert!(matches!(
+            app.overlay.overlay,
+            Some(Overlay::AddRelay { .. })
+        ));
+
+        app.update(Action::Activate);
+        assert!(app.take_effect().is_none(), "empty input must not be sent");
+        assert!(matches!(
+            app.overlay.overlay,
+            Some(Overlay::AddRelay { ref error, .. }) if error.is_some()
+        ));
+
+        for ch in "not a relay".chars() {
+            app.update(Action::InsertChar(ch));
+        }
+        app.update(Action::Activate);
+        assert!(
+            app.take_effect().is_none(),
+            "invalid input must not reach the application layer"
+        );
+        assert!(matches!(
+            app.overlay.overlay,
+            Some(Overlay::AddRelay { ref error, .. }) if error.is_some()
+        ));
+    }
+
+    /// A valid relay URL must be forwarded for persistence.
+    #[test]
+    fn add_relay_modal_forwards_a_valid_url() {
+        let mut app = app_with_own_peer(peer_id_for_test(68));
+        app.update(Action::SelectSidebarTab(SidebarTab::Relays));
+        app.update(Action::OpenContextMenu);
+        app.update(Action::Navigate(3));
+        app.update(Action::Activate);
+
+        for ch in "https://relay.example.test.".chars() {
+            app.update(Action::InsertChar(ch));
+        }
+        app.update(Action::Activate);
+
+        assert!(app.overlay.overlay.is_none());
+        assert_eq!(
+            app.take_effect(),
+            Some(UiEffect::AddRelay {
+                url: "https://relay.example.test.".to_owned(),
+            })
+        );
+    }
+
+    /// Relay rows replaced by the application layer must be shown verbatim.
+    #[test]
+    fn relays_replaced_command_updates_the_displayed_rows() {
+        let mut app = app_with_own_peer(peer_id_for_test(69));
+        app.apply_command(UiCommand::RelaysReplaced(vec![RelayView {
+            id: 0,
+            url: "https://relay.example.test.".to_owned(),
+            source: RelaySource::User,
+            enabled: false,
+        }]));
+        assert_eq!(app.data.relays.len(), 1);
+        assert!(!app.data.relays[0].enabled);
+
+        app.apply_command(UiCommand::TransportModeChanged(IrohPathMode::DirectOnly));
+        assert_eq!(app.data.transport_mode, IrohPathMode::DirectOnly);
+    }
+
+    #[test]
+    fn open_clear_chat_menu_allows_action_after_connecting_becomes_connected() {
+        let peer = peer_id_for_test(39);
+        let mut contact = ContactView::from_peer_id(peer.clone());
+        contact.connection_state = ContactConnectionState::Connecting;
+        let mut app = app_with_contacts(vec![contact]);
+        seed_chat(&mut app, &peer, "clear me");
+        app.focus = Panel::Chat;
+
+        app.update(Action::OpenContextMenu);
+        app.apply_command(connection_state_changed(
+            peer.clone(),
+            ContactConnectionState::Connected,
+        ));
+        app.update(Action::Activate);
+        assert!(matches!(
+            app.overlay.overlay,
+            Some(Overlay::Confirm {
+                action: MenuAction::ClearChat(_),
+                ..
+            })
+        ));
+        app.update(Action::Navigate(1));
+        app.update(Action::Activate);
+
+        assert!(app.data.chats[&peer].is_empty());
+        assert!(!app.overlay_open());
+    }
+
+    #[test]
+    fn peer_connection_state_updates_existing_contact_and_ignores_unknown_peers() {
+        let peer = peer_id_for_test(1);
+        let unknown = peer_id_for_test(2);
+        let mut app = app_with_contacts(vec![ContactView::from_peer_id(peer.clone())]);
+        assert_eq!(
+            app.data.contacts[0].connection_state,
+            ContactConnectionState::NotConnected
+        );
+
+        app.apply_command(connection_state_changed(
+            peer.clone(),
+            ContactConnectionState::Connecting,
+        ));
+        assert_eq!(
+            app.data.contacts[0].connection_state,
+            ContactConnectionState::Connecting
+        );
+
+        app.apply_command(connection_state_changed(
+            peer.clone(),
+            ContactConnectionState::Connected,
+        ));
+        assert_eq!(
+            app.data.contacts[0].connection_state,
+            ContactConnectionState::Connected
+        );
+
+        app.apply_command(connection_state_changed(
+            unknown,
+            ContactConnectionState::Connected,
+        ));
+        assert_eq!(app.data.contacts.len(), 1);
+        assert_eq!(app.data.contacts[0].peer_id, peer);
+    }
+
+    #[test]
+    fn enriched_connection_updates_apply_path_and_retain_duration_across_path_migration() {
+        let peer = peer_id_for_test(41);
+        let mut app = app_with_contacts(vec![ContactView::from_peer_id(peer.clone())]);
+        let since = Instant::now();
+
+        app.apply_command(UiCommand::PeerConnectionStateChanged {
+            peer_id: peer.clone(),
+            state: ContactConnectionState::Connected,
+            selected_path: SelectedPath::new(
+                crate::domain::connection::SelectedPathKind::Relay,
+                Some("relay:https://relay.example.test.".into()),
+            ),
+            connected_since: Some(since),
+            recovery: ContactRecovery::idle(),
+        });
+        assert_eq!(
+            app.data.contacts[0].selected_path.kind,
+            crate::domain::connection::SelectedPathKind::Relay
+        );
+        assert_eq!(app.data.contacts[0].connected_since, Some(since));
+
+        app.apply_command(UiCommand::PeerConnectionStateChanged {
+            peer_id: peer.clone(),
+            state: ContactConnectionState::Connected,
+            selected_path: SelectedPath::new(
+                crate::domain::connection::SelectedPathKind::DirectIp,
+                Some("ip:192.0.2.10:44321".into()),
+            ),
+            connected_since: Some(since),
+            recovery: ContactRecovery::idle(),
+        });
+        assert_eq!(
+            app.data.contacts[0].selected_path.kind,
+            crate::domain::connection::SelectedPathKind::DirectIp
+        );
+        assert_eq!(
+            app.data.contacts[0].selected_path.remote_address.as_deref(),
+            Some("ip:192.0.2.10:44321")
+        );
+        assert_eq!(app.data.contacts[0].connected_since, Some(since));
+
+        let props = app.details_props();
+        assert!(props.connected_for.is_some());
+
+        app.apply_command(connection_state_changed(
+            peer,
+            ContactConnectionState::NotConnected,
+        ));
+        assert_eq!(app.data.contacts[0].selected_path, SelectedPath::unknown());
+        assert!(app.data.contacts[0].connected_since.is_none());
+        assert!(app.details_props().connected_for.is_none());
+    }
+
+    #[test]
+    fn connecting_animation_advances_only_while_a_contact_is_connecting() {
+        let peer = peer_id_for_test(1);
+        let mut contact = ContactView::from_peer_id(peer);
+        contact.connection_state = ContactConnectionState::Connecting;
+        let mut app = app_with_contacts(vec![contact]);
+
+        assert_eq!(app.sidebar_props().connecting_frame, 0);
+        app.advance_connecting_animation();
+        assert_eq!(app.sidebar_props().connecting_frame, 1);
+
+        for _ in 0..CONNECTING_FRAME_COUNT - 1 {
+            app.advance_connecting_animation();
+        }
+        assert_eq!(app.sidebar_props().connecting_frame, 0);
+
+        app.data.contacts[0].connection_state = ContactConnectionState::Connected;
+        app.advance_connecting_animation();
+        assert_eq!(app.sidebar_props().connecting_frame, 0);
+    }
+
+    #[test]
     fn late_events_for_removed_contact_do_not_recreate_local_history() {
         let peer = peer_id_for_test(1);
         let mut app = app_with_contacts(vec![ContactView::from_peer_id(peer.clone())]);
@@ -1198,6 +1989,19 @@ mod tests {
         for ch in body.chars() {
             app.update(Action::InsertChar(ch));
         }
+    }
+
+    fn seed_chat(app: &mut TuiApp, peer: &PeerId, body: &str) {
+        app.data.chats.insert(
+            peer.clone(),
+            vec![MessageView {
+                message_id: MessageId::new([7; 16]),
+                sender: MessageSender::Local,
+                timestamp: "00:00 UTC".into(),
+                body: body.into(),
+                delivery: Some(DeliveryState::Delivered),
+            }],
+        );
     }
 
     fn incoming(peer_id: PeerId, body: &str) -> UiCommand {

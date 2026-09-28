@@ -7,6 +7,7 @@ use ratatui::{
 };
 
 use crate::domain::identity::PeerId;
+use crate::network::chat::IrohPathMode;
 use crate::tui::{
     action::{Panel, SidebarTab},
     components::{editor::TextEditor, props::OverlayProps},
@@ -19,9 +20,17 @@ use crate::tui::{
 pub(crate) enum MenuAction {
     CopyOwnId,
     AddContact,
+    /// Requests an immediate reconnect for a contact that is not connected.
+    Reconnect(ContactId),
     RemoveContact(ContactId),
-    ToggleRelay(usize),
-    RemoveRelay(usize),
+    /// Applies a transport mode by rebuilding the endpoint.
+    SetTransportMode(IrohPathMode),
+    /// Enables or disables one configured relay, addressed by its URL.
+    ToggleRelay(String),
+    /// Opens the relay URL input modal.
+    AddRelay,
+    /// Removes a user-configured relay.
+    RemoveRelay(String),
     ClearChat(ContactId),
 }
 
@@ -35,6 +44,11 @@ pub(crate) struct ContextMenu {
 pub(crate) enum Overlay {
     Context(ContextMenu),
     AddContact {
+        editor: TextEditor,
+        error: Option<String>,
+    },
+    /// Relay URL entry, mirroring [`Overlay::AddContact`].
+    AddRelay {
         editor: TextEditor,
         error: Option<String>,
     },
@@ -60,11 +74,28 @@ pub fn render_overlay(
             action,
             confirm_selected,
         }) => render_confirm(frame, area, action, *confirm_selected, config, theme),
-        Some(Overlay::AddContact { editor, error }) => render_add_contact(
+        Some(Overlay::AddContact { editor, error }) => render_text_entry(
             frame,
             area,
-            editor.text(),
-            editor.cursor(),
+            TextEntryModal {
+                title: " Add contact ",
+                hint: "Paste Iroh EndpointId",
+                action_hint: "Enter Add   Esc Cancel",
+            },
+            editor,
+            error.as_deref(),
+            config,
+            theme,
+        ),
+        Some(Overlay::AddRelay { editor, error }) => render_text_entry(
+            frame,
+            area,
+            TextEntryModal {
+                title: " Add relay ",
+                hint: "Paste relay URL (https://…)",
+                action_hint: "Enter Add   Esc Cancel",
+            },
+            editor,
             error.as_deref(),
             config,
             theme,
@@ -116,7 +147,21 @@ fn render_context(
             let text = if *enabled {
                 (*label).to_owned()
             } else {
-                format!("{label} (built-in)")
+                // Every disabled action states why it is unavailable, so a
+                // greyed-out row never looks like a rendering glitch.
+                let hint = match action {
+                    MenuAction::RemoveContact(_) | MenuAction::ClearChat(_) => {
+                        "connection check in progress"
+                    }
+                    MenuAction::RemoveRelay(_) => "built-in",
+                    MenuAction::Reconnect(_) => "already connected",
+                    MenuAction::SetTransportMode(_) => "current mode",
+                    MenuAction::CopyOwnId
+                    | MenuAction::AddContact
+                    | MenuAction::AddRelay
+                    | MenuAction::ToggleRelay(_) => "unavailable",
+                };
+                format!("{label} ({hint})")
             };
             ListItem::new(Line::from(Span::styled(text, Style::new().fg(color))))
         })
@@ -141,36 +186,49 @@ fn render_context(
     );
 }
 
-fn render_add_contact(
+/// Static text of one single-line entry modal.
+///
+/// Shared so every entry modal uses the same geometry, colours, and action hint
+/// placement, and so a new entry modal is a configuration change rather than a
+/// copy of an existing renderer.
+struct TextEntryModal {
+    /// Modal border title.
+    title: &'static str,
+    /// One-line description of what to enter.
+    hint: &'static str,
+    /// Key hint shown under the input line.
+    action_hint: &'static str,
+}
+
+fn render_text_entry(
     frame: &mut Frame,
     area: Rect,
-    draft: &str,
-    cursor: usize,
+    modal: TextEntryModal,
+    editor: &TextEditor,
     error: Option<&str>,
     config: &OverlayConfig,
     theme: &UiTheme,
 ) {
+    let draft = editor.text();
+    let cursor = editor.cursor();
     let height = if error.is_some() { 9 } else { 8 };
     let rect = modal_rect(area, config.confirmation_width.max(56), height);
     frame.render_widget(Clear, rect);
     let block = Block::new()
         .borders(Borders::ALL)
-        .title(" Add contact ")
+        .title(modal.title)
         .style(Style::new().fg(theme.text).bg(theme.panel))
         .border_style(Style::new().fg(theme.blue));
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
 
     let mut lines = vec![
-        Line::from(Span::styled(
-            "Paste Iroh EndpointId",
-            Style::new().fg(theme.muted),
-        )),
+        Line::from(Span::styled(modal.hint, Style::new().fg(theme.muted))),
         Line::from(""),
         draft_line(draft, cursor, inner.width as usize, theme),
         Line::from(""),
         Line::from(Span::styled(
-            "Enter Add   Esc Cancel",
+            modal.action_hint,
             Style::new().fg(theme.muted),
         )),
     ];
@@ -287,7 +345,9 @@ fn render_confirm(
         MenuAction::RemoveContact(_) => "Remove this contact?",
         MenuAction::RemoveRelay(_) => "Remove this relay?",
         MenuAction::ClearChat(_) => "Clear this chat?",
-        MenuAction::ToggleRelay(_) => "Apply this change?",
+        MenuAction::ToggleRelay(_) | MenuAction::SetTransportMode(_) => "Apply this change?",
+        MenuAction::Reconnect(_) => "Reconnect now?",
+        MenuAction::AddRelay => "Add this relay?",
         MenuAction::CopyOwnId | MenuAction::AddContact => "Confirm?",
     };
     let rect = modal_rect(area, config.confirmation_width, config.confirmation_height);

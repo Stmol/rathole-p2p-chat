@@ -1,4 +1,7 @@
+mod delivery;
 mod framing;
+mod iroh_stream;
+mod path_diagnostics;
 mod session;
 mod transport;
 
@@ -20,7 +23,7 @@ use tokio::{
     task::JoinHandle,
 };
 
-use crate::domain::identity::PeerId;
+use crate::domain::{connection::ContactConnectionState, identity::PeerId};
 use crate::network::identity::peer_id_to_endpoint_id;
 use crate::protocol::{MessageId, RejectionCode, ValidationError};
 
@@ -33,6 +36,7 @@ pub const MAX_INBOUND_SESSIONS: usize = 64;
 pub const MAX_INBOUND_STREAM_HANDLERS: usize = 64;
 #[doc(hidden)]
 pub const MAX_INBOUND_HANDLERS: usize = MAX_INBOUND_SESSIONS;
+pub const MAX_OUTBOUND_DIALS: usize = 8;
 pub const INBOUND_STREAM_TIMEOUT: Duration = Duration::from_secs(5);
 pub const PATH_MODE_ENV: &str = "RATHOLE_IROH_PATH_MODE";
 
@@ -41,6 +45,73 @@ pub const DELIVERY_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[cfg(test)]
 pub const DELIVERY_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Per-attempt budget for one outbound contact dial.
+///
+/// The budget covers acquiring an outbound-dial permit and completing the Iroh
+/// handshake. It deliberately does not cover relay readiness, which is awaited
+/// separately and bounded by
+/// [`DialRetryPolicy::transport_ready_timeout`].
+///
+/// The production value is larger than the first alpha value of five seconds
+/// because a single attempt can legitimately need to resolve the peer through
+/// the address lookup service (Iroh bounds a DNS query at three seconds), wait
+/// for a relay connection attempt to fail over to the next candidate, and only
+/// then complete the QUIC handshake.
+#[cfg(not(test))]
+pub const CONNECTION_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[cfg(test)]
+pub const CONNECTION_DIAL_TIMEOUT: Duration = Duration::from_millis(100);
+
+/// Production schedule for re-establishing a contact session's transport.
+///
+/// The transport must recover on its own for as long as the contact remains in
+/// the local allowlist, the application is running, and the selected transport
+/// mode can reach the peer at all. This policy bounds that recovery: retries are
+/// delayed, grow geometrically, and are capped so a permanently unreachable
+/// contact cannot generate unbounded dial traffic.
+///
+/// The policy is part of [`ChatTransportConfig`] so tests can shorten every
+/// delay without changing the production contract.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DialRetryPolicy {
+    /// Delay before the first retry after a failed attempt.
+    ///
+    /// Each consecutive failure doubles the delay up to
+    /// [`Self::max_backoff`]. The applied delay carries a small random jitter so
+    /// two peers that lost the same connection do not dial in lockstep.
+    pub initial_backoff: Duration,
+    /// Upper bound for one scheduled retry delay.
+    pub max_backoff: Duration,
+    /// Delay before re-dialing after an established connection was lost.
+    ///
+    /// This is intentionally shorter than [`Self::initial_backoff`]: losing a
+    /// working connection is usually a transient network event, whereas a failed
+    /// dial may mean the peer is simply not running yet.
+    pub reconnect_delay: Duration,
+    /// Maximum time to wait for relay readiness before the first dial of a
+    /// session.
+    ///
+    /// `Endpoint::bind` returns before Iroh has selected a relay, so a dial
+    /// started immediately after binding competes with relay selection. Waiting
+    /// (bounded) for at least one home relay removes that race. The wait is
+    /// skipped entirely for transport modes without relays, and a timeout is
+    /// mandatory because Iroh's readiness future never completes without a
+    /// working WAN connection.
+    pub transport_ready_timeout: Duration,
+}
+
+impl Default for DialRetryPolicy {
+    fn default() -> Self {
+        Self {
+            initial_backoff: Duration::from_secs(1),
+            max_backoff: Duration::from_secs(30),
+            reconnect_delay: Duration::from_millis(500),
+            transport_ready_timeout: Duration::from_secs(10),
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct ChatClient {
@@ -52,10 +123,26 @@ pub struct ChatTransport {
     accept_task: JoinHandle<()>,
 }
 
+/// Configured transport mode for the chat endpoint.
+///
+/// This is a local policy input, not a report of the path Iroh actually
+/// selected. Each mode maps to a concrete transport composition described by
+/// [`TransportPlan`].
+/// Converts configured relay servers into the relay URLs Iroh accepts.
+pub use transport::relay_urls_from_servers;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum IrohPathMode {
+    /// Relays plus direct IP paths. Iroh picks the best usable path and falls
+    /// back to the relay whenever a direct path is not available.
     Auto,
+    /// Relays only. Direct IP transports are removed from the endpoint, which
+    /// also makes hole punching impossible.
     RelayOnly,
+    /// Direct IP paths only. Relays are disabled, so the endpoint cannot
+    /// traverse a restrictive NAT and can only reach a peer whose address it can
+    /// resolve locally or through the address lookup service.
+    DirectOnly,
 }
 
 impl IrohPathMode {
@@ -63,8 +150,9 @@ impl IrohPathMode {
         match value {
             "auto" => Ok(Self::Auto),
             "relay-only" => Ok(Self::RelayOnly),
+            "direct-only" => Ok(Self::DirectOnly),
             _ => Err(format!(
-                "invalid {PATH_MODE_ENV} value {value:?}; expected auto or relay-only"
+                "invalid {PATH_MODE_ENV} value {value:?}; expected auto, relay-only, or direct-only"
             )),
         }
     }
@@ -73,19 +161,89 @@ impl IrohPathMode {
         match self {
             Self::Auto => "auto",
             Self::RelayOnly => "relay-only",
+            Self::DirectOnly => "direct-only",
+        }
+    }
+
+    /// Human-readable label for the contact details panel.
+    pub fn display_label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (relay + direct)",
+            Self::RelayOnly => "Relay only",
+            Self::DirectOnly => "Direct only (no relay)",
+        }
+    }
+
+    /// Reports whether this mode configures relay transports at all.
+    ///
+    /// Used to decide whether waiting for relay readiness can ever succeed. A
+    /// mode without relays can never satisfy that wait, so callers must skip it
+    /// instead of burning a full timeout.
+    pub fn uses_relay(self) -> bool {
+        match self {
+            Self::Auto | Self::RelayOnly => true,
+            Self::DirectOnly => false,
+        }
+    }
+
+    /// Returns the transport composition this mode requests.
+    pub fn transport_plan(self) -> TransportPlan {
+        match self {
+            Self::Auto => TransportPlan {
+                relay: true,
+                direct_ip: true,
+            },
+            Self::RelayOnly => TransportPlan {
+                relay: true,
+                direct_ip: false,
+            },
+            Self::DirectOnly => TransportPlan {
+                relay: false,
+                direct_ip: true,
+            },
         }
     }
 }
 
+/// Transport composition requested by an [`IrohPathMode`].
+///
+/// Kept as a separate value so the mode-to-transport mapping is testable without
+/// binding a socket: Iroh's endpoint builder exposes no way to read back the
+/// transport set it was given.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TransportPlan {
+    /// Whether relay transports are configured.
+    pub relay: bool,
+    /// Whether direct IP transports are configured.
+    ///
+    /// Disabling these removes direct paths and hole punching together, because
+    /// hole punching is performed over IP transports.
+    pub direct_ip: bool,
+}
+
+/// Transport configuration for one chat session.
+///
+/// This value is owned by the transport for the lifetime of a bound endpoint
+/// because Iroh fixes relay selection and the enabled transport set at bind
+/// time. Applying a different configuration therefore requires rebinding the
+/// endpoint, which keeps the same device secret and therefore the same
+/// [`PeerId`] while dropping every live connection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ChatTransportConfig {
+    /// Configured transport mode, not the observed selected path.
     pub path_mode: IrohPathMode,
+    /// Per-attempt outbound dial budget.
+    pub dial_timeout: Duration,
+    /// Recovery schedule used while a contact session is not connected.
+    pub retry: DialRetryPolicy,
 }
 
 impl Default for ChatTransportConfig {
     fn default() -> Self {
         Self {
             path_mode: IrohPathMode::Auto,
+            dial_timeout: CONNECTION_DIAL_TIMEOUT,
+            retry: DialRetryPolicy::default(),
         }
     }
 }
@@ -96,6 +254,43 @@ pub struct IncomingText {
     pub message_id: MessageId,
     pub sent_at_unix_ms: i64,
     pub body: String,
+}
+
+/// Runtime connection update for a known contact.
+///
+/// Carries the coarse session state plus selected-path diagnostics, an optional
+/// monotonic logical-session start time, and the current recovery diagnostics of
+/// the session's outbound dial plan.
+///
+/// Path, duration, and recovery fields are runtime-only and must not introduce
+/// Iroh types into application or TUI data, and must never be persisted. The
+/// recovery fields describe this process's own dial scheduling; they are not
+/// remote presence and not a promise that a future attempt will succeed.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PeerConnectionEvent {
+    /// Local contact this update belongs to.
+    pub peer_id: PeerId,
+    /// Coarse externally visible session state.
+    pub state: ContactConnectionState,
+    /// Selected transport path at the time of publication.
+    pub selected_path: crate::domain::connection::SelectedPath,
+    /// Monotonic start of the current logical `Connected` period.
+    pub connected_since: Option<std::time::Instant>,
+    /// Number of consecutive failed outbound dials since the last connection.
+    ///
+    /// Zero while no attempt has failed, including while a dial is in flight.
+    pub dial_failures: u32,
+    /// Monotonic time of the next scheduled outbound dial, when one exists.
+    ///
+    /// `None` when a dial is currently in flight, when the session is connected,
+    /// or when no further attempt is scheduled. Absolute rather than relative so
+    /// a renderer can compute a live countdown without drift between publication
+    /// and display.
+    pub next_dial_at: Option<std::time::Instant>,
+    /// Most recent dial failure as a display string, when any.
+    ///
+    /// Runtime-only diagnostic text; never parsed and never persisted.
+    pub last_dial_error: Option<String>,
 }
 
 pub struct DeliveryHandle {
@@ -110,6 +305,7 @@ pub struct DeliveryReceipt {
     pub received_at_unix_ms: i64,
 }
 
+/// Errors that prevent a chat transport from starting.
 #[derive(Debug, Error)]
 pub enum ChatStartError {
     #[error("stored contact is not a valid Iroh EndpointId: {0}")]
@@ -120,12 +316,29 @@ pub enum ChatStartError {
     Shutdown(String),
     #[error("invalid Iroh path mode: {0}")]
     InvalidPathMode(String),
+    /// A relay URL could not be used by the transport.
+    ///
+    /// Reported instead of dropping the entry, because a dropped relay silently
+    /// changes which servers the endpoint contacts.
+    #[error("relay URL {url:?} is unusable: {reason}")]
+    UnusableRelay { url: String, reason: String },
+    /// A relay-using transport mode was requested without an enabled relay.
+    ///
+    /// Reported instead of substituting another relay set, because the
+    /// substitution would contradict the configuration the user set and the TUI
+    /// displayed.
+    #[error("transport mode {mode} requires at least one enabled relay, but none is configured")]
+    NoEnabledRelay { mode: &'static str },
 }
 
 #[derive(Clone, Debug, Error)]
 pub enum DeliveryError {
     #[error("peer is not a local contact")]
     NotAContact,
+    #[error("peer connection is still being checked")]
+    PeerConnectionPending,
+    #[error("peer is not connected")]
+    PeerNotConnected,
     #[error("message body is invalid: {0}")]
     Validation(#[from] ValidationError),
     #[error("delivery timed out after {DELIVERY_TIMEOUT:?}")]
@@ -166,18 +379,23 @@ impl ContactAllowlist {
         self.0.read().await.contains(peer)
     }
 
+    pub(super) async fn snapshot(&self) -> HashSet<EndpointId> {
+        self.0.read().await.clone()
+    }
+
     pub(super) async fn replace_peer_ids(
         &self,
         peers: impl IntoIterator<Item = PeerId>,
-    ) -> Result<HashSet<EndpointId>> {
+    ) -> Result<(HashSet<EndpointId>, HashSet<EndpointId>)> {
         let replacement = peers
             .into_iter()
             .map(|peer_id| peer_id_to_endpoint_id(&peer_id))
             .collect::<Result<HashSet<_>>>()?;
         let mut current = self.0.write().await;
         let removed = current.difference(&replacement).cloned().collect();
+        let added = replacement.difference(&*current).cloned().collect();
         *current = replacement;
-        Ok(removed)
+        Ok((added, removed))
     }
 }
 
@@ -278,12 +496,78 @@ mod path_mode_tests {
     use super::*;
 
     #[test]
-    fn path_mode_parser_rejects_unknown_values() {
+    fn path_mode_parser_accepts_every_documented_mode() {
         assert_eq!(IrohPathMode::parse("auto"), Ok(IrohPathMode::Auto));
         assert_eq!(
             IrohPathMode::parse("relay-only"),
             Ok(IrohPathMode::RelayOnly)
         );
+        assert_eq!(
+            IrohPathMode::parse("direct-only"),
+            Ok(IrohPathMode::DirectOnly)
+        );
         assert!(IrohPathMode::parse("direct").is_err());
+        assert!(IrohPathMode::parse("").is_err());
+    }
+
+    /// Every mode must round-trip through its stable log label.
+    #[test]
+    fn path_mode_labels_round_trip_through_parse() {
+        for mode in [
+            IrohPathMode::Auto,
+            IrohPathMode::RelayOnly,
+            IrohPathMode::DirectOnly,
+        ] {
+            assert_eq!(IrohPathMode::parse(mode.as_str()), Ok(mode));
+            assert!(!mode.display_label().is_empty());
+        }
+    }
+
+    /// Each mode's relay capability must agree with its transport plan.
+    #[test]
+    fn relay_capability_matches_the_transport_plan() {
+        for mode in [
+            IrohPathMode::Auto,
+            IrohPathMode::RelayOnly,
+            IrohPathMode::DirectOnly,
+        ] {
+            assert_eq!(mode.uses_relay(), mode.transport_plan().relay, "{mode:?}");
+        }
+    }
+
+    /// The mode-to-transport mapping must match the documented contract.
+    #[test]
+    fn transport_plans_match_the_documented_modes() {
+        assert_eq!(
+            IrohPathMode::Auto.transport_plan(),
+            TransportPlan {
+                relay: true,
+                direct_ip: true
+            }
+        );
+        assert_eq!(
+            IrohPathMode::RelayOnly.transport_plan(),
+            TransportPlan {
+                relay: true,
+                direct_ip: false
+            }
+        );
+        assert_eq!(
+            IrohPathMode::DirectOnly.transport_plan(),
+            TransportPlan {
+                relay: false,
+                direct_ip: true
+            }
+        );
+    }
+
+    /// The shipped recovery schedule must stay bounded and ordered.
+    #[test]
+    fn default_retry_policy_is_bounded_and_ordered() {
+        let policy = DialRetryPolicy::default();
+        assert!(policy.initial_backoff > Duration::ZERO);
+        assert!(policy.initial_backoff <= policy.max_backoff);
+        assert!(policy.reconnect_delay <= policy.initial_backoff);
+        assert!(policy.transport_ready_timeout > Duration::ZERO);
     }
 }

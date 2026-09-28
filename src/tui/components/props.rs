@@ -1,3 +1,6 @@
+use std::time::Duration;
+
+use crate::network::chat::IrohPathMode;
 use crate::tui::{
     action::{ChatMode, Panel, SidebarTab},
     components::overlay::Overlay,
@@ -10,6 +13,7 @@ pub(crate) struct SidebarProps<'a> {
     pub contacts: &'a [ContactView],
     pub relays: &'a [RelayView],
     pub selected: usize,
+    pub connecting_frame: usize,
 }
 
 pub(crate) struct ChatProps<'a> {
@@ -28,6 +32,13 @@ pub(crate) struct DetailsProps<'a> {
     pub tab: SidebarTab,
     pub contact: Option<&'a ContactView>,
     pub relay: Option<&'a RelayView>,
+    /// Transport mode the live endpoint is actually bound with.
+    ///
+    /// Distinct from a contact's observed selected path: the mode is the local
+    /// policy input, while the selected path is what Iroh currently uses.
+    pub transport_mode: IrohPathMode,
+    /// Live elapsed logical connection duration derived at the composition boundary.
+    pub connected_for: Option<Duration>,
     pub scroll: u16,
 }
 

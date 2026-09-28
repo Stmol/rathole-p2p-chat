@@ -1,6 +1,5 @@
 mod action;
 mod app;
-mod component;
 mod components;
 mod config;
 mod input;
@@ -24,7 +23,7 @@ use crossterm::{
 use ratatui::{Terminal, backend::CrosstermBackend};
 
 pub(crate) use app::{TuiApp, UiCommand, UiEffect};
-pub(crate) use model::{ContactView, DeliveryState, TuiData};
+pub(crate) use model::{ContactView, DeliveryState, RelayView, TuiData};
 
 pub(crate) fn run(
     data: TuiData,
@@ -86,12 +85,20 @@ fn run_loop(
 
     let blink_interval = Duration::from_millis(500);
     let mut next_blink = Instant::now() + blink_interval;
+    let connecting_frame_interval = Duration::from_millis(125);
+    let mut next_connecting_frame = Instant::now() + connecting_frame_interval;
 
     while !app.should_quit {
         drain_commands(&mut app, &command_rx);
+        let now = Instant::now();
+        if now >= next_connecting_frame {
+            app.advance_connecting_animation();
+            next_connecting_frame = now + connecting_frame_interval;
+        }
         terminal.draw(|frame| ui::render(frame, &app))?;
         let timeout = next_blink
             .saturating_duration_since(Instant::now())
+            .min(next_connecting_frame.saturating_duration_since(Instant::now()))
             .min(Duration::from_millis(50));
         if event::poll(timeout)? {
             match event::read()? {
@@ -143,6 +150,26 @@ fn dispatch_effect(app: &mut TuiApp, effect_tx: &tokio::sync::mpsc::Sender<UiEff
         UiEffect::RemoveContact(peer_id) => (
             "ui_effect_remove_contact_dispatched",
             LogFields::default().peer(peer_id),
+        ),
+        UiEffect::RetryContact(peer_id) => (
+            "ui_effect_retry_contact_dispatched",
+            LogFields::default().peer(peer_id),
+        ),
+        UiEffect::SetTransportMode(mode) => (
+            "ui_effect_set_transport_mode_dispatched",
+            LogFields::default().detail("path_mode", mode.as_str()),
+        ),
+        UiEffect::SetRelayEnabled { url, .. } => (
+            "ui_effect_set_relay_enabled_dispatched",
+            LogFields::default().detail("relay_url", url.clone()),
+        ),
+        UiEffect::AddRelay { url } => (
+            "ui_effect_add_relay_dispatched",
+            LogFields::default().detail("relay_url", url.clone()),
+        ),
+        UiEffect::RemoveRelay { url } => (
+            "ui_effect_remove_relay_dispatched",
+            LogFields::default().detail("relay_url", url.clone()),
         ),
         UiEffect::CopyText(text) => (
             "ui_effect_copy_text_dispatched",

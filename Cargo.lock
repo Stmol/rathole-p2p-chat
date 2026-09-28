@@ -3813,7 +3813,7 @@ dependencies = [
 
 [[package]]
 name = "rathole"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "anyhow",
  "arboard",
@@ -3823,6 +3823,7 @@ dependencies = [
  "directories",
  "iroh",
  "keyring",
+ "n0-future",
  "predicates",
  "rand 0.10.2",
  "ratatui",
