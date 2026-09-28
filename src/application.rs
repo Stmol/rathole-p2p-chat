@@ -23,6 +23,7 @@ use crate::{
         ContactRepository, DeviceKeyStore, RelayRepository, STORAGE_PROFILE_ENV, StorageProfile,
         TomlContactRepository, TomlRelayRepository,
     },
+    tracing_log,
     tui::{self, RelayView, TuiData},
 };
 
@@ -95,7 +96,9 @@ pub async fn run(cli: Cli) -> Result<()> {
             let mut keys = storage_profile.device_key_store(&data_dir)?;
             let (bootstrap, secret_key) = bootstrap_identity(keys.as_mut())?;
             let logger = Logger::init(&data_dir, &bootstrap.peer_id)?;
+            let trace_path = tracing_log::init(logger.path())?;
             eprintln!("Rathole debug log: {}", logger.path().display());
+            eprintln!("Rathole iroh trace: {}", trace_path.display());
             logging::log_event(
                 "application",
                 "identity_ready",

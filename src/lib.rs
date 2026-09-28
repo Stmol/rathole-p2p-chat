@@ -13,4 +13,5 @@ pub(crate) mod logging;
 pub mod network;
 pub mod protocol;
 pub mod storage;
+pub(crate) mod tracing_log;
 pub mod tui;

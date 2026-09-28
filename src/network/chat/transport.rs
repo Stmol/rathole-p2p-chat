@@ -14,13 +14,12 @@ use std::{
     sync::Arc,
 };
 
-#[cfg(test)]
-use std::sync::atomic::{AtomicUsize, Ordering};
-
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, SecretKey,
     endpoint::{Connection, presets},
 };
+#[cfg(test)]
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 // Relay selection is only configured when a real endpoint is built: the test
 // endpoint always disables relays, so this import is production-only.
 #[cfg(not(test))]
@@ -60,6 +59,18 @@ pub(super) struct TransportInner {
     pub(super) dial_attempts: AtomicUsize,
     #[cfg(test)]
     pub(super) dial_peak_occupancy: AtomicUsize,
+    #[cfg(test)]
+    pub(super) standby_connections: AtomicUsize,
+    #[cfg(test)]
+    pub(super) standby_active: AtomicUsize,
+    /// Test-only override of the standby decision.
+    ///
+    /// The test endpoint binds a loopback-only endpoint with relays disabled, so
+    /// its selected path is always direct and the production predicate can never
+    /// retain anything. This flag lets the retention state machine itself be
+    /// exercised without pretending a relay path exists.
+    #[cfg(test)]
+    pub(super) force_standby_retention: AtomicBool,
 }
 
 impl TransportInner {
@@ -87,7 +98,26 @@ impl TransportInner {
             dial_attempts: AtomicUsize::new(0),
             #[cfg(test)]
             dial_peak_occupancy: AtomicUsize::new(0),
+            #[cfg(test)]
+            standby_connections: AtomicUsize::new(0),
+            #[cfg(test)]
+            standby_active: AtomicUsize::new(0),
+            #[cfg(test)]
+            force_standby_retention: AtomicBool::new(false),
         }
+    }
+
+    /// Records that a session retained a non-preferred connection as a candidate.
+    #[cfg(test)]
+    pub(super) fn record_standby_held(&self) {
+        self.standby_connections.fetch_add(1, Ordering::AcqRel);
+        self.standby_active.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Records that a retained candidate left the standby set for any reason.
+    #[cfg(test)]
+    pub(super) fn record_standby_cleared(&self) {
+        self.standby_active.fetch_sub(1, Ordering::AcqRel);
     }
 
     /// Reports whether this endpoint actually configures relay transports.
@@ -407,6 +437,13 @@ pub(super) async fn bind(
 
 async fn accept_loop(inner: Arc<TransportInner>) {
     while let Some(incoming) = inner.endpoint.accept().await {
+        // Read the transport-level origin before the handshake starts. It is the
+        // only attribution available when the handshake itself fails, which is
+        // exactly the case that otherwise leaves an unattributable rejection in
+        // the log. It is diagnostic data: authorization still uses the
+        // authenticated `EndpointId` of an established connection, never this.
+        let remote_addr = format!("{:?}", incoming.remote_addr());
+        let remote_addr_validated = incoming.remote_addr_validated().to_string();
         let Some(admission) = inner
             .inbound_connection_admissions
             .clone()
@@ -416,7 +453,9 @@ async fn accept_loop(inner: Arc<TransportInner>) {
             logging::log_warn(
                 "transport",
                 "connection_rejected",
-                LogFields::default().reason("inbound_handler_budget"),
+                LogFields::default()
+                    .reason("inbound_handler_budget")
+                    .detail("remote_addr", remote_addr),
             );
             incoming.refuse();
             continue;
@@ -430,7 +469,10 @@ async fn accept_loop(inner: Arc<TransportInner>) {
                     logging::log_warn(
                         "transport",
                         "incoming_connection_failed",
-                        LogFields::default().error(&error),
+                        LogFields::default()
+                            .error(&error)
+                            .detail("remote_addr", remote_addr)
+                            .detail("remote_addr_validated", remote_addr_validated),
                     );
                     return;
                 }
@@ -685,6 +727,26 @@ impl ChatTransport {
     #[cfg(test)]
     pub(crate) fn dial_peak_occupancy(&self) -> usize {
         self.inner.dial_peak_occupancy.load(Ordering::Acquire)
+    }
+
+    /// Number of non-preferred connections retained as direct-path candidates.
+    #[cfg(test)]
+    pub(crate) fn standby_connection_count(&self) -> usize {
+        self.inner.standby_connections.load(Ordering::Acquire)
+    }
+
+    /// Number of retained candidates that are currently held.
+    #[cfg(test)]
+    pub(crate) fn standby_active_count(&self) -> usize {
+        self.inner.standby_active.load(Ordering::Acquire)
+    }
+
+    /// Overrides the standby decision for this test transport.
+    #[cfg(test)]
+    pub(crate) fn set_force_standby_retention(&self, forced: bool) {
+        self.inner
+            .force_standby_retention
+            .store(forced, Ordering::Release);
     }
 }
 

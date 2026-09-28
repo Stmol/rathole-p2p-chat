@@ -10,8 +10,8 @@ use super::transport::{
 };
 use super::{
     CHAT_ALPN, ChatClient, ChatTransport, ChatTransportConfig, DeliveryError, DialRetryPolicy,
-    INBOUND_STREAM_TIMEOUT, IncomingText, MAX_OUTBOUND_DIALS, OUTGOING_QUEUE_CAPACITY,
-    PeerConnectionEvent,
+    INBOUND_STREAM_TIMEOUT, IncomingText, IrohPathMode, MAX_OUTBOUND_DIALS,
+    OUTGOING_QUEUE_CAPACITY, PeerConnectionEvent,
 };
 use crate::domain::connection::{ContactConnectionState, SelectedPathKind};
 use crate::domain::identity::PeerId;
@@ -212,6 +212,38 @@ async fn wait_for_dial_attempts(peer: &TestPeer, expected: usize) {
         assert!(
             tokio::time::Instant::now() < deadline,
             "timed out waiting for {expected} dial attempts; observed {attempts}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Waits until a session has retained at least one direct-path candidate.
+async fn wait_for_standby_hold(transport: &ChatTransport) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let retained = transport.standby_connection_count();
+        if retained >= 1 {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for a retained direct-path candidate"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Waits until every retained candidate has been released.
+async fn wait_for_standby_release(transport: &ChatTransport) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let active = transport.standby_active_count();
+        if active == 0 {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {active} retained candidate(s) to be released"
         );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
@@ -1297,6 +1329,88 @@ async fn lost_connection_triggers_redial() {
     wait_for_dial_attempts(&dialer, attempts_while_connected + 1).await;
 
     dialer.transport.shutdown().await.unwrap();
+}
+
+/// Iroh starts a NAT-traversal round only from a client-side connection, so the
+/// connection a session did not select must survive long enough for both peers to
+/// attempt a direct path — and must still be released afterwards.
+#[tokio::test]
+async fn a_non_preferred_connection_is_retained_and_then_released() {
+    let alice_secret = SecretKey::from_bytes(&[121; 32]);
+    let bob_secret = SecretKey::from_bytes(&[122; 32]);
+    let alice_id = peer_id_from_secret(&alice_secret);
+    let bob_id = peer_id_from_secret(&bob_secret);
+
+    let alice = local_peer(alice_secret, []).await;
+    let bob = local_peer(bob_secret, []).await;
+    connect_test_routes(&alice, &bob).await;
+    // The test endpoint has no relay path, so the production predicate would
+    // never retain anything here; the override exercises the retention itself.
+    alice.transport.set_force_standby_retention(true);
+    bob.transport.set_force_standby_retention(true);
+    alice
+        .transport
+        .replace_contacts([bob_id.clone()])
+        .await
+        .unwrap();
+    bob.transport
+        .replace_contacts([alice_id.clone()])
+        .await
+        .unwrap();
+
+    // Both peers dial on contact creation, so each side ends up with two
+    // connections and retains the one it did not select.
+    wait_for_standby_hold(&alice.transport).await;
+    wait_for_standby_hold(&bob.transport).await;
+
+    // The candidate is a temporary measure: it must leave the standby set once
+    // the direct path is selected or the hold window expires.
+    wait_for_standby_release(&alice.transport).await;
+    wait_for_standby_release(&bob.transport).await;
+
+    // Retaining a candidate must not disturb the session itself.
+    wait_for_peer_state(&alice, &bob_id, ContactConnectionState::Connected).await;
+    wait_for_peer_state(&bob, &alice_id, ContactConnectionState::Connected).await;
+
+    alice.transport.shutdown().await.unwrap();
+    bob.transport.shutdown().await.unwrap();
+}
+
+/// A mode that configures no relays has no slower path to improve on, so a
+/// session there must never spend a second connection on a candidate.
+#[tokio::test]
+async fn a_direct_only_session_does_not_retain_a_candidate() {
+    let config = ChatTransportConfig {
+        path_mode: IrohPathMode::DirectOnly,
+        ..handshake_transport_config()
+    };
+    let alice_secret = SecretKey::from_bytes(&[123; 32]);
+    let bob_secret = SecretKey::from_bytes(&[124; 32]);
+    let alice_id = peer_id_from_secret(&alice_secret);
+    let bob_id = peer_id_from_secret(&bob_secret);
+
+    let alice = local_peer_with_config(alice_secret, [], config).await;
+    let bob = local_peer_with_config(bob_secret, [], config).await;
+    connect_test_routes(&alice, &bob).await;
+    alice
+        .transport
+        .replace_contacts([bob_id.clone()])
+        .await
+        .unwrap();
+    bob.transport
+        .replace_contacts([alice_id.clone()])
+        .await
+        .unwrap();
+    wait_for_peer_state(&alice, &bob_id, ContactConnectionState::Connected).await;
+    wait_for_peer_state(&bob, &alice_id, ContactConnectionState::Connected).await;
+    // Give a retained candidate time to appear if the gate were missing.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    assert_eq!(alice.transport.standby_connection_count(), 0);
+    assert_eq!(bob.transport.standby_connection_count(), 0);
+
+    alice.transport.shutdown().await.unwrap();
+    bob.transport.shutdown().await.unwrap();
 }
 
 /// Recovery must stop once the session is shut down.

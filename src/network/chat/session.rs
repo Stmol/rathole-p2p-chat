@@ -41,6 +41,8 @@ use tokio::{
     time::Instant,
 };
 
+#[cfg(test)]
+use super::IrohPathMode;
 use super::delivery::{
     DeliveryStage, DeliveryStream, inbound_exchange, outbound_exchange, with_deadline,
 };
@@ -49,10 +51,11 @@ use super::path_diagnostics::{path_event_details, selected_path_from_connection}
 use super::transport::TransportInner;
 use super::{
     CompletionSlot, DeliveryCancellation, DeliveryError, DeliveryReceipt, DialRetryPolicy,
-    INBOUND_STREAM_TIMEOUT, OUTGOING_QUEUE_CAPACITY, PeerConnectionEvent, resolve_once,
+    INBOUND_STREAM_TIMEOUT, MAX_STANDBY_CONNECTIONS_PER_PEER, OUTGOING_QUEUE_CAPACITY,
+    PeerConnectionEvent, TransportPlan, resolve_once,
 };
 use crate::domain::{
-    connection::{ContactConnectionState, SelectedPath},
+    connection::{ContactConnectionState, SelectedPath, SelectedPathKind},
     identity::PeerId,
 };
 use crate::logging::{self, LogFields};
@@ -139,6 +142,11 @@ struct ConnectionSlot {
     stop_accept: watch::Sender<bool>,
     active_handlers: usize,
     active_outbound: usize,
+    /// Deadline of the direct-path retention window.
+    ///
+    /// `Some` only while the slot is a standby candidate rather than the primary
+    /// or a draining connection. See [`SessionActor::hold_connection`].
+    hold_until: Option<Instant>,
 }
 
 struct ActiveDelivery {
@@ -478,6 +486,15 @@ struct SessionActor {
     /// Logical session start for the current externally `Connected` period.
     connected_since: Option<StdInstant>,
     primary: Option<ConnectionSlot>,
+    /// Non-preferred connections retained as direct-path candidates.
+    ///
+    /// Iroh starts NAT traversal only from a client-side connection, so a session
+    /// that closed its losing connection immediately left one of the two peers
+    /// unable to attempt a direct path at all. A standby slot keeps its accept
+    /// loop running and carries no primary traffic; it is released on the first
+    /// of: a direct path being selected, the hold window expiring, displacement by
+    /// a newer candidate, the session shutting down, or the connection closing.
+    standby: Vec<ConnectionSlot>,
     draining: Vec<ConnectionSlot>,
     active: Option<ActiveDelivery>,
     /// Outbound dial scheduling and recovery diagnostics for this session.
@@ -518,6 +535,7 @@ impl SessionActor {
             state_tx,
             connected_since: None,
             primary: None,
+            standby: Vec::new(),
             draining: Vec::new(),
             active: None,
             dial: DialPlan::new(),
@@ -538,6 +556,7 @@ impl SessionActor {
             }
             self.start_next_if_possible().await;
             let scheduled = self.dial.next_at;
+            let standby_at = self.next_standby_deadline();
             tokio::select! {
                 biased;
                 control = self.control_rx.recv() => {
@@ -557,6 +576,12 @@ impl SessionActor {
                 // that reschedules or cancels recovery takes effect immediately.
                 _ = wait_until(scheduled) => {
                     self.begin_dial();
+                }
+                // Standby timer: fires only while a retained direct-path
+                // candidate has a hold deadline. Like the recovery deadline, it
+                // is re-read every iteration.
+                _ = wait_until(standby_at) => {
+                    self.release_expired_standby();
                 }
             }
         }
@@ -856,6 +881,7 @@ impl SessionActor {
             stop_accept,
             active_handlers: 0,
             active_outbound: 0,
+            hold_until: None,
         };
         self.inner.log_connection_snapshot(
             "session",
@@ -899,7 +925,7 @@ impl SessionActor {
             self.has_connected_once = true;
             self.dial.record_success();
             if let Some(old) = self.primary.replace(slot) {
-                self.start_draining(old);
+                self.hold_connection(old);
             }
             logging::log_event(
                 "session",
@@ -919,8 +945,102 @@ impl SessionActor {
                 self.publish_diagnostics();
             }
         } else {
-            self.start_draining(slot);
+            self.hold_connection(slot);
         }
+    }
+
+    /// Retains a non-preferred connection as a direct-path candidate, or drains it.
+    ///
+    /// Retaining costs one extra live connection per contact for the hold window,
+    /// so it happens only where a direct path is still possible: the mode must
+    /// configure both relay and direct-IP transports, and the primary must not
+    /// already be direct. Everywhere else the connection is drained immediately,
+    /// exactly as before.
+    fn hold_connection(&mut self, mut slot: ConnectionSlot) {
+        let selected = self
+            .primary
+            .as_ref()
+            .map(|primary| selected_path_from_connection(&primary.connection))
+            .unwrap_or_else(SelectedPath::unknown);
+        if !self.should_retain_standby(selected.kind) {
+            self.start_draining(slot);
+            return;
+        }
+        let hold = self.inner.config.standby_hold;
+        slot.hold_until = Some(Instant::now() + hold);
+        logging::log_event(
+            "session",
+            "peer_connection_standby",
+            LogFields::default()
+                .peer_str(self.peer.to_string())
+                .connection(slot.connection.stable_id())
+                .direction(slot.origin.as_str())
+                .detail("hold_ms", hold.as_millis().to_string()),
+        );
+        #[cfg(test)]
+        self.inner.record_standby_held();
+        while self.standby.len() >= MAX_STANDBY_CONNECTIONS_PER_PEER {
+            let displaced = self.standby.remove(0);
+            self.release_standby_slot(displaced, "displaced");
+        }
+        self.standby.push(slot);
+    }
+
+    /// Returns whether this session retains a non-preferred connection.
+    ///
+    /// Production delegates entirely to [`should_hold_standby`]. Test builds can
+    /// override it, because the test endpoint has no relay path to be held.
+    fn should_retain_standby(&self, selected: SelectedPathKind) -> bool {
+        #[cfg(test)]
+        if self
+            .inner
+            .force_standby_retention
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return true;
+        }
+        should_hold_standby(self.inner.config.path_mode.transport_plan(), selected)
+    }
+
+    /// Releases every retained candidate for the given reason.
+    fn release_standby(&mut self, reason: &'static str) {
+        for slot in std::mem::take(&mut self.standby) {
+            self.release_standby_slot(slot, reason);
+        }
+    }
+
+    /// Releases the retained candidates whose hold window has elapsed.
+    fn release_expired_standby(&mut self) {
+        let now = Instant::now();
+        let mut retained = Vec::with_capacity(self.standby.len());
+        for slot in std::mem::take(&mut self.standby) {
+            if slot.hold_until.is_some_and(|deadline| deadline <= now) {
+                self.release_standby_slot(slot, "hold_expired");
+            } else {
+                retained.push(slot);
+            }
+        }
+        self.standby = retained;
+    }
+
+    fn release_standby_slot(&mut self, slot: ConnectionSlot, reason: &'static str) {
+        logging::log_event(
+            "session",
+            "peer_connection_standby_released",
+            LogFields::default()
+                .peer_str(self.peer.to_string())
+                .connection(slot.connection.stable_id())
+                .direction(slot.origin.as_str())
+                .reason(reason),
+        );
+        #[cfg(test)]
+        self.inner.record_standby_cleared();
+        self.start_draining(slot);
+    }
+
+    /// Returns the earliest hold deadline among the retained candidates.
+    fn next_standby_deadline(&self) -> Option<Instant> {
+        self.standby.iter().filter_map(|slot| slot.hold_until).min()
     }
 
     fn start_draining(&mut self, slot: ConnectionSlot) {
@@ -949,6 +1069,12 @@ impl SessionActor {
             .filter(|slot| slot.connection.stable_id() == connection_id)
             .map(|slot| slot.connection.clone())
             .or_else(|| {
+                self.standby
+                    .iter()
+                    .find(|slot| slot.connection.stable_id() == connection_id)
+                    .map(|slot| slot.connection.clone())
+            })
+            .or_else(|| {
                 self.draining
                     .iter()
                     .find(|slot| slot.connection.stable_id() == connection_id)
@@ -963,6 +1089,17 @@ impl SessionActor {
             self.primary = None;
             removed = true;
             self.log_state(SessionState::Disconnected);
+        } else if let Some(index) = self
+            .standby
+            .iter()
+            .position(|slot| slot.connection.stable_id() == connection_id)
+        {
+            // Losing a candidate is not a session event: the primary still
+            // carries traffic, so no state change and no retry is scheduled.
+            self.standby.swap_remove(index);
+            #[cfg(test)]
+            self.inner.record_standby_cleared();
+            removed = true;
         } else if let Some(index) = self
             .draining
             .iter()
@@ -1026,6 +1163,13 @@ impl SessionActor {
         {
             return self.primary.as_mut();
         }
+        if let Some(index) = self
+            .standby
+            .iter()
+            .position(|slot| slot.connection.stable_id() == connection_id)
+        {
+            return self.standby.get_mut(index);
+        }
         self.draining
             .iter_mut()
             .find(|slot| slot.connection.stable_id() == connection_id)
@@ -1064,6 +1208,11 @@ impl SessionActor {
         }
         if let Some(primary) = self.primary.take() {
             primary.connection.close(0u32.into(), b"session shutdown");
+        }
+        for standby in self.standby.drain(..) {
+            #[cfg(test)]
+            self.inner.record_standby_cleared();
+            standby.connection.close(0u32.into(), b"session shutdown");
         }
         for draining in self.draining.drain(..) {
             draining.connection.close(0u32.into(), b"session shutdown");
@@ -1172,8 +1321,10 @@ impl SessionActor {
     /// Re-reads the selected-path snapshot for the primary connection and emits a
     /// Connected update when the event still belongs to the current primary.
     ///
-    /// Updates from draining or replaced connections are ignored. The logical
-    /// session timestamp is preserved.
+    /// Updates from standby, draining, or replaced connections are ignored. The
+    /// logical session timestamp is preserved. A primary that has become direct
+    /// has no further use for a retained candidate, so the candidates are
+    /// released here rather than left to their hold deadline.
     fn refresh_selected_path(&mut self, connection_id: usize) {
         let primary_id = self
             .primary
@@ -1182,27 +1333,35 @@ impl SessionActor {
         if !should_apply_path_refresh(primary_id, connection_id, self.state) {
             return;
         }
-        let Some(primary) = self.primary.as_ref() else {
+        let Some(selected_path) = self
+            .primary
+            .as_ref()
+            .map(|slot| selected_path_from_connection(&slot.connection))
+        else {
             return;
         };
-        let selected_path = selected_path_from_connection(&primary.connection);
         if self.connected_since.is_none() {
             self.connected_since = Some(StdInstant::now());
         }
         let connected_since = self.connected_since;
-        self.inner.log_connection_snapshot(
-            "session",
-            "peer_connection_path_refreshed",
-            self.peer,
-            None,
-            &primary.connection,
-            None,
-        );
+        if let Some(primary) = self.primary.as_ref() {
+            self.inner.log_connection_snapshot(
+                "session",
+                "peer_connection_path_refreshed",
+                self.peer,
+                None,
+                &primary.connection,
+                None,
+            );
+        }
         self.inner.emit_connection_event(self.connection_event(
             ContactConnectionState::Connected,
-            selected_path,
+            selected_path.clone(),
             connected_since,
         ));
+        if selected_path.kind == SelectedPathKind::DirectIp {
+            self.release_standby("direct_path_selected");
+        }
     }
 }
 
@@ -1211,6 +1370,16 @@ fn is_preferred(local: EndpointId, remote: EndpointId, origin: ConnectionOrigin)
         ConnectionOrigin::Outbound => local < remote,
         ConnectionOrigin::Inbound => local > remote,
     }
+}
+
+/// Returns whether a non-preferred connection should be retained as a candidate.
+///
+/// Retention exists only to let the peer that lost the primary selection run
+/// Iroh's NAT traversal. That requires direct-IP transports to be configured, a
+/// relay to fall back on, and a primary that is not already direct. Any other
+/// combination is a connection to drain immediately.
+fn should_hold_standby(plan: TransportPlan, selected: SelectedPathKind) -> bool {
+    plan.relay && plan.direct_ip && selected != SelectedPathKind::DirectIp
 }
 
 /// Returns whether a path-refresh event should update diagnostics for the session.
@@ -1591,6 +1760,25 @@ mod tests {
             7,
             SessionState::Disconnected
         ));
+    }
+
+    /// Retention is a direct-path tactic, so it must be off wherever a direct
+    /// path is impossible or already in use.
+    #[test]
+    fn standby_is_retained_only_while_a_direct_path_is_still_possible() {
+        let auto = IrohPathMode::Auto.transport_plan();
+        let relay_only = IrohPathMode::RelayOnly.transport_plan();
+        let direct_only = IrohPathMode::DirectOnly.transport_plan();
+
+        assert!(should_hold_standby(auto, SelectedPathKind::Relay));
+        assert!(should_hold_standby(auto, SelectedPathKind::Unknown));
+        assert!(should_hold_standby(auto, SelectedPathKind::Custom));
+        assert!(!should_hold_standby(auto, SelectedPathKind::DirectIp));
+
+        // Without IP transports Iroh cannot hole-punch at all, and without
+        // relays there is no slower path to improve on.
+        assert!(!should_hold_standby(relay_only, SelectedPathKind::Relay));
+        assert!(!should_hold_standby(direct_only, SelectedPathKind::Relay));
     }
 
     /// Backoff must grow geometrically per consecutive failure and cap out.

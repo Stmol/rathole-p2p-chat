@@ -15,6 +15,10 @@ Reliability and transport-selection work for the alpha line.
 - `RATHOLE_IROH_PATH_MODE` accepts `direct-only` in addition to `auto` and `relay-only`. Existing values keep their meaning.
 - `just run-direct` (alias `rd`) for a direct-only diagnostic run.
 - `rathole relays` reports the stored relay configuration and the configured transport mode. It is read-only and never rewrites the configuration file.
+- Every launch captures Iroh's internal tracing events — path lifecycle, NAT-traversal rounds, relay status, and relay throttling notices — into a trace file beside the application log (`<log>.trace.log`). Startup prints both paths.
+- `RATHOLE_TRACE_FILTER` overrides the captured trace targets and levels using `target=level` syntax. The default captures `iroh::_events` at debug level and warnings from Iroh's relay and QUIC layers.
+- `incoming_connection_failed` records the transport-level remote address of the rejected handshake, so an unauthenticated inbound connection can be attributed without an established peer identity.
+- A contact session retains the connection that lost the deterministic primary selection as a direct-path candidate for one minute. Iroh starts NAT traversal only from a client-side connection, so previously the peer that lost the selection could never attempt a direct path and stayed on the relay until the other side punched. The candidate carries no messages, is released as soon as the preferred path is direct, when the window expires, when the session ends, or when the connection closes, and is only retained in a mode that configures both relays and direct IP.
 
 ### Changed
 
@@ -23,6 +27,8 @@ Reliability and transport-selection work for the alpha line.
 - Failing dials and lost connections are no longer terminal for a contact session.
 - `relays.toml` is at document version 2 and requires every field explicitly. Relay configuration is an internal surface with no compatibility promise, so a document whose version or shape does not match is rejected with the file path and the reason instead of being migrated, repaired, or completed with defaults. **A `relays.toml` written by an earlier build is rejected; delete it and the shipped set is stored again on the next start.**
 - A relay change that would leave a relay-using mode with no enabled relay is refused, naming the mode, instead of silently substituting another relay set.
+- The chat transport documentation no longer claims that a relay-backed connection is immediately usable for delivery. A relay path is ready for message admission, but a selected relay path is not evidence that the relay is currently forwarding data; an impaired relay path surfaces as a delivery timeout because a message with an unknown outcome is never re-sent.
+- The Iroh transport dependency is 1.2.0 instead of 1.0.3. This brings the relay rate-limiting notice, corrected behaviour while a relay connection is reconnecting, and the 1.3.0 QUIC multipath fixes. No wire-protocol, storage, or user-interface change is involved.
 
 ### Removed
 

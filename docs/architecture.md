@@ -41,7 +41,7 @@ For a normal TUI launch:
 2. It loads the local contacts and the local relay configuration, storing the shipped relay set on first run (when no configuration file exists yet), and initialises the flushed JSONL logger. A relay configuration document that does not match the supported schema is a start error naming the file and the reason — it is never repaired, migrated, or completed with defaults.
 3. It starts one `ChatSession` and one Iroh chat transport for the TUI session, using the configured transport mode.
 4. The transport creates one peer session per local contact and reports `Connecting`, `Connected`, or `Not connected` as local connection state. These states are not presence claims.
-5. A reachable peer uses one long-lived Iroh connection, while each message is exchanged on its own bidirectional stream.
+5. A reachable peer uses one long-lived Iroh connection for message streams, while each message is exchanged on its own bidirectional stream. A second, non-preferred connection may be retained as a candidate for up to a minute, because Iroh starts NAT traversal only from a client-side connection and the peer that lost the selection would otherwise be unable to attempt a direct path.
 6. Each peer session keeps trying to connect on its own: a failed dial or a lost connection schedules a bounded, jittered retry, and a successful connection cancels the pending attempt.
 7. Message bodies, delivery state, unread counts, drafts, connection state, and recovery diagnostics remain in memory. Restarting the application clears them.
 

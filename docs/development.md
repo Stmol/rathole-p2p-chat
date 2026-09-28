@@ -79,7 +79,7 @@ The development profile stores its identity and contacts under:
 
 `device.key` contains exactly 32 raw bytes. On Unix it is created with owner-only `0600` permissions. It is intentionally not encrypted: never copy, share, commit, or synchronize it. Deleting the file creates a new development peer ID. Development logs created by `just dev` remain under `target/debug/rathole-logs/`.
 
-The normal profile uses the platform-specific Rathole data directory for contacts and logs. The application prints the exact diagnostic log path before entering the TUI.
+Each launch writes two diagnostic files: the application JSONL log and, next to it, the Iroh trace (`.trace.log`) described in [`diagnostics.md`](diagnostics.md). The normal profile uses the platform-specific Rathole data directory for contacts and both log files. The application prints the exact paths before entering the TUI.
 
 ## OpenSpec workflow
 

@@ -65,6 +65,12 @@ pub const MAX_INBOUND_STREAM_HANDLERS: usize = 64;
 pub const MAX_INBOUND_HANDLERS: usize = MAX_INBOUND_SESSIONS;
 /// Maximum number of outbound dials allowed to be in flight at once.
 pub const MAX_OUTBOUND_DIALS: usize = 8;
+/// Maximum number of retained non-preferred connections per contact session.
+///
+/// Iroh needs only one client-side connection to start a NAT-traversal round, so
+/// one retained candidate is enough; a larger number would only spend sockets and
+/// handshake budget on the same peer.
+pub const MAX_STANDBY_CONNECTIONS_PER_PEER: usize = 1;
 /// Budget for handling one inbound message stream end to end.
 pub const INBOUND_STREAM_TIMEOUT: Duration = Duration::from_secs(5);
 /// Environment variable that selects the startup transport mode.
@@ -93,6 +99,24 @@ pub const CONNECTION_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[cfg(test)]
 pub const CONNECTION_DIAL_TIMEOUT: Duration = Duration::from_millis(100);
+
+/// How long a session retains a non-preferred connection as a direct-path candidate.
+///
+/// Iroh begins QUIC NAT traversal only from the client side of a connection
+/// (`not holepunching: no client connection`). When two peers dial each other at
+/// the same time, the deterministic `is_preferred` rule keeps exactly one
+/// connection, so the peer that loses that decision owns no client-side
+/// connection and can never start a traversal round. Retaining the loser for a
+/// bounded window lets both sides attempt the direct path.
+///
+/// The production value matches Iroh's own path-upgrade interval of sixty
+/// seconds: Iroh re-attempts an upgrade on that cadence anyway, so holding longer
+/// buys nothing and costs a second live connection per contact.
+#[cfg(not(test))]
+pub const STANDBY_CONNECTION_HOLD: Duration = Duration::from_secs(60);
+
+#[cfg(test)]
+pub const STANDBY_CONNECTION_HOLD: Duration = Duration::from_millis(100);
 
 /// Production schedule for re-establishing a contact session's transport.
 ///
@@ -271,6 +295,9 @@ pub struct ChatTransportConfig {
     pub dial_timeout: Duration,
     /// Recovery schedule used while a contact session is not connected.
     pub retry: DialRetryPolicy,
+    /// How long a non-preferred connection is retained as a direct-path
+    /// candidate while the preferred connection is not already direct.
+    pub standby_hold: Duration,
 }
 
 impl Default for ChatTransportConfig {
@@ -279,6 +306,7 @@ impl Default for ChatTransportConfig {
             path_mode: IrohPathMode::Auto,
             dial_timeout: CONNECTION_DIAL_TIMEOUT,
             retry: DialRetryPolicy::default(),
+            standby_hold: STANDBY_CONNECTION_HOLD,
         }
     }
 }

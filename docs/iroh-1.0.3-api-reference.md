@@ -1,6 +1,13 @@
 # iroh 1.0.3 — citation-backed API & behaviour reference
 
-Scope: `iroh = "1.0.3"` (the version pinned in this workspace's `Cargo.toml`/`Cargo.lock`).
+> **Status: historical snapshot.** The workspace now pins `iroh = "1.2.0"`
+> (`noq`/`noq-proto` 1.3.0, `iroh-base`/`iroh-relay` 1.2.0, `iroh-dns` 1.3.0). This
+> document was written against 1.0.3 and its `SRC` line numbers refer to that crate.
+> It is kept because the analysis behind the transport code was made from it. The
+> API surface Rathole uses was verified unchanged across the upgrade, so no claim
+> here is known to be wrong for 1.2.0 — only unverified.
+
+Scope: `iroh = "1.0.3"` (the version this document was written against).
 Purpose: authoritative input for an architecture/reliability review of the Rathole app.
 
 ## How to read the citations

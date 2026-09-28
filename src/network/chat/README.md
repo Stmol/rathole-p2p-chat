@@ -37,7 +37,7 @@ The production endpoint configures the locally enabled relay set as Iroh's custo
 
 Both the transport set and relay selection are fixed by Iroh at bind time. Changing either therefore rebuilds the endpoint with the same device secret, which keeps the peer ID and every stored contact valid while dropping live connections.
 
-A relay-backed connection is immediately usable for message delivery once the handshake completes. Direct IP is an opportunistic optimization that Iroh may select later in `auto` mode. Selected-path diagnostics describe the transport path Iroh currently prefers; they do not gate message admission or delivery readiness.
+A relay-backed connection is ready for message delivery once the handshake completes, in the sense that admission and `Connected` never wait for a direct path. That is a statement about readiness, not about throughput. A selected relay path is not evidence that the relay is currently forwarding data: a public relay can throttle a connection, the endpoint's relay client can be reconnecting, and a peer pair that cannot hole-punch stays on the relay for the whole session. Because the delivery deadline is finite and a message whose outcome is unknown is never re-sent, an impaired relay path surfaces as `timed out` rather than as a silent delay. The Iroh trace file beside the JSONL log is what distinguishes those cases. Direct IP is an opportunistic optimization that Iroh may select later in `auto` mode. Selected-path diagnostics describe the transport path Iroh currently prefers; they do not gate message admission or delivery readiness.
 
 ## Peer-session lifecycle and recovery
 
@@ -72,6 +72,8 @@ Text -> Accepted | Rejected
 ```
 
 The connection is reused across messages and idle periods. Independent streams may be active in both directions at once. If both peers dial simultaneously, a deterministic local/remote `EndpointId` rule keeps one preferred connection. A stream-level protocol error resets that stream without evicting a healthy connection.
+
+The connection that loses that decision is not closed immediately. Iroh begins QUIC NAT traversal only from the client side of a connection, so a peer that dropped its own dial would own no client-side connection to the peer and could never attempt a direct path at all. While the mode configures both relays and direct IP, and while the preferred connection is not already direct, the losing connection is retained as a *candidate* for a bounded window (`STANDBY_CONNECTION_HOLD`, one minute in production, matching Iroh's own path-upgrade interval). A candidate carries no message streams; it keeps its inbound accept loop so it remains a usable path. It is released on the first of: the preferred path becoming direct, the hold window expiring, displacement by a newer candidate, the connection closing, or the session shutting down. At most `MAX_STANDBY_CONNECTIONS_PER_PEER` candidate is retained per contact.
 
 The transport uses the authenticated connection for peer identity and the stream for one complete, already-delimited protocol document. It does not add identity, presence, ordering, or persistence fields to the CBOR envelope.
 
