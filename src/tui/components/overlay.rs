@@ -1,3 +1,9 @@
+//! Context menus, confirmations, and identity/relay input modal renderers.
+//!
+//! Overlay state is temporary presentation state. The renderer shows disabled
+//! actions and validation errors from typed props, while `TuiApp` decides which
+//! selection emits a command or effect.
+
 use ratatui::{
     Frame,
     layout::Rect,
@@ -16,8 +22,10 @@ use crate::tui::{
     theme::UiTheme,
 };
 
+/// Action available from a context menu or confirmation modal.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum MenuAction {
+    /// Copies the local peer identity to the clipboard.
     CopyOwnId,
     AddContact,
     /// Requests an immediate reconnect for a contact that is not connected.
@@ -31,36 +39,53 @@ pub(crate) enum MenuAction {
     AddRelay,
     /// Removes a user-configured relay.
     RemoveRelay(String),
+    /// Clears the in-memory transcript for one contact.
     ClearChat(ContactId),
 }
 
+/// Context-menu entries and the highlighted entry.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ContextMenu {
+    /// `(action, label, enabled)` entries in render order.
     pub actions: Vec<(MenuAction, &'static str, bool)>,
+    /// Index of the highlighted entry.
     pub selected: usize,
 }
 
+/// Currently visible modal/overlay state.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Overlay {
+    /// Context menu for the focused panel.
     Context(ContextMenu),
+    /// Add-contact editor with an optional inline parse error.
     AddContact {
+        /// Unicode-safe endpoint-ID editor.
         editor: TextEditor,
+        /// Validation message shown below the draft.
         error: Option<String>,
     },
     /// Relay URL entry, mirroring [`Overlay::AddContact`].
     AddRelay {
+        /// Relay URL editor, validated before the change is applied.
         editor: TextEditor,
+        /// Validation message shown below the draft.
         error: Option<String>,
     },
+    /// First-run identity modal containing the complete local endpoint ID.
     FirstRunIdentity {
+        /// Local peer identity offered for copying.
         peer_id: PeerId,
     },
+    /// Confirmation prompt for a state-changing or destructive menu action.
     Confirm {
+        /// Action awaiting confirmation.
         action: MenuAction,
+        /// Whether the confirmation choice is selected rather than cancellation.
         confirm_selected: bool,
     },
 }
 
+/// Renders the active overlay over the base TUI frame.
 pub fn render_overlay(
     frame: &mut Frame,
     area: Rect,
@@ -107,6 +132,7 @@ pub fn render_overlay(
     }
 }
 
+/// Renders a context menu with disabled-state explanations.
 fn render_context(
     frame: &mut Frame,
     area: Rect,
@@ -200,6 +226,7 @@ struct TextEntryModal {
     action_hint: &'static str,
 }
 
+/// Renders a text-entry modal with its validation message.
 fn render_text_entry(
     frame: &mut Frame,
     area: Rect,
@@ -248,6 +275,7 @@ fn render_text_entry(
     );
 }
 
+/// Builds one editor line with the cursor highlighted at its character index.
 fn draft_line(draft: &str, cursor: usize, width: usize, theme: &UiTheme) -> Line<'static> {
     let characters: Vec<char> = draft.chars().collect();
     let cursor = cursor.min(characters.len());
@@ -294,6 +322,7 @@ fn draft_line(draft: &str, cursor: usize, width: usize, theme: &UiTheme) -> Line
     }
 }
 
+/// Renders the first-run identity/share modal.
 fn render_first_run(
     frame: &mut Frame,
     area: Rect,
@@ -333,6 +362,7 @@ fn render_first_run(
     );
 }
 
+/// Renders the two-choice confirmation modal for a menu action.
 fn render_confirm(
     frame: &mut Frame,
     area: Rect,
@@ -375,6 +405,7 @@ fn render_confirm(
     );
 }
 
+/// Builds one confirmation choice, styled by selection and destructiveness.
 fn confirm_choice_span(
     label: &'static str,
     selected: bool,
@@ -399,6 +430,7 @@ fn confirm_choice_span(
     }
 }
 
+/// Centers a modal while clamping it to the available terminal rectangle.
 fn modal_rect(area: Rect, preferred_width: u16, preferred_height: u16) -> Rect {
     let width = preferred_width.min(area.width.saturating_sub(2)).max(1);
     let height = preferred_height.min(area.height.saturating_sub(2)).max(1);

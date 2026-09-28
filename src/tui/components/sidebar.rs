@@ -56,6 +56,7 @@ pub fn render_sidebar(
     }
 }
 
+/// Renders the contacts/relays tab header row.
 fn tab_line(props: &SidebarProps<'_>, theme: &UiTheme) -> Line<'static> {
     let contacts_style = tab_label_style(props.tab == SidebarTab::Contacts, theme);
     let relays_style = tab_label_style(props.tab == SidebarTab::Relays, theme);
@@ -70,6 +71,7 @@ fn tab_line(props: &SidebarProps<'_>, theme: &UiTheme) -> Line<'static> {
     ])
 }
 
+/// Returns the style for a tab label in its selected or unselected state.
 fn tab_label_style(selected: bool, theme: &UiTheme) -> Style {
     if selected {
         Style::new().fg(theme.blue).add_modifier(Modifier::BOLD)
@@ -125,6 +127,7 @@ fn render_contacts(
     render_selectable_list(frame, area, items, props.selected, theme)
 }
 
+/// Maps the local connection state to its row glyph and colour.
 fn connection_marker(
     state: crate::domain::connection::ContactConnectionState,
     connecting_frame: usize,
@@ -183,6 +186,7 @@ fn render_relays(
     render_selectable_list(frame, area, items, props.selected, theme)
 }
 
+/// Draws one scrollable, selection-aware list with the clamped index applied.
 fn render_selectable_list(
     frame: &mut Frame,
     area: Rect,
@@ -214,6 +218,7 @@ fn render_selectable_list(
     }
 }
 
+/// Insets the area vertically, returning `None` when nothing would remain.
 fn padded_vertical(area: Rect, padding: u16) -> Option<Rect> {
     let height = area.height.saturating_sub(padding.saturating_mul(2));
     if height == 0 || area.width == 0 {

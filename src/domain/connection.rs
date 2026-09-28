@@ -62,8 +62,11 @@ impl Default for ContactRecovery {
 /// presence and not durable contact metadata.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ContactConnectionState {
+    /// The local session is dialing or waiting for a scheduled retry.
     Connecting,
+    /// The local session holds an authenticated primary connection.
     Connected,
+    /// No primary connection is currently available.
     NotConnected,
 }
 
