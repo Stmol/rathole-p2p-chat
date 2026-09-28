@@ -542,3 +542,23 @@ cargo test --locked --all-targets --all-features
 ```
 
 Все три проходят на момент записи.
+
+---
+
+## 13. Разбор фичевых веток
+
+Ветки-предшественники разобраны против ствола `feat/deep-refactoring` (`b855ec5`). Вывод: ствол — это синтез, а не одна из веток. Он уже содержит работу `feat/peer-session-delivery-exchange` (blob `src/network/chat/delivery.rs` и `src/network/chat/iroh_stream.rs` совпадают байт-в-байт с `8168016`) и транспортную часть `feature/relay-management`, поверх которых добавлены восстановление связи, три режима транспорта и `rebind`.
+
+| Ветка | SHA | Содержимое | Вердикт |
+|---|---|---|---|
+| `feat/deep-refactoring` | `b855ec5` | восстановление, режимы, релеи, docs | ствол |
+| `origin/feat/document-core-rustdoc` | `574c662` | 43 файла, только комментарии | перенести пофайлово, ветку удалить |
+| `origin/feat/peer-session-delivery-exchange` | `8168016` | обмен доставкой | уже в стволе, ветку удалить |
+| `feature/relay-management` | `8ab42fd` | менеджер релеев, проверка задержек, спеки | не мержить; две идеи — в беклог, ветку удалить |
+| `origin/feature/base-tui-layout` | `19909c3` | базовая раскладка TUI | влита в `origin/main` |
+| `origin/feat/iroh-endpoint-id-contacts` | `41346e1` | контакты по EndpointId | влита в `origin/main` |
+| `origin/feat/dev-file-identity` | `664a201` | dev-профиль хранилища | влита в `origin/main` |
+
+**Почему `feature/relay-management` не мержится.** Ветка хранит один закреплённый релей и схему `relays.toml` версии 1 (`user_relays`, `disabled_built_ins`, `selected`), а ствол — набор релеев и схему версии 2 (`relays`). Схемы взаимно отвергаются: документ одной версии для другой — ошибка загрузки, миграции нет по решению из §12.1. Дополнительно ветка знает только `auto` и `relay-only`, а восстановление строит на другой архитектуре (`transport_generation`), которой в стволе нет. Идеи, которые оттуда берутся, перечислены в беклоге §11.
+
+**Правило удаления ref.** Ref удаляется только при `git merge-base --is-ancestor <ref> origin/main`. Ветка с уникальной работой перед удалением помечается тегом `archive/<branch>`, чтобы история осталась доступной в этом репозитории.
