@@ -117,6 +117,13 @@ The application signs locally with the account key and obtains separate
 consent from the Iroh device key. The TUI receives only public identifiers.
 
 `roster.json` contains the last locally signed public event.
+An owner can start without this file. When present, it must pass the
+bounded canonical event and signature checks and match both the pinned
+account and local primary device. Every owner bootstrap checks this
+before returning credentials, including TUI startup, account inspection
+and invitation acceptance. Expiry limits imports only. Renewal uses the
+verified local history even after expiry.
+
 `friends.json` version 2 stores public signed events and an `active` array
 of locally approved device IDs in roster order. Version 1 decisions,
 including removals, load unchanged and upgrade on the next write.
@@ -149,7 +156,9 @@ advance the revision. Clock rollback fails visibly.
 Use isolated development profiles and local services. Plain `ws://` is
 restricted to canonical loopback IP literals for testing. Otherwise use
 `wss://`. The client accepts one explicit URL and rejects embedded
-credentials and fragments. Each exchange allows ten seconds, 64 inbound
+credentials, empty userinfo and fragments. An at sign in a path or
+query is valid, as in `wss://relay.example/@alice` or
+`ws://127.0.0.1/?name=a@b`. Each exchange allows ten seconds, 64 inbound
 messages and 64 KiB per WebSocket frame and message. A matching EOSE
 completes a query. Only a positive OK for the signed event ID confirms
 submission. The canonical roster limit remains 16 KiB.

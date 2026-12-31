@@ -76,3 +76,17 @@ The owner SHALL be able to read the public key in hexadecimal offline and opt in
 
 - **WHEN** the selected relay already has a profile for that key
 - **THEN** a matching name permits roster publication without writing metadata and a missing or different name blocks named publication
+
+### Requirement: Relay URL credentials
+
+Every discovery command SHALL reject credentials including empty userinfo in the relay authority and permit literal at signs in otherwise valid paths and queries.
+
+#### Scenario: Relay routing data
+
+- **WHEN** the relay is `wss://relay.example/@alice` or `ws://127.0.0.1/?name=a@b`
+- **THEN** the client accepts the URL with the supplied path or query
+
+#### Scenario: Embedded userinfo
+
+- **WHEN** the URL contains userinfo such as `wss://@relay.example` or `wss://user:pass@relay.example/@alice`
+- **THEN** validation fails before connection without echoing credentials

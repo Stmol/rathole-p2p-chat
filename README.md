@@ -91,6 +91,13 @@ log out the device. Use `rathole invite create` on the primary to renew an
 expired invitation. Keep the latest `roster.json` intact. Losing it or
 restoring an older copy can allow approval of an old request again.
 
+If an account, invitation or device command reports an output error,
+discard any partial output. A saved change remains in effect. Check
+`rathole devices list` after linking, approving or revoking a device.
+To share the current roster, run `rathole invite create` on the primary
+instead of repeating an approval or withdrawal. For a pending request,
+repeat `rathole devices request "$owner_npub"` with the same owner.
+
 ### Public discovery (unreleased)
 
 Use private invitations unless you want anyone to find your device list.

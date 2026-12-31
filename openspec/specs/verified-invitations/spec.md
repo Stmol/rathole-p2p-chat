@@ -128,3 +128,12 @@ Each active approved endpoint SHALL be separately selectable with its verified a
 
 - **WHEN** a friend selects a linked device and sends a message while the primary is also connected
 - **THEN** only the selected device receives that message and the primary receives no copy
+
+### Requirement: Invitation output failure
+
+Invitation creation SHALL report write or flush failures without panicking, undoing or repeating issuance.
+
+#### Scenario: Closed invitation pipe
+
+- **WHEN** stdout fails after the owner roster was saved or reused
+- **THEN** the command exits unsuccessfully and identifies the retained roster and the output failure

@@ -51,7 +51,7 @@ pub(super) async fn run(command: DiscoverCommand) -> Result<()> {
                 Some(name) => Some(Mapping::resolve(&name).await?),
                 None => None,
             };
-            let receipt = publish(&relay, &directory, &identity, mapping).await?;
+            let receipt = publish(&relay, &directory, identity, mapping).await?;
             receipt.report(std::io::stdout().lock())
         }
         DiscoverCommand::Lookup { identifier, relay } => {
@@ -129,7 +129,7 @@ impl Receipt {
 async fn publish(
     relay: &Relay,
     directory: &Path,
-    identity: &Identity,
+    identity: Identity,
     mapping: Option<Mapping>,
 ) -> Result<Receipt> {
     let signer = identity.authority.signer()?;

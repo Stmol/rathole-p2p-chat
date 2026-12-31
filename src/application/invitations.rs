@@ -1,23 +1,19 @@
 //! Shared invitation workflows. Inspection never opens a local profile.
 //! Mutations hold a profile lock from bootstrap through durable commit.
 
-use std::{
-    fs::File,
-    io::{ErrorKind, Read, Write},
-    path::Path,
-};
+use std::{io::Write, path::Path};
 
 use anyhow::{Context, Result, ensure};
 use nostr::types::Timestamp;
 
-use super::exclusive_identity;
+use super::{exclusive_identity, write_report};
 use crate::{
     cli::{DeviceCommand, InviteCommand},
     domain::identity::AccountId,
-    invitation::{Change, MAX_EVENT_BYTES, VerifiedInvitation, canonical_peer, request::Request},
+    invitation::{Change, VerifiedInvitation, canonical_peer, request::Request},
     network::identity::{peer_id_from_secret, restore_secret},
     storage::{
-        account::{self, Authority, Identity},
+        account::{self, Identity},
         friends::FriendRepository,
         sync_public_parent, write_public,
     },
@@ -73,15 +69,15 @@ pub(super) fn accept(invitation: VerifiedInvitation, expected: AccountId) -> Res
             Ok(())
         },
     )?;
-    let mut output = std::io::stdout().lock();
-    writeln!(output, "Approved {}", expected.npub())
-        .and_then(|()| output.flush())
-        .with_context(|| {
-            format!(
-                "approved {} but could not write confirmation",
-                expected.npub()
-            )
-        })
+    write_report(std::io::stdout().lock(), |output| {
+        writeln!(output, "Approved {}", expected.npub())
+    })
+    .with_context(|| {
+        format!(
+            "approved {} but could not write confirmation",
+            expected.npub()
+        )
+    })
 }
 
 pub(super) fn devices(command: DeviceCommand) -> Result<()> {
@@ -90,53 +86,65 @@ pub(super) fn devices(command: DeviceCommand) -> Result<()> {
             let owner = AccountId::parse_npub(&owner_npub)?;
             let (_lock, directory, profile) = super::exclusive_profile()?;
             let (peer, request) = account::request(profile, &directory, owner)?;
-            writeln!(std::io::stderr().lock(), "Device: {}", peer.as_str())?;
-            writeln!(std::io::stdout().lock(), "{request}")?;
+            write_report(std::io::stderr().lock(), |output| {
+                writeln!(output, "Device: {}", peer.as_str())
+            })
+            .context("pending request pinned but could not write device ID")?;
+            write_report(std::io::stdout().lock(), |output| {
+                writeln!(output, "{request}")
+            })
+            .context("pending request pinned but could not write device request")
         }
         DeviceCommand::Approve { expected_peer } => {
             let expected = canonical_peer(&expected_peer)?;
             let request = Request::read(std::io::stdin().lock(), &expected)?;
-            return update_owner(Change::Approve(request));
+            update_owner(Change::Approve(request))
         }
-        DeviceCommand::Revoke { peer } => {
-            return update_owner(Change::Revoke(canonical_peer(&peer)?));
-        }
+        DeviceCommand::Revoke { peer } => update_owner(Change::Revoke(canonical_peer(&peer)?)),
         DeviceCommand::Link { owner_npub } => {
             let owner = AccountId::parse_npub(&owner_npub)?;
             let invitation = VerifiedInvitation::read(std::io::stdin().lock())?
                 .confirm(owner, Timestamp::now())?;
             let (_lock, directory, profile) = super::exclusive_profile()?;
             account::link(profile, &directory, invitation)?;
-            println!("Linked {}", owner.npub());
+            write_report(std::io::stdout().lock(), |output| {
+                writeln!(output, "Linked {}", owner.npub())
+            })
+            .context("profile linked but could not write confirmation")
         }
         DeviceCommand::List => {
-            let (_lock, directory, identity) = exclusive_identity()?;
+            let (_lock, _directory, identity) = exclusive_identity()?;
             let device = restore_secret(identity.device.as_ref())?;
-            let roster = match &identity.authority {
-                Authority::Owner(_) => load_roster(&directory, &identity, &device)?,
-                Authority::Linked(event) => Some((**event).clone()),
-            };
-            println!("Account: {}", identity.account_id.npub());
-            println!("Public key (hex): {}", identity.account_id.hex());
-            if let Some(roster) = roster {
-                show_devices(&roster, std::io::stdout().lock())?;
-                println!("Revision: {}", roster.revision());
-            } else {
-                println!("Primary: {}", peer_id_from_secret(&device).as_str());
-            }
+            write_report(std::io::stdout().lock(), |output| {
+                writeln!(output, "Account: {}", identity.account_id.npub())?;
+                writeln!(output, "Public key (hex): {}", identity.account_id.hex())?;
+                if let Some(roster) = identity.authority.roster() {
+                    show_devices(roster, output)?;
+                    writeln!(output, "Revision: {}", roster.revision())
+                } else {
+                    writeln!(output, "Primary: {}", peer_id_from_secret(&device).as_str())
+                }
+            })
+            .context("could not write device list")
         }
     }
-    Ok(())
 }
 
 fn update_owner(change: Change) -> Result<()> {
     let (_lock, directory, identity) = exclusive_identity()?;
-    let invitation = issue(&directory, &identity, change, Timestamp::now())?;
-    println!("{}", invitation.json());
-    Ok(())
+    let failure = match &change {
+        Change::Renew => "signed roster retained but could not write invitation",
+        Change::Approve(_) => "device approved but could not write signed roster",
+        Change::Revoke(_) => "device revoked but could not write signed roster",
+    };
+    let invitation = issue(&directory, identity, change, Timestamp::now())?;
+    write_report(std::io::stdout().lock(), |output| {
+        writeln!(output, "{}", invitation.json())
+    })
+    .context(failure)
 }
 
-fn show_devices(invitation: &VerifiedInvitation, mut output: impl Write) -> Result<()> {
+fn show_devices(invitation: &VerifiedInvitation, output: &mut dyn Write) -> std::io::Result<()> {
     writeln!(output, "Primary: {}", invitation.primary().as_str())?;
     for peer in &invitation.peers()[1..] {
         writeln!(output, "Secondary: {}", peer.as_str())?;
@@ -147,42 +155,24 @@ fn show_devices(invitation: &VerifiedInvitation, mut output: impl Write) -> Resu
     Ok(())
 }
 
-fn load_roster(
-    directory: &Path,
-    identity: &Identity,
-    device: &iroh::SecretKey,
-) -> Result<Option<VerifiedInvitation>> {
-    let path = directory.join(account::ROSTER);
-    match File::open(&path) {
-        Ok(file) => {
-            let mut json = String::new();
-            file.take((MAX_EVENT_BYTES + 1) as u64)
-                .read_to_string(&mut json)
-                .context("could not read roster.json")?;
-            let previous = VerifiedInvitation::parse(&json).context("invalid roster.json")?;
-            ensure!(
-                previous.account() == identity.account_id
-                    && previous.primary() == &peer_id_from_secret(device),
-                "roster.json does not match local account and device"
-            );
-            Ok(Some(previous))
-        }
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error).context("could not open roster.json"),
-    }
-}
-
+/// Consume the bootstrapped snapshot so a second issuance must reload durable state.
 pub(super) fn issue(
     directory: &Path,
-    identity: &Identity,
+    identity: Identity,
     change: Change,
     mut now: Timestamp,
 ) -> Result<VerifiedInvitation> {
-    let signer = identity.authority.signer()?;
-    let device = restore_secret(identity.device.as_ref())?;
+    let Identity {
+        authority,
+        device: raw_device,
+        ..
+    } = identity;
+    let signer = authority.signer()?;
+    let device = restore_secret(raw_device.as_ref())?;
+    drop(raw_device);
     let path = directory.join(account::ROSTER);
-    let previous = load_roster(directory, identity, &device)?;
-    if let Some(previous) = &previous {
+    let previous = authority.roster();
+    if let Some(previous) = previous {
         ensure!(
             previous.revision() <= now.as_secs(),
             "clock precedes the last signed roster"
@@ -202,7 +192,7 @@ pub(super) fn issue(
             );
         }
     }
-    let invitation = VerifiedInvitation::update(signer, &device, previous.as_ref(), change, now)?;
+    let invitation = VerifiedInvitation::update(signer, &device, previous, change, now)?;
     write_public(&path, invitation.json().as_bytes()).context("could not store roster.json")?;
     Ok(invitation)
 }
@@ -219,11 +209,10 @@ mod tests {
         let launch = |seconds| {
             let identity = account::bootstrap(StorageProfile::DevFile, home.path(), || {
                 Zeroizing::new(iroh::SecretKey::generate().to_bytes())
-            })
-            .unwrap();
+            })?;
             issue(
                 home.path(),
-                &identity,
+                identity,
                 Change::Renew,
                 Timestamp::from_secs(seconds),
             )

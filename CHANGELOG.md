@@ -12,6 +12,12 @@
 
 - Each profile now has a persistent local Nostr account. Run `rathole account` to print its public `npub` offline, or open **Contacts → My identity** with `x` to see it alongside the Iroh peer ID used for chat.
 
+### Fixed
+
+- Owner startup now rejects corrupt signed device lists and lists for another account or primary device. An expired invitation can still be renewed.
+- Account, invitation and device commands report output errors without panicking. If a change was saved, the error identifies the completed operation.
+- Nostr relay URLs accept `@` in paths and queries such as `wss://relay.example/@alice?name=a@b`. Embedded credentials remain forbidden.
+
 ## [0.1.0-alpha.2] - 2026-12-31
 
 Rathole now reconnects automatically when a peer returns. You can also reconnect manually, switch transport modes and manage relays from the TUI.

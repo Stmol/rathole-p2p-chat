@@ -44,11 +44,27 @@ enum Exchange<'a> {
 impl Relay {
     pub(crate) fn parse(text: &str) -> Result<Self> {
         ensure!(
-            !text.contains(['\\', '@'])
-                && !text.chars().any(|c| c.is_control() || c.is_whitespace()),
-            "invalid relay URL or embedded credentials"
+            !text.contains('\\') && !text.chars().any(|c| c.is_control() || c.is_whitespace()),
+            "invalid relay URL"
+        );
+        // URL normalisation can discard empty userinfo or skip extra leading slashes.
+        let (scheme, remainder) = text
+            .split_once("://")
+            .context("missing relay URL scheme separator")?;
+        let authority = remainder
+            .split(['/', '?', '#'])
+            .next()
+            .filter(|value| !value.is_empty())
+            .context("empty relay authority")?;
+        ensure!(
+            !authority.contains('@'),
+            "invalid relay authority or embedded credentials"
         );
         let url = Url::parse(text).context("invalid relay URL")?;
+        ensure!(
+            url.username().is_empty() && url.password().is_none(),
+            "embedded relay credentials"
+        );
         ensure!(
             url.fragment().is_none() && url.host().is_some() && url.port() != Some(0),
             "relay requires a host and valid port without a fragment"
@@ -59,12 +75,11 @@ impl Relay {
             _ => false,
         };
         let host = url.host_str().expect("relay host checked above");
-        let literal = text
-            .strip_prefix("ws://")
-            .and_then(|authority| authority.strip_prefix(host))
-            .is_some_and(|tail| tail.is_empty() || tail.starts_with([':', '/', '?']));
+        let literal = authority
+            .strip_prefix(host)
+            .is_some_and(|tail| tail.is_empty() || tail.starts_with(':'));
         ensure!(
-            (text.starts_with("wss://") && url.scheme() == "wss") || (literal && loopback),
+            scheme == "wss" || (scheme == "ws" && literal && loopback),
             "use wss:// for Nostr relays or ws:// with a loopback IP"
         );
         Ok(Self(url))

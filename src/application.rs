@@ -9,7 +9,7 @@ mod chat_session;
 mod discovery;
 mod invitations;
 
-use std::{env, path::PathBuf};
+use std::{env, io::Write, path::PathBuf};
 
 use anyhow::{Context, Result};
 use zeroize::Zeroizing;
@@ -29,6 +29,14 @@ use crate::{
 };
 
 use chat_session::{ChatSession, ChatSessionStartup};
+
+fn write_report(
+    mut output: impl Write,
+    report: impl FnOnce(&mut dyn Write) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    report(&mut output)?;
+    output.flush()
+}
 
 fn storage_profile() -> Result<StorageProfile> {
     let value = match env::var(STORAGE_PROFILE_ENV) {
@@ -73,7 +81,6 @@ pub async fn run(cli: Cli) -> Result<()> {
     match cli.command {
         None => {
             print!("Opening local profile…");
-            use std::io::Write;
             std::io::stdout().flush()?;
             let (
                 _profile_lock,
@@ -184,8 +191,10 @@ pub async fn run(cli: Cli) -> Result<()> {
         Some(Command::Account) => {
             let profile = storage_profile()?;
             let account = bootstrap_identity(profile, &profile.data_dir()?)?.account_id;
-            println!("{}", account.npub());
-            Ok(())
+            write_report(std::io::stdout().lock(), |output| {
+                writeln!(output, "{}", account.npub())
+            })
+            .context("account initialised but could not write account ID")
         }
         Some(command @ (Command::Contacts | Command::Identity)) => {
             println!(
@@ -297,4 +306,21 @@ fn relay_views(relays: &[crate::domain::relay::RelayServer]) -> Vec<RelayView> {
             enabled: relay.enabled,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufWriter, ErrorKind};
+
+    #[test]
+    fn report_propagates_errors_deferred_until_flush() {
+        let destination: &mut [u8] = &mut [];
+        let output = BufWriter::with_capacity(16, destination);
+        let error = super::write_report(output, |writer| {
+            writer.write_all(b"buffered").unwrap();
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::WriteZero);
+    }
 }

@@ -4,14 +4,20 @@ use nostr::{
     key::Keys,
 };
 use tokio::{net::TcpListener, task::JoinHandle};
-use tokio_tungstenite::accept_async;
+use tokio_tungstenite::{accept_hdr_async, tungstenite::handshake::server::Request};
 
 async fn server(messages: Vec<String>) -> (Relay, JoinHandle<Value>) {
+    const ROUTE: &str = "/@alice?name=a@b";
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let relay = Relay::parse(&format!("ws://{}", listener.local_addr().unwrap())).unwrap();
+    let relay = Relay::parse(&format!("ws://{}{ROUTE}", listener.local_addr().unwrap())).unwrap();
     let task = tokio::spawn(async move {
         let (connection, _) = listener.accept().await.unwrap();
-        let mut ws = accept_async(connection).await.unwrap();
+        let mut ws = accept_hdr_async(connection, |request: &Request, response| {
+            assert_eq!(request.uri().path_and_query().unwrap().as_str(), ROUTE);
+            Ok(response)
+        })
+        .await
+        .unwrap();
         let request = ws.next().await.unwrap().unwrap();
         for message in messages {
             ws.send(Message::text(message)).await.unwrap();
@@ -33,8 +39,11 @@ fn reply(event: &Event) -> String {
 fn only_explicit_safe_relay_schemes_and_hosts() {
     for url in [
         "wss://relay.example/path",
+        "wss://relay.example/@alice",
+        "wss://relay.example?name=a@b",
+        "ws://127.0.0.1/?name=a@b",
         "ws://127.0.0.1:8765",
-        "ws://[::1]",
+        "ws://[::1]/@alice",
     ] {
         Relay::parse(url).unwrap();
     }
@@ -44,6 +53,16 @@ fn only_explicit_safe_relay_schemes_and_hosts() {
         "ws://2130706433",
         "ws://relay.example",
         "wss://user@relay.example",
+        "wss://@relay.example",
+        "wss://:@relay.example",
+        "wss://:pass@relay.example",
+        "wss://user:pass@relay.example/@alice",
+        "wss://user@@relay.example?name=a@b",
+        "ws://@127.0.0.1/@alice",
+        "wss:///@relay.example",
+        "wss:////relay.example/@alice",
+        "wss://relay.example\\@alice",
+        "wss://relay.example/ @alice",
         "wss://relay.example#url",
         "https://relay.example",
         "wss://relay.example/\n",

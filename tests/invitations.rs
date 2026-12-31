@@ -63,6 +63,23 @@ fn offline_invitation_exchange_requires_explicit_mutual_approval() {
     approve(&bob, &unrelated.npub(), &invitation).failure();
     assert!(!bob_dir.exists());
 
+    let inconsistent = tempfile::tempdir().unwrap();
+    account(&inconsistent);
+    let directory = inconsistent.path().join(".config/rathole");
+    let roster = directory.join("roster.json");
+    std::fs::write(&roster, "{").unwrap();
+    client(&inconsistent)
+        .arg("account")
+        .assert()
+        .failure()
+        .stdout("")
+        .stderr(predicates::str::contains("invalid roster.json"));
+    approve(&inconsistent, &alice_id, &invitation)
+        .failure()
+        .stderr(predicates::str::contains("invalid roster.json"));
+    assert!(!directory.join("friends.json").exists());
+    assert_eq!(std::fs::read_to_string(roster).unwrap(), "{");
+
     approve(&bob, &alice_id, &invitation).success();
     assert!(bob_dir.join("friends.json").is_file());
     assert!(!alice.path().join(".config/rathole/friends.json").exists());

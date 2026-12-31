@@ -26,15 +26,25 @@ const LINKED_PREFIX: &str = "linked-v1\n";
 const PENDING_PREFIX: &str = "pending-v1\n";
 
 pub(crate) enum Authority {
-    Owner(Keys),
+    Owner {
+        keys: Keys,
+        roster: Option<Box<VerifiedInvitation>>,
+    },
     Linked(Box<VerifiedInvitation>),
 }
 
 impl Authority {
     pub(crate) fn signer(&self) -> Result<&Keys> {
         match self {
-            Self::Owner(keys) => Ok(keys),
+            Self::Owner { keys, .. } => Ok(keys),
             Self::Linked(_) => anyhow::bail!("linked devices cannot sign account rosters"),
+        }
+    }
+
+    pub(crate) fn roster(&self) -> Option<&VerifiedInvitation> {
+        match self {
+            Self::Owner { roster, .. } => roster.as_deref(),
+            Self::Linked(event) => Some(event),
         }
     }
 }
@@ -257,11 +267,12 @@ fn bootstrap_locked(
     };
     let account_id = verify_or_pin(directory, &marker, pinned, &keys)
         .context("could not verify or store account.npub")?;
+    let roster = read_owner_roster(directory, account_id, &device)?;
     Ok(Identity {
         device,
         created,
         account_id,
-        authority: Authority::Owner(keys),
+        authority: Authority::Owner { keys, roster },
     })
 }
 
@@ -283,15 +294,44 @@ fn keychain_keys(
     Ok(keys)
 }
 
-fn read_marker(path: &Path) -> Result<Option<Marker>> {
+fn read_optional(path: &Path, limit: usize) -> Result<Option<String>> {
     let file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
     let mut text = String::new();
-    file.take((LINKED_PREFIX.len() + MAX_EVENT_BYTES + 1) as u64)
-        .read_to_string(&mut text)?;
+    file.take((limit + 1) as u64).read_to_string(&mut text)?;
+    ensure!(
+        text.len() <= limit,
+        "{} exceeds {limit} bytes",
+        path.display()
+    );
+    Ok(Some(text))
+}
+
+fn read_owner_roster(
+    directory: &Path,
+    account: AccountId,
+    device: &[u8; 32],
+) -> Result<Option<Box<VerifiedInvitation>>> {
+    let Some(json) = read_optional(&directory.join(ROSTER), MAX_EVENT_BYTES)
+        .context("could not read roster.json")?
+    else {
+        return Ok(None);
+    };
+    // Import expiry never invalidates local revision and withdrawal history.
+    let roster = VerifiedInvitation::parse(&json).context("invalid roster.json")?;
+    roster
+        .verify_owner(account, &restore_secret(device)?)
+        .context("invalid roster.json")?;
+    Ok(Some(Box::new(roster)))
+}
+
+fn read_marker(path: &Path) -> Result<Option<Marker>> {
+    let Some(text) = read_optional(path, LINKED_PREFIX.len() + MAX_EVENT_BYTES)? else {
+        return Ok(None);
+    };
     if let Some(json) = text.strip_prefix(LINKED_PREFIX) {
         return Ok(Some(Marker::Linked(Box::new(VerifiedInvitation::parse(
             json,
@@ -344,7 +384,38 @@ fn development_keys(device: &[u8; 32]) -> Result<Keys> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nostr::types::Timestamp;
     use std::fs;
+
+    #[test]
+    fn owner_bootstrap_checks_both_credentials_even_after_import_expiry() {
+        let directory = tempfile::tempdir().unwrap();
+        let launch = || {
+            bootstrap(StorageProfile::DevFile, directory.path(), || {
+                Zeroizing::new(generate_secret().to_bytes())
+            })
+        };
+        let local = launch().unwrap();
+        assert!(local.authority.roster().is_none());
+        let signer = local.authority.signer().unwrap();
+        let primary = restore_secret(local.device.as_ref()).unwrap();
+        let path = directory.path().join(ROSTER);
+        let issued = Timestamp::from_secs(100);
+        for event in [
+            VerifiedInvitation::issue(&Keys::generate(), &primary, issued).unwrap(),
+            VerifiedInvitation::issue(signer, &generate_secret(), issued).unwrap(),
+        ] {
+            fs::write(&path, event.json()).unwrap();
+            let error = launch().err().unwrap();
+            assert!(format!("{error:#}").contains("does not match local account and device"));
+            assert_eq!(fs::read_to_string(&path).unwrap(), event.json());
+        }
+        let event = VerifiedInvitation::issue(signer, &primary, issued).unwrap();
+        assert!(event.check_window(Timestamp::now()).is_err());
+        fs::write(&path, event.json()).unwrap();
+        assert_eq!(launch().unwrap().authority.roster(), Some(&event));
+    }
+
     #[test]
     fn interrupted_keychain_creation_reuses_secret_and_pin_prevents_replacement() {
         let directory = tempfile::tempdir().unwrap();

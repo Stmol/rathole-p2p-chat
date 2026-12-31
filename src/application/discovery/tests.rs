@@ -107,7 +107,7 @@ async fn domain_publication_lookup_and_explicit_grant_survive_restart() {
             let receipt = publish(
                 &relay,
                 owner.path(),
-                &identity,
+                bootstrap(owner.path()),
                 Some(mapping(account).await),
             )
             .await
@@ -237,7 +237,7 @@ async fn named_publication_distinguishes_mapping_mismatch_and_partial_failure() 
     let account = identity.account_id;
     let (server, relay) = LocalRelay::start(account).await;
     let other = AccountId::from_public_key(nostr::key::Keys::generate().public_key()).unwrap();
-    let error = publish(&relay, owner.path(), &identity, Some(mapping(other).await))
+    let error = publish(&relay, owner.path(), identity, Some(mapping(other).await))
         .await
         .unwrap_err();
     assert!(error.to_string().contains("domain mapping"));
@@ -248,11 +248,11 @@ async fn named_publication_distinguishes_mapping_mismatch_and_partial_failure() 
         server.write(KIND, false).await;
     };
     let name = mapping(account).await;
+    let identity =
+        crate::application::bootstrap_identity(StorageProfile::DevFile, owner.path()).unwrap();
+    let publication = std::pin::pin!(publish(&relay, owner.path(), identity, Some(name)));
     let (_, result) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        tokio::join!(
-            requests,
-            publish(&relay, owner.path(), &identity, Some(name))
-        )
+        tokio::join!(requests, publication)
     })
     .await
     .unwrap();

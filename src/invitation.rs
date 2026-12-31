@@ -140,10 +140,7 @@ impl VerifiedInvitation {
         let owner = AccountId::from_public_key(account.public_key())?;
         let mut roster = match previous {
             Some(prior) => {
-                ensure!(
-                    prior.account == owner && prior.primary() == &peer_id_from_secret(device),
-                    "roster does not match local account and device"
-                );
+                prior.verify_owner(owner, device)?;
                 let mut retained: Roster = serde_json::from_str(&prior.event.content)
                     .expect("a verified roster has canonical content");
                 retained.revision = issued.as_secs();
@@ -275,6 +272,14 @@ impl VerifiedInvitation {
 
     pub(crate) fn read(input: impl Read) -> Result<Self> {
         Self::parse(&read_document(input)?)
+    }
+
+    pub(crate) fn verify_owner(&self, account: AccountId, device: &iroh::SecretKey) -> Result<()> {
+        ensure!(
+            self.account == account && self.primary() == &peer_id_from_secret(device),
+            "roster does not match local account and device"
+        );
+        Ok(())
     }
 
     pub(crate) fn check_window(&self, now: Timestamp) -> Result<()> {
