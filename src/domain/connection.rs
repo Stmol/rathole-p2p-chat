@@ -1,11 +1,60 @@
-//! Runtime contact connection state and selected-path diagnostics.
+//! Runtime contact connection state, selected-path, and recovery diagnostics.
 //!
 //! These types describe local transport observations for a contact session.
 //! They are intentionally free of Iroh, Ratatui, and storage dependencies so the
 //! network adapter can convert transport snapshots into values that the
 //! application and TUI can own without coupling to the runtime.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// Runtime recovery diagnostics for one contact's outbound dial plan.
+///
+/// These values describe this process's own attempt schedule for a contact
+/// session. They are not remote presence, are not a promise that a future
+/// attempt will succeed, and must never be persisted or placed on the wire.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ContactRecovery {
+    /// Consecutive failed outbound dial attempts since the last connection.
+    pub dial_failures: u32,
+    /// Monotonic deadline of the next scheduled attempt, when one exists.
+    ///
+    /// Stored as an absolute instant so a renderer can derive a live countdown
+    /// on every frame instead of displaying a value that ages after publication.
+    pub next_dial_at: Option<Instant>,
+    /// Most recent dial failure as a display string, when any.
+    pub last_dial_error: Option<String>,
+}
+
+impl ContactRecovery {
+    /// Creates diagnostics for a session with no failure and no pending attempt.
+    pub fn idle() -> Self {
+        Self {
+            dial_failures: 0,
+            next_dial_at: None,
+            last_dial_error: None,
+        }
+    }
+
+    /// Returns the remaining time until the next attempt, if one is scheduled.
+    ///
+    /// A deadline already in the past reports zero rather than a negative
+    /// duration.
+    pub fn retry_in(&self) -> Option<Duration> {
+        self.next_dial_at
+            .map(|at| at.saturating_duration_since(Instant::now()))
+    }
+
+    /// Returns whether the transport intends to attempt another connection.
+    pub fn is_retrying(&self) -> bool {
+        self.next_dial_at.is_some()
+    }
+}
+
+impl Default for ContactRecovery {
+    fn default() -> Self {
+        Self::idle()
+    }
+}
 
 /// Runtime connection state for a local contact.
 ///
@@ -13,8 +62,11 @@ use std::time::Duration;
 /// presence and not durable contact metadata.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ContactConnectionState {
+    /// The local session is dialing or waiting for a scheduled retry.
     Connecting,
+    /// The local session holds an authenticated primary connection.
     Connected,
+    /// No primary connection is currently available.
     NotConnected,
 }
 

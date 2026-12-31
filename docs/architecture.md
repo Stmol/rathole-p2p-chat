@@ -20,7 +20,7 @@ The main boundaries are:
 - `src/cli.rs` parses command-line arguments.
 - `src/application.rs` bootstraps identity, storage, logging, the chat session, and the TUI.
 - `src/domain/` contains product concepts that do not depend on Ratatui, Crossterm, filesystem access, or Iroh runtime objects.
-- `src/storage/` owns the device-key and contact repositories.
+- `src/storage/` owns the device-key, contact, and relay-configuration repositories. The device key is the only secret stored there; contacts and relays are public configuration.
 - `src/network/` owns the Iroh identity boundary and online chat transport.
 - `src/protocol/` owns the standalone v1 CBOR document contract. See [`src/protocol/README.md`](../src/protocol/README.md).
 - `src/tui/` owns Ratatui rendering, input mapping, local presentation state, and UI effects.
@@ -38,15 +38,26 @@ The planned durable `UserPeerId`, recovery phrases, and multi-device identity mo
 For a normal TUI launch:
 
 1. The application loads or creates the local device identity.
-2. It loads the local contacts and initialises the flushed JSONL logger.
-3. It starts one `ChatSession` and one Iroh chat transport for the TUI session.
+2. It loads the local contacts and the local relay configuration, storing the shipped relay set on first run (when no configuration file exists yet), and initialises the flushed JSONL logger. A relay configuration document that does not match the supported schema is a start error naming the file and the reason — it is never repaired, migrated, or completed with defaults.
+3. It starts one `ChatSession` and one Iroh chat transport for the TUI session, using the configured transport mode.
 4. The transport creates one peer session per local contact and reports `Connecting`, `Connected`, or `Not connected` as local connection state. These states are not presence claims.
-5. A reachable peer uses one long-lived Iroh connection, while each message is exchanged on its own bidirectional stream.
-6. Message bodies, delivery state, unread counts, drafts, and connection state remain in memory. Restarting the application clears them.
+5. Each message opens a bidirectional stream on the current primary. When opposite dials overlap, the higher endpoint ID keeps one standby until the peer settles the choice or the pair is replaced or retired. The lower ID controls release. It allows up to a minute for Auto NAT traversal or ten seconds of inbound grace in single-transport modes.
+6. Iroh can apply one route to several connections. Path observations alone leave a selected primary in place. If only a retained candidate has a route, or the primary closes and a candidate is live, the session promotes that candidate.
+7. Each actor owns one outbound attempt or retry timer and releases its dial permit on shutdown. An inbound success clears backoff. A simultaneous outbound handshake may still finish, but its failure cannot overwrite a working primary's state. Already admitted messages can wait for recovery within their original deadline. New submissions require `Connected`.
+8. The session retries after more than fifteen seconds without a selected route or incoming QUIC frame progress on the primary. Keepalive traffic can sustain an idle session even while the route is unknown. During delivery the actor also retires a connection after ten seconds of outgoing traffic without received bytes on the same selected path, or on a transport error or timeout. Progress and path changes reset the sampled window. Home-relay transitions are logged separately.
+9. Message bodies, delivery state, unread counts, drafts, connection state, and recovery diagnostics remain in memory. Restarting the application clears them.
 
-The current chat is online-only. It has no offline mailbox, durable message history, automatic retry, read receipt, presence exchange, multi-device synchronisation, user account, or file transfer.
+Outbound admission waits for QUIC handshake confirmation within the dial budget. A new authenticated dial can supersede an apparently live connection to the same contact after a restart. The session distinguishes overlapping and late handshakes by local event order as described in the [transport contract](../src/network/chat/README.md#connections-and-streams). An active exchange stays on its original connection under the original deadline and stall check. Its failure cannot retire a different primary.
 
-The meaning of `Delivered` is intentionally narrow: the remote Rathole runtime accepted the message and returned the transport receipt. It is not a read receipt and does not make the message durable.
+The relay list is stored locally. The initial mode comes from `RATHOLE_IROH_PATH_MODE` or defaults to Auto. Direct-only enables local mDNS announcements as described in the [transport contract](../src/network/chat/README.md). Changing mode or relays rebuilds the endpoint using the same device secret. Once binding succeeds, the runtime closes the old incoming queue to new admissions and publishes all accepted messages still buffered there. Cleanup errors are reported without reverting an applied change.
+
+An authenticated inbound handshake checks the allowlist under the session registry lock. Removal revokes access before detaching the session. A cleanup failure cannot restore the removed contact in memory or during a later endpoint rebuild.
+
+A relay change that would leave a relay-using mode with no enabled relay is refused at the point of the change, before it is persisted. Configuration, the live endpoint, and the display therefore cannot disagree about whether a relay is available.
+
+The current chat is online-only. It has no offline mailbox, durable message history, automatic re-delivery of messages with unknown outcomes, read receipt, presence exchange, multi-device synchronisation, user account, or file transfer. Connection recovery is therefore deliberately separate from message delivery: a reconnection never re-sends a message whose outcome is unknown.
+
+`Delivered` requires a matching acceptance receipt from the remote runtime. `Unconfirmed` means the runtime could not establish the outcome, including a missing or invalid receipt. A remote rejection remains distinct. Each contact has an editable draft and at most one pending or previously refused editor. Admission discards only the submitted editor. Refusal restores the text or allows manual switching with Ctrl+R if the next draft already contains text.
 
 The detailed transport boundary, stream lifecycle, limits, and deadlines are documented in [`src/network/chat/README.md`](../src/network/chat/README.md). The wire-level frames and encoding rules are documented in [`src/protocol/README.md`](../src/protocol/README.md).
 

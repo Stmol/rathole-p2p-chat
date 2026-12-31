@@ -1,3 +1,9 @@
+//! Context menus, confirmations, and identity/relay input modal renderers.
+//!
+//! Overlay state is temporary presentation state. The renderer shows disabled
+//! actions and validation errors from typed props, while `TuiApp` decides which
+//! selection emits a command or effect.
+
 use ratatui::{
     Frame,
     layout::Rect,
@@ -7,6 +13,7 @@ use ratatui::{
 };
 
 use crate::domain::identity::PeerId;
+use crate::network::chat::IrohPathMode;
 use crate::tui::{
     action::{Panel, SidebarTab},
     components::{editor::TextEditor, props::OverlayProps},
@@ -15,38 +22,70 @@ use crate::tui::{
     theme::UiTheme,
 };
 
+/// Action available from a context menu or confirmation modal.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum MenuAction {
+    /// Copies the local peer identity to the clipboard.
     CopyOwnId,
     AddContact,
+    /// Requests a fresh connection, including when a live path appears stuck.
+    Reconnect(ContactId),
     RemoveContact(ContactId),
-    ToggleRelay(usize),
-    RemoveRelay(usize),
+    /// Applies a transport mode by rebuilding the endpoint.
+    SetTransportMode(IrohPathMode),
+    /// Enables or disables one configured relay, addressed by its URL.
+    ToggleRelay(String),
+    /// Opens the relay URL input modal.
+    AddRelay,
+    /// Removes a user-configured relay.
+    RemoveRelay(String),
+    /// Clears the in-memory transcript for one contact.
     ClearChat(ContactId),
 }
 
+/// Context-menu entries and the highlighted entry.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ContextMenu {
+    /// `(action, label, enabled)` entries in render order.
     pub actions: Vec<(MenuAction, &'static str, bool)>,
+    /// Index of the highlighted entry.
     pub selected: usize,
 }
 
+/// Currently visible modal/overlay state.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Overlay {
+    /// Context menu for the focused panel.
     Context(ContextMenu),
+    /// Add-contact editor with an optional inline parse error.
     AddContact {
+        /// Unicode-safe endpoint-ID editor.
         editor: TextEditor,
+        /// Validation message shown below the draft.
         error: Option<String>,
     },
+    /// Relay URL entry, mirroring [`Overlay::AddContact`].
+    AddRelay {
+        /// Relay URL editor, validated before the change is applied.
+        editor: TextEditor,
+        /// Validation message shown below the draft.
+        error: Option<String>,
+    },
+    /// First-run identity modal containing the complete local endpoint ID.
     FirstRunIdentity {
+        /// Local peer identity offered for copying.
         peer_id: PeerId,
     },
+    /// Confirmation prompt for a state-changing or destructive menu action.
     Confirm {
+        /// Action awaiting confirmation.
         action: MenuAction,
+        /// Whether the confirmation choice is selected rather than cancellation.
         confirm_selected: bool,
     },
 }
 
+/// Renders the active overlay over the base TUI frame.
 pub fn render_overlay(
     frame: &mut Frame,
     area: Rect,
@@ -60,11 +99,28 @@ pub fn render_overlay(
             action,
             confirm_selected,
         }) => render_confirm(frame, area, action, *confirm_selected, config, theme),
-        Some(Overlay::AddContact { editor, error }) => render_add_contact(
+        Some(Overlay::AddContact { editor, error }) => render_text_entry(
             frame,
             area,
-            editor.text(),
-            editor.cursor(),
+            TextEntryModal {
+                title: " Add contact ",
+                hint: "Paste Iroh EndpointId",
+                action_hint: "Enter Add   Esc Cancel",
+            },
+            editor,
+            error.as_deref(),
+            config,
+            theme,
+        ),
+        Some(Overlay::AddRelay { editor, error }) => render_text_entry(
+            frame,
+            area,
+            TextEntryModal {
+                title: " Add relay ",
+                hint: "Paste relay URL (https://…)",
+                action_hint: "Enter Add   Esc Cancel",
+            },
+            editor,
             error.as_deref(),
             config,
             theme,
@@ -76,6 +132,16 @@ pub fn render_overlay(
     }
 }
 
+/// Disclose local discovery before the user selects direct-only transport.
+pub(crate) fn transport_menu_label(mode: IrohPathMode) -> &'static str {
+    match mode {
+        IrohPathMode::Auto => "Transport: auto",
+        IrohPathMode::RelayOnly => "Transport: relay only",
+        IrohPathMode::DirectOnly => mode.display_label(),
+    }
+}
+
+/// Renders a context menu with disabled-state explanations.
 fn render_context(
     frame: &mut Frame,
     area: Rect,
@@ -91,12 +157,6 @@ fn render_context(
         },
         Panel::Chat => "Chat actions",
     };
-    let rect = modal_rect(
-        area,
-        config.context_width,
-        (menu.actions.len() as u16).saturating_add(config.menu_chrome_height),
-    );
-    frame.render_widget(Clear, rect);
     let items: Vec<ListItem> = menu
         .actions
         .iter()
@@ -115,17 +175,36 @@ fn render_context(
             };
             let text = if *enabled {
                 (*label).to_owned()
-            } else if matches!(
-                action,
-                MenuAction::RemoveContact(_) | MenuAction::ClearChat(_)
-            ) {
-                format!("{label} (connection check in progress)")
             } else {
-                format!("{label} (built-in)")
+                // Every disabled action states why it is unavailable, so a
+                // greyed-out row never looks like a rendering glitch.
+                let hint = match action {
+                    MenuAction::RemoveContact(_)
+                    | MenuAction::ClearChat(_)
+                    | MenuAction::Reconnect(_) => "connection check in progress",
+                    MenuAction::RemoveRelay(_) => "built-in",
+                    MenuAction::SetTransportMode(_) => "current mode",
+                    MenuAction::CopyOwnId
+                    | MenuAction::AddContact
+                    | MenuAction::AddRelay
+                    | MenuAction::ToggleRelay(_) => "unavailable",
+                };
+                format!("{label} ({hint})")
             };
             ListItem::new(Line::from(Span::styled(text, Style::new().fg(color))))
         })
         .collect();
+    let width = items.iter().fold(config.context_width, |width, item| {
+        let columns =
+            u16::try_from(item.width()).expect("static menu label fits terminal coordinates");
+        width.max(columns.saturating_add(2))
+    });
+    let rect = modal_rect(
+        area,
+        width,
+        (menu.actions.len() as u16).saturating_add(config.menu_chrome_height),
+    );
+    frame.render_widget(Clear, rect);
     let block = Block::new()
         .borders(Borders::ALL)
         .title(format!(" {title} "))
@@ -146,36 +225,50 @@ fn render_context(
     );
 }
 
-fn render_add_contact(
+/// Static text of one single-line entry modal.
+///
+/// Shared so every entry modal uses the same geometry, colours, and action hint
+/// placement, and so a new entry modal is a configuration change rather than a
+/// copy of an existing renderer.
+struct TextEntryModal {
+    /// Modal border title.
+    title: &'static str,
+    /// One-line description of what to enter.
+    hint: &'static str,
+    /// Key hint shown under the input line.
+    action_hint: &'static str,
+}
+
+/// Renders a text-entry modal with its validation message.
+fn render_text_entry(
     frame: &mut Frame,
     area: Rect,
-    draft: &str,
-    cursor: usize,
+    modal: TextEntryModal,
+    editor: &TextEditor,
     error: Option<&str>,
     config: &OverlayConfig,
     theme: &UiTheme,
 ) {
+    let draft = editor.text();
+    let cursor = editor.cursor();
     let height = if error.is_some() { 9 } else { 8 };
     let rect = modal_rect(area, config.confirmation_width.max(56), height);
     frame.render_widget(Clear, rect);
     let block = Block::new()
         .borders(Borders::ALL)
-        .title(" Add contact ")
+        .title(modal.title)
         .style(Style::new().fg(theme.text).bg(theme.panel))
         .border_style(Style::new().fg(theme.blue));
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
 
     let mut lines = vec![
-        Line::from(Span::styled(
-            "Paste Iroh EndpointId",
-            Style::new().fg(theme.muted),
-        )),
+        Line::from(Span::styled(modal.hint, Style::new().fg(theme.muted))),
         Line::from(""),
         draft_line(draft, cursor, inner.width as usize, theme),
         Line::from(""),
         Line::from(Span::styled(
-            "Enter Add   Esc Cancel",
+            modal.action_hint,
             Style::new().fg(theme.muted),
         )),
     ];
@@ -195,6 +288,7 @@ fn render_add_contact(
     );
 }
 
+/// Builds one editor line with the cursor highlighted at its character index.
 fn draft_line(draft: &str, cursor: usize, width: usize, theme: &UiTheme) -> Line<'static> {
     let characters: Vec<char> = draft.chars().collect();
     let cursor = cursor.min(characters.len());
@@ -241,6 +335,7 @@ fn draft_line(draft: &str, cursor: usize, width: usize, theme: &UiTheme) -> Line
     }
 }
 
+/// Renders the first-run identity/share modal.
 fn render_first_run(
     frame: &mut Frame,
     area: Rect,
@@ -280,6 +375,7 @@ fn render_first_run(
     );
 }
 
+/// Renders the two-choice confirmation modal for a menu action.
 fn render_confirm(
     frame: &mut Frame,
     area: Rect,
@@ -292,7 +388,9 @@ fn render_confirm(
         MenuAction::RemoveContact(_) => "Remove this contact?",
         MenuAction::RemoveRelay(_) => "Remove this relay?",
         MenuAction::ClearChat(_) => "Clear this chat?",
-        MenuAction::ToggleRelay(_) => "Apply this change?",
+        MenuAction::ToggleRelay(_) | MenuAction::SetTransportMode(_) => "Apply this change?",
+        MenuAction::Reconnect(_) => "Reconnect now?",
+        MenuAction::AddRelay => "Add this relay?",
         MenuAction::CopyOwnId | MenuAction::AddContact => "Confirm?",
     };
     let rect = modal_rect(area, config.confirmation_width, config.confirmation_height);
@@ -320,6 +418,7 @@ fn render_confirm(
     );
 }
 
+/// Builds one confirmation choice, styled by selection and destructiveness.
 fn confirm_choice_span(
     label: &'static str,
     selected: bool,
@@ -344,6 +443,7 @@ fn confirm_choice_span(
     }
 }
 
+/// Centers a modal while clamping it to the available terminal rectangle.
 fn modal_rect(area: Rect, preferred_width: u16, preferred_height: u16) -> Rect {
     let width = preferred_width.min(area.width.saturating_sub(2)).max(1);
     let height = preferred_height.min(area.height.saturating_sub(2)).max(1);
@@ -366,6 +466,31 @@ mod tests {
             action::SidebarTab, components::props::OverlayProps, config::UiConfig, theme::UiTheme,
         },
     };
+
+    #[test]
+    fn context_menu_keeps_lan_discovery_and_current_mode_visible() {
+        let overlay = Overlay::Context(ContextMenu {
+            actions: vec![(
+                MenuAction::SetTransportMode(IrohPathMode::DirectOnly),
+                transport_menu_label(IrohPathMode::DirectOnly),
+                false,
+            )],
+            selected: 0,
+        });
+        let text = render_overlay_text(
+            OverlayProps {
+                focus: Panel::List,
+                sidebar_tab: SidebarTab::Relays,
+                overlay: Some(&overlay),
+            },
+            48,
+            16,
+        );
+        assert!(
+            text.contains("Direct only (LAN discovery) (current mode)"),
+            "{text}"
+        );
+    }
 
     #[test]
     fn add_contact_modal_shows_paste_prompt() {

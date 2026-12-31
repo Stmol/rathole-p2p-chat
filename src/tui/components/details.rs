@@ -1,3 +1,9 @@
+//! Contact-session and relay-configuration detail panel.
+//!
+//! The panel renders configuration and local session observations only. It makes
+//! no reachability claim: relay rows show local enabled state, and contact rows
+//! show the selected path and recovery schedule that the session published.
+
 use std::time::Duration;
 
 use ratatui::{
@@ -12,17 +18,22 @@ use crate::domain::{
     connection::{ContactConnectionState, SelectedPath, format_connection_duration},
     relay::RelaySource,
 };
+use crate::network::chat::IrohPathMode;
 use crate::tui::{
     action::SidebarTab,
     components::props::DetailsProps,
     components::sidebar::compact_relay_host,
     config::DetailsConfig,
+    model::ContactView,
     theme::{UiTheme, panel_block_with_theme},
 };
 
+/// Text shown for a value the session has not observed yet.
 const UNAVAILABLE: &str = "unavailable";
+/// Text shown while a value is still being derived for the current session.
 const DETECTING: &str = "detecting";
 
+/// Renders the details panel for the active sidebar tab.
 pub fn render_details(
     frame: &mut Frame,
     area: Rect,
@@ -75,8 +86,9 @@ fn contact_details(props: &DetailsProps<'_>, theme: &UiTheme) -> Text<'static> {
         &contact.selected_path,
         props.connected_for,
     );
+    let recovery_lines = recovery_labels(contact, props.transport_mode, theme);
 
-    Text::from(vec![
+    let mut lines = vec![
         labeled(
             "Peer ID",
             contact.peer_id.as_str().to_owned(),
@@ -85,9 +97,76 @@ fn contact_details(props: &DetailsProps<'_>, theme: &UiTheme) -> Text<'static> {
         ),
         labeled_colored("Connection", status.to_owned(), color, theme.muted),
         labeled("Path", path_label, theme.text, theme.muted),
+        // The configured mode is shown next to the observed path so the two are
+        // never confused: the mode is local policy, the path is what Iroh uses.
+        labeled(
+            "Transport mode",
+            props.transport_mode.display_label().to_owned(),
+            theme.text,
+            theme.muted,
+        ),
         labeled("Address", address_label, theme.text, theme.muted),
         labeled("Connected for", duration_label, theme.text, theme.muted),
-    ])
+    ];
+    lines.extend(recovery_lines);
+    Text::from(lines)
+}
+
+/// Builds the recovery rows of the contact panel.
+///
+/// Recovery rows are shown only while the session is not connected and the
+/// transport is actively retrying or has already failed at least once. A
+/// connected contact therefore keeps the panel focused on the observed path, and
+/// a never-attempted contact shows no empty recovery rows.
+///
+/// The countdown is derived from the stored absolute deadline on every frame, so
+/// it stays accurate without a dedicated tick.
+fn recovery_labels(
+    contact: &ContactView,
+    mode: IrohPathMode,
+    theme: &UiTheme,
+) -> Vec<Line<'static>> {
+    if contact.connection_state == ContactConnectionState::Connected {
+        return Vec::new();
+    }
+    let recovery = &contact.recovery;
+    if recovery.dial_failures == 0 && !recovery.is_retrying() {
+        return Vec::new();
+    }
+    let mut lines = vec![labeled(
+        "Attempts",
+        recovery.dial_failures.to_string(),
+        theme.text,
+        theme.muted,
+    )];
+    if let Some(remaining) = recovery.retry_in() {
+        lines.push(labeled(
+            "Next attempt",
+            format!("in {}s", remaining.as_secs().max(1)),
+            theme.text,
+            theme.muted,
+        ));
+    }
+    if let Some(error) = recovery.last_dial_error.as_deref() {
+        lines.push(labeled(
+            "Last error",
+            error.to_owned(),
+            theme.text,
+            theme.muted,
+        ));
+        if mode == IrohPathMode::DirectOnly {
+            #[cfg(target_os = "macos")]
+            lines.push(Line::from(Span::styled(
+                "Check macOS for an incoming connection prompt.",
+                Style::new().fg(theme.amber),
+            )));
+            lines.push(Line::from(Span::styled(
+                "For relay access, select Auto in Relays on both clients.",
+                Style::new().fg(theme.amber),
+            )));
+        }
+    }
+    lines
 }
 
 /// Formats state-dependent Path / Address / Connected-for values for the details panel.
@@ -121,12 +200,30 @@ fn diagnostic_labels(
     }
 }
 
+/// Builds the relay panel: transport mode plus the selected relay's configuration.
+///
+/// The panel deliberately reports configuration, not reachability. Per-relay
+/// connection state is not claimed here because the transport does not yet
+/// observe it; showing an unverified status would be worse than showing none.
 fn relay_details(props: &DetailsProps<'_>, theme: &UiTheme) -> Text<'static> {
+    let mut lines = vec![labeled(
+        "Transport",
+        props.transport_mode.display_label().to_owned(),
+        theme.text,
+        theme.muted,
+    )];
+    if !props.transport_mode.uses_relay() {
+        lines.push(Line::from(Span::styled(
+            "Relays are disabled in this mode",
+            Style::new().fg(theme.amber),
+        )));
+    }
     let Some(relay) = props.relay else {
-        return Text::from(Line::from(Span::styled(
+        lines.push(Line::from(Span::styled(
             "No relay selected",
             Style::new().fg(theme.muted),
         )));
+        return Text::from(lines);
     };
     let source = match relay.source {
         RelaySource::BuiltIn => "built-in",
@@ -138,7 +235,7 @@ fn relay_details(props: &DetailsProps<'_>, theme: &UiTheme) -> Text<'static> {
     } else {
         theme.muted
     };
-    Text::from(vec![
+    lines.extend([
         labeled(
             "Hostname",
             compact_relay_host(&relay.url),
@@ -148,13 +245,8 @@ fn relay_details(props: &DetailsProps<'_>, theme: &UiTheme) -> Text<'static> {
         labeled("URL", relay.url.clone(), theme.text, theme.muted),
         labeled_colored("Source", source.to_owned(), theme.amber, theme.muted),
         labeled_colored("Enabled", enabled.to_owned(), enabled_color, theme.muted),
-        labeled_colored(
-            "Connection",
-            "Not checked".to_owned(),
-            theme.muted,
-            theme.muted,
-        ),
-    ])
+    ]);
+    Text::from(lines)
 }
 
 fn labeled(
@@ -183,12 +275,14 @@ fn labeled_colored(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use ratatui::{Terminal, backend::TestBackend};
 
     use super::*;
     use crate::{
         domain::{
-            connection::{ContactConnectionState, SelectedPath, SelectedPathKind},
+            connection::{ContactConnectionState, ContactRecovery, SelectedPath, SelectedPathKind},
             relay::RelaySource,
         },
         network::identity::peer_id_from_secret,
@@ -215,6 +309,7 @@ mod tests {
                 tab: SidebarTab::Contacts,
                 contact: Some(&contact),
                 relay: None,
+                transport_mode: IrohPathMode::Auto,
                 connected_for: Some(Duration::from_secs(197)),
                 scroll: 0,
             },
@@ -244,6 +339,7 @@ mod tests {
                 tab: SidebarTab::Contacts,
                 contact: Some(&contact),
                 relay: None,
+                transport_mode: IrohPathMode::Auto,
                 connected_for: None,
                 scroll: 0,
             },
@@ -271,6 +367,7 @@ mod tests {
                 tab: SidebarTab::Contacts,
                 contact: Some(&contact),
                 relay: None,
+                transport_mode: IrohPathMode::Auto,
                 connected_for: Some(Duration::from_secs(10)),
                 scroll: 0,
             },
@@ -286,6 +383,112 @@ mod tests {
         assert!(!text.contains("stale.example"));
     }
 
+    /// Recovery rows must appear while a failed session keeps retrying.
+    #[test]
+    fn details_show_recovery_rows_while_retrying() {
+        let mut contact = ContactView::from_peer_id(peer_id_for_test(8));
+        contact.connection_state = ContactConnectionState::NotConnected;
+        contact.recovery = ContactRecovery {
+            dial_failures: 3,
+            next_dial_at: Some(Instant::now() + Duration::from_secs(4)),
+            last_dial_error: Some("connection dial timed out".to_owned()),
+        };
+        for transport_mode in [
+            IrohPathMode::Auto,
+            IrohPathMode::RelayOnly,
+            IrohPathMode::DirectOnly,
+        ] {
+            for config in [UiConfig::default(), UiConfig::compact()] {
+                let text = render_details_text(
+                    DetailsProps {
+                        focused: false,
+                        tab: SidebarTab::Contacts,
+                        contact: Some(&contact),
+                        relay: None,
+                        transport_mode,
+                        connected_for: None,
+                        scroll: 0,
+                    },
+                    &config.details,
+                    &config.theme,
+                    config.layout.details_width,
+                    24 - config.layout.footer_height,
+                );
+                let content = text
+                    .lines()
+                    .map(|line| line.trim_matches('│').trim())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                assert!(content.contains("Attempts: 3"), "{text}");
+                assert!(content.contains("Next attempt: in"), "{text}");
+                assert!(
+                    content.contains("Last error: connection dial timed out"),
+                    "{text}"
+                );
+                let direct_only = transport_mode == IrohPathMode::DirectOnly;
+                assert_eq!(
+                    content.contains("Check macOS for an incoming connection prompt."),
+                    direct_only && cfg!(target_os = "macos"),
+                    "{text}"
+                );
+                assert_eq!(
+                    content.contains("For relay access, select Auto in Relays on both clients."),
+                    direct_only,
+                    "{text}"
+                );
+            }
+        }
+    }
+
+    /// Recovery rows must not appear for a connected session.
+    #[test]
+    fn details_hide_recovery_rows_when_connected() {
+        let mut contact = ContactView::from_peer_id(peer_id_for_test(9));
+        contact.connection_state = ContactConnectionState::Connected;
+        contact.recovery = ContactRecovery::idle();
+        let text = render_details_text(
+            DetailsProps {
+                focused: false,
+                tab: SidebarTab::Contacts,
+                contact: Some(&contact),
+                relay: None,
+                transport_mode: IrohPathMode::Auto,
+                connected_for: Some(Duration::from_secs(1)),
+                scroll: 0,
+            },
+            &UiConfig::default().details,
+            &UiTheme::default(),
+            80,
+            20,
+        );
+        assert!(!text.contains("Attempts:"));
+        assert!(!text.contains("Next attempt:"));
+    }
+
+    /// A never-attempted contact must not render empty recovery rows.
+    #[test]
+    fn details_omit_recovery_rows_for_a_never_attempted_session() {
+        let mut contact = ContactView::from_peer_id(peer_id_for_test(10));
+        contact.connection_state = ContactConnectionState::NotConnected;
+        let text = render_details_text(
+            DetailsProps {
+                focused: false,
+                tab: SidebarTab::Contacts,
+                contact: Some(&contact),
+                relay: None,
+                transport_mode: IrohPathMode::Auto,
+                connected_for: None,
+                scroll: 0,
+            },
+            &UiConfig::default().details,
+            &UiTheme::default(),
+            80,
+            20,
+        );
+        assert!(!text.contains("Attempts:"));
+        assert!(!text.contains("Last error:"));
+    }
+
     #[test]
     fn details_show_unknown_path_when_connected_without_selection() {
         let mut contact = ContactView::from_peer_id(peer_id_for_test(7));
@@ -297,6 +500,7 @@ mod tests {
                 tab: SidebarTab::Contacts,
                 contact: Some(&contact),
                 relay: None,
+                transport_mode: IrohPathMode::Auto,
                 connected_for: Some(Duration::from_secs(1)),
                 scroll: 0,
             },
@@ -310,8 +514,9 @@ mod tests {
         assert!(text.contains("Connected for: 00:00:01"));
     }
 
+    /// The relay panel must report configuration only, never a connectivity claim.
     #[test]
-    fn relay_details_never_claim_a_connection() {
+    fn relay_details_report_configuration_without_claiming_a_connection() {
         let relay = RelayView {
             id: 0,
             url: "https://relay.example.test".into(),
@@ -324,6 +529,7 @@ mod tests {
                 tab: SidebarTab::Relays,
                 contact: None,
                 relay: Some(&relay),
+                transport_mode: IrohPathMode::Auto,
                 connected_for: None,
                 scroll: 0,
             },
@@ -333,9 +539,66 @@ mod tests {
             20,
         );
 
-        assert!(text.contains("Connection"));
-        assert!(text.contains("Not checked"));
+        assert!(text.contains("Transport: Auto"));
+        assert!(text.contains("Enabled: no"));
+        // No reachability claim is made, because the transport does not observe
+        // per-relay connection state yet.
+        assert!(!text.contains("Connection"));
         assert!(!text.contains("Connected"));
+    }
+
+    /// The relay panel must explain that relays are unused in direct-only mode.
+    #[test]
+    fn relay_details_explain_disabled_relays_in_direct_only_mode() {
+        let relay = RelayView {
+            id: 0,
+            url: "https://relay.example.test".into(),
+            source: RelaySource::BuiltIn,
+            enabled: true,
+        };
+        let text = render_details_text(
+            DetailsProps {
+                focused: false,
+                tab: SidebarTab::Relays,
+                contact: None,
+                relay: Some(&relay),
+                transport_mode: IrohPathMode::DirectOnly,
+                connected_for: None,
+                scroll: 0,
+            },
+            &UiConfig::default().details,
+            &UiTheme::default(),
+            48,
+            20,
+        );
+
+        assert!(text.contains("Transport: Direct only"));
+        assert!(text.contains("Relays are disabled in this mode"));
+    }
+
+    /// The contact panel must show the configured mode next to the observed path.
+    #[test]
+    fn contact_details_show_the_configured_transport_mode() {
+        let mut contact = ContactView::from_peer_id(peer_id_for_test(11));
+        contact.connection_state = ContactConnectionState::Connected;
+        let text = render_details_text(
+            DetailsProps {
+                focused: false,
+                tab: SidebarTab::Contacts,
+                contact: Some(&contact),
+                relay: None,
+                transport_mode: IrohPathMode::RelayOnly,
+                connected_for: Some(Duration::from_secs(1)),
+                scroll: 0,
+            },
+            &UiConfig::default().details,
+            &UiTheme::default(),
+            80,
+            20,
+        );
+
+        assert!(text.contains("Transport mode: Relay only"));
+        assert!(text.contains("Path: Unknown"));
     }
 
     fn peer_id_for_test(byte: u8) -> crate::domain::identity::PeerId {

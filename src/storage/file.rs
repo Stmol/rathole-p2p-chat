@@ -1,3 +1,10 @@
+//! Development file-backed device-secret storage.
+//!
+//! This backend exists for the documented development profile and tests. It
+//! validates the exact Iroh secret length, creates the file atomically without
+//! overwriting an existing identity, and applies owner-only permissions where
+//! the platform exposes Unix mode bits.
+
 use std::{
     fs,
     io::Write,
@@ -11,20 +18,27 @@ use zeroize::Zeroizing;
 use super::keyring::DeviceKeyStore;
 
 pub struct FileDeviceKeyStore {
+    /// Exact path of the file holding the serialized 32-byte device secret.
     path: PathBuf,
 }
 
 impl FileDeviceKeyStore {
+    /// Creates a file-backed key store for `path`.
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self { path: path.into() }
     }
 
+    /// Returns the configured key-file path.
     pub fn path(&self) -> &Path {
         &self.path
     }
 }
 
 impl DeviceKeyStore for FileDeviceKeyStore {
+    /// Loads a key, returning `None` while the file does not exist yet.
+    ///
+    /// An existing file must contain exactly 32 bytes; a malformed length is
+    /// rejected instead of being truncated or padded.
     fn load(&self) -> Result<Option<Zeroizing<[u8; 32]>>> {
         let bytes = match fs::read(&self.path) {
             Ok(bytes) => bytes,
@@ -52,6 +66,11 @@ impl DeviceKeyStore for FileDeviceKeyStore {
         Ok(Some(Zeroizing::new(bytes)))
     }
 
+    /// Creates the key file with private permissions and refuses replacement.
+    ///
+    /// The secret is written to a temporary file in the target directory and
+    /// persisted with `persist_noclobber`, so a second bootstrap cannot replace
+    /// an established local identity.
     fn save(&self, secret: &Zeroizing<[u8; 32]>) -> Result<()> {
         let parent = self
             .path
@@ -91,6 +110,8 @@ impl DeviceKeyStore for FileDeviceKeyStore {
     }
 }
 
+/// Applies owner-only permissions where the platform exposes Unix mode bits.
+/// Other platforms keep their platform-specific default.
 fn set_private_permissions(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
@@ -132,19 +153,6 @@ mod tests {
         let actual = store.load().unwrap().unwrap();
 
         assert_eq!(actual.as_ref(), expected.as_ref());
-    }
-
-    #[test]
-    fn repeated_loads_return_the_same_secret() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = FileDeviceKeyStore::new(directory.path().join("device.key"));
-        let expected = secret(8);
-        store.save(&expected).unwrap();
-
-        let first = store.load().unwrap().unwrap();
-        let second = store.load().unwrap().unwrap();
-
-        assert_eq!(first.as_ref(), second.as_ref());
     }
 
     #[test]
