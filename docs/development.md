@@ -1,12 +1,12 @@
 # Development Guide
 
-This guide covers local development, repository validation, and the optional OpenSpec workflow. The product overview and quick start are in [`README.md`](../README.md). Engineering and TUI implementation rules are in [`AGENTS.md`](../AGENTS.md).
+This guide covers local development, repository validation and the required OpenSpec workflow. The product overview and quick start are in [`README.md`](../README.md). Engineering and TUI implementation rules are in [`AGENTS.md`](../AGENTS.md).
 
 ## Requirements
 
 - Stable Rust with `rust-version = 1.91` or newer.
 - `just` for the repository shortcuts; the equivalent `cargo` commands remain available.
-- Node.js 20.19.0 or newer only when using the repository's OpenSpec workflow.
+- Node.js 22.20.0 or newer for the npm distribution of OpenSpec 2.5.0.
 
 The project has no Node.js runtime dependency. OpenSpec is a development-time planning tool and is not linked into the Rathole binary.
 
@@ -61,9 +61,9 @@ signature, because that does not provide a persistent code-signing identity.
 Use the standard repository checks before handing off a change:
 
 ```sh
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets --all-features -- -D warnings
+cargo test --locked --all-targets --all-features
 ```
 
 ## Development storage profile
@@ -83,22 +83,23 @@ Each launch writes two diagnostic files: the application JSONL log and, next to 
 
 ## OpenSpec workflow
 
-OpenSpec is used for changes that need durable requirements, design decisions, and implementation tasks. The repository contains generated integrations for Codex, Cursor, and Claude Code.
+Every repository change follows [OpenSpec](https://github.com/Fission-AI/OpenSpec/blob/v2.5.0/docs/workflows.md), including reviews that lead to fixes, documentation and tooling. Use the project root and the `spec-driven` schema. The CLI and generated integrations here were tested with 2.5.0.
 
-Install the CLI once on a development machine:
+Use an existing matching CLI, or install a project-local copy for the current shell:
 
 ```sh
-npm install -g @fission-ai/openspec@latest
+npm install --prefix target/openspec-cli-2.5.0 --ignore-scripts --no-fund --no-audit --no-save @fission-ai/openspec@2.5.0
+export PATH="$PWD/target/openspec-cli-2.5.0/node_modules/.bin:$PATH"
 openspec --version
 ```
 
-The checked-in tool integrations are refreshed after an OpenSpec CLI upgrade:
+1. Read the relevant main specs and list active changes. Reuse an existing change for related work. Otherwise propose a named change, for example `openspec new change improve-reconnect`.
+2. Read `openspec status --change <name> --json` and `openspec instructions <artifact> --change <name> --json`. Write the proposal, capability deltas, applicable design and verifiable tasks in dependency order. For work with no spec-level behavior change, set `skip_specs: true` in the change's `.openspec.yaml` and keep the proposal and tasks.
+3. Review scope and compatibility before implementation. Use `openspec instructions apply --change <name> --json`, read its context files, implement and verify each task. Update the artifacts as evidence changes. Mark tasks complete only after verification.
+4. Review the diff, run the Rust checks above and exercise affected runtime behavior. Check both the artifact graph and task counts. Validate strictly. Sync related changes in dependency order, preserving unrelated scenarios. Verify each delta in the main specs, archive the completed change under `openspec/changes/archive/` and repeat validation. The archive skill can handle sync inline.
+5. Inspect the resulting Git diff. OpenSpec does not stage, commit or publish it. Follow the repository's explicit Git authorization rules.
 
-```sh
-openspec update
-```
-
-Use `openspec init --tools codex,cursor,claude --profile core` only when setting up or regenerating the selected tool tree in a fresh project. Useful terminal checks are:
+Check the project before and after the change:
 
 ```sh
 openspec doctor --json
@@ -112,12 +113,12 @@ The supported AI-chat entry points are:
 | Tool | Propose | Apply | Archive |
 | --- | --- | --- | --- |
 | Codex | `$openspec-propose` | `$openspec-apply-change` | `$openspec-archive-change` |
-| Cursor | `/opsx-propose` | `/opsx-apply` | `/opsx-archive` |
-| Claude Code | `/opsx:propose` | `/opsx:apply` | `/opsx:archive` |
+| Cursor | `/openspec-propose` | `/openspec-apply-change` | `/openspec-archive-change` |
+| Claude Code | `/openspec-propose` | `/openspec-apply-change` | `/openspec-archive-change` |
 
-The normal loop is: optionally explore an idea, propose a change, review its artifacts, apply approved tasks, sync the resulting specs, and archive the completed change. Create a capability spec when a real product change needs a durable requirement; do not create a speculative specification inventory for the entire existing application.
+OpenSpec 2 generates shared project skills in `.agents/skills/` for Codex and Cursor, with relative links in `.claude/skills/`. Keep symlinks intact. The marker `.openspec-target` records all three tools. Restart the IDE after an upgrade to refresh discovery.
 
-Files under `.codex/skills/openspec-*`, `.cursor/skills/openspec-*`, `.cursor/commands/opsx-*`, `.claude/skills/openspec-*`, and `.claude/commands/opsx/` are generated integrations. Do not edit them by hand; run `openspec update` after changing the CLI or selected profile.
+Preview upgrades with `openspec update --dry-run --json`, then use `openspec update` to refresh generated files. For initial setup or migration run `openspec init --scope project --tools codex,cursor,claude --profile core --no-animation`. Do not edit generated files by hand.
 
 OpenSpec artifacts do not replace `AGENTS.md`, code review, Rust tests, live network acceptance, or the security rules. The source-of-truth boundary is:
 

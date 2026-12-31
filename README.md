@@ -47,7 +47,7 @@ Security → Open Anyway**.
 
 - Stable Rust 1.91 or newer.
 - `just` is optional but provides the repository's development shortcuts.
-- Node.js 20.19.0 or newer is needed only for the optional OpenSpec development workflow.
+- All contributions use OpenSpec. The npm CLI requires Node.js 22.20.0 or newer.
 
 ## Quick start
 
@@ -88,4 +88,4 @@ for signing, storage, validation, and OpenSpec instructions.
 - [Iroh chat transport](src/network/chat/README.md) — connections, streams, bounds, and delivery semantics.
 - [Engineering guide](AGENTS.md) — project-wide architecture, security, and contributor rules.
 
-OpenSpec is a development-time planning layer, not a Rathole runtime dependency. Its detailed setup and command forms are maintained in the [development guide](docs/development.md#openspec-workflow).
+OpenSpec tracks every repository change. See the [development guide](docs/development.md#openspec-workflow) for setup and commands.

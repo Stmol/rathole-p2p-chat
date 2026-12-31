@@ -14,8 +14,8 @@ belongs in the repository, not in chat.
 - `docs/diagnostics.md` — paired-client JSONL collection and correlation.
 - `src/protocol/README.md`, `src/network/chat/README.md` — wire protocol and transport
   contracts. Module-level `//!` docs are the contract for the code beside them.
-- `openspec/` — durable requirements, design decisions, and tasks for changes that need
-  them (`openspec/specs/`, `openspec/changes/`); the workflow is in `docs/development.md`.
+- `openspec/` — requirements, decisions and tasks for every repository change.
+  Follow `docs/development.md` before editing, including for tooling and documentation.
 - `PLAN.md` — the active work plan and progress notes for the current effort.
 - `CHANGELOG.md` — user-visible changes. Add an entry under `## [Unreleased]` for every
   user-visible change; never rewrite a released section.
@@ -58,6 +58,12 @@ executing it, so the repository alone is enough to act on if the session ends.
 - Do not claim that a network, relay, identity, or encrypted payload operation happened unless the implementation actually performed it.
 
 ## Engineering workflow
+
+- Every change goes through OpenSpec. Create or update the relevant proposal, design
+  when applicable, capability deltas and tasks before implementation. Use
+  `skip_specs: true` only for changes with no spec-level behavior change.
+  Review, verify and track completion, sync applicable deltas, archive completed
+  changes and validate the resulting specs. Git actions still require authorization.
 
 - The project targets Rust 2024 with MSRV 1.91 (`Cargo.toml`).
 - `just dev` is the normal local run command: it builds, signs, and runs with the development storage profile. See `docs/development.md` before running the app.
