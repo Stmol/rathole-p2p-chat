@@ -1971,7 +1971,7 @@ mod tests {
 
     #[tokio::test]
     async fn signed_grant_can_be_removed_during_dial_and_stays_removed_on_reload() {
-        use crate::{invitation::test_invitation, storage::friends::FriendRepository};
+        use crate::{invitation::test_roster, storage::friends::FriendRepository};
         let directory = tempfile::tempdir().unwrap();
         let secret = SecretKey::generate();
         let own = peer_id_from_secret(&secret);
@@ -1980,27 +1980,39 @@ mod tests {
         )
         .unwrap();
         let repository = || FriendRepository::new(directory.path(), local, own.clone());
+        let primary = SecretKey::generate();
+        let primary_id = peer_id_from_secret(&primary);
         let device = SecretKey::generate();
         let peer = peer_id_from_secret(&device);
         repository()
-            .accept(test_invitation(
-                &nostr::key::Keys::generate(),
-                &device,
-                nostr::types::Timestamp::now().as_secs(),
-            ))
+            .accept(
+                test_roster(
+                    &nostr::key::Keys::generate(),
+                    &[&primary, &device],
+                    &[],
+                    nostr::types::Timestamp::now().as_secs(),
+                ),
+                |_, _| Ok(()),
+            )
             .unwrap();
         let mut startup = startup_for_test(secret, repository().load().unwrap(), repository());
         startup.transport.dial_timeout = Duration::from_secs(5);
         let (effects, rx) = mpsc::channel(8);
         let (tx, commands) = std::sync::mpsc::channel();
         let session = ChatSession::start(startup, rx, tx).await.unwrap();
-        assert!(matches!(
-            recv_command(&commands).await,
-            UiCommand::PeerConnectionStateChanged {
+        let mut dialing = Vec::new();
+        for _ in 0..2 {
+            let UiCommand::PeerConnectionStateChanged {
+                peer_id,
                 state: ContactConnectionState::Connecting,
                 ..
-            }
-        ));
+            } = recv_command(&commands).await
+            else {
+                panic!("expected a dial for each approved device")
+            };
+            dialing.push(peer_id);
+        }
+        assert!(dialing.contains(&peer) && dialing.contains(&primary_id));
         effects
             .send(UiEffect::RemoveContact(peer.clone()))
             .await
@@ -2020,7 +2032,9 @@ mod tests {
             matches!(recv_non_connection_command(&commands).await,UiCommand::SendRejected{peer_id,..} if peer_id==peer)
         );
         session.shutdown().await.unwrap();
-        assert!(repository().load().unwrap().is_empty());
+        let remaining = repository().load().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].peer_id(), &primary_id);
     }
 
     #[tokio::test]

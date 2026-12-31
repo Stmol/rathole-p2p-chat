@@ -34,7 +34,7 @@ Creating an account does not publish it to Nostr or change existing contacts.
 Close the TUI before creating or accepting invitations. On the sending
 device run `rathole invite create > invitation.json` and share the file
 privately. Anyone who receives it can see and forward the association
-between your public account and device. Nothing is published automatically.
+between your public account and its current and withdrawn devices. Nothing is published automatically.
 
 On the receiving device run `rathole invite inspect < invitation.json`.
 Confirm the **full npub** independently with the sender, for example by
@@ -50,6 +50,46 @@ Remove the contact to withdraw access locally. Re-approval requires a newer
 invitation. A device already in the ordinary contact list cannot also be
 added as a verified contact. Remove the ordinary entry first if you intend
 to change how you authorise that device.
+
+**Check the whole list before accepting.** Acceptance approves every active
+device. A newer roster restores even locally removed devices that the owner
+still lists as active. The command prints active and withdrawn IDs to stderr
+and identifies grants it will restore. Replaying the same invitation cannot
+undo a local removal.
+
+### Link another device (unreleased)
+
+Close the TUI and use a clean secondary installation with no contacts,
+signed contact history or issued invitations. Keep exchange files outside
+the profile directory. Never send keys or copy profile directories.
+
+1. On the primary, run `rathole account`. Check the full npub independently
+   and set `owner_npub` to that value on the secondary.
+2. On the secondary, run `rathole devices request "$owner_npub" > request.json`.
+   This reserves the device for that owner and blocks normal startup until
+   linked. You can repeat the request for the same owner. If refused, use
+   a new installation with a fresh device identity. Never reset the marker
+   to reuse this peer, since someone may already have approved the request.
+3. Give the primary the request privately. Independently compare the full
+   device ID printed on stderr. Set `expected_peer` to that ID and run
+   `rathole devices approve "$expected_peer" < request.json > approved.json`
+   on the primary.
+4. Return the signed file and run
+   `rathole devices link "$owner_npub" < approved.json` on the secondary.
+   Run `rathole devices list` on either device to see its local snapshot.
+   Only the primary can sign invitations, approve or revoke devices.
+5. Send the signed file privately to each friend for inspection and
+   acceptance as above. Each installation approves reciprocal invitations
+   separately. Select the intended device row to send a message. Other
+   devices receive no copy. Contacts, drafts and chat history stay local.
+
+To withdraw that device, run
+`rathole devices revoke "$expected_peer" > updated.json` on the primary.
+Send the update to each friend. **Withdrawal takes effect on each friend's
+installation only when they accept the newer roster.** It cannot remotely
+log out the device. Use `rathole invite create` on the primary to renew an
+expired invitation. Keep the latest `roster.json` intact. Losing it or
+restoring an older copy can allow approval of an old request again.
 
 ### Transport modes
 

@@ -19,7 +19,7 @@ use crate::tui::{
     action::SidebarTab,
     components::props::SidebarProps,
     config::SidebarConfig,
-    model::short_peer_id,
+    model::{fit_peer_id, short_peer_id},
     theme::{UiTheme, panel_block_with_theme},
 };
 
@@ -98,6 +98,8 @@ fn render_contacts(
         return;
     }
 
+    let columns = usize::from(area.width)
+        .saturating_sub(usize::from(has_scrollbar(area, props.contacts.len())));
     let items: Vec<ListItem> = props
         .contacts
         .iter()
@@ -108,18 +110,35 @@ fn render_contacts(
                 config,
                 theme,
             );
-            let label = if contact.unread_count == 0 {
-                short_peer_id(&contact.peer_id)
+            let marker = Span::styled(format!("{glyph} "), Style::new().fg(color));
+            let unread = if contact.unread_count == 0 {
+                String::new()
             } else {
-                format!(
-                    "{} ({})",
-                    short_peer_id(&contact.peer_id),
-                    contact.unread_count
-                )
+                format!(" ({})", contact.unread_count)
             };
+            let hint = contact
+                .account_id
+                .map(|account| {
+                    let npub = account.npub();
+                    let prefix: String = npub
+                        .strip_prefix("npub1")
+                        .expect("canonical account npub")
+                        .chars()
+                        .take(config.account_prefix_length)
+                        .collect();
+                    format!(" @{prefix}")
+                })
+                .unwrap_or_default();
+            let available = columns.saturating_sub(marker.width() + unread.len() + hint.len());
+            let mut label = short_peer_id(&contact.peer_id);
+            if label.chars().count() > available {
+                label = fit_peer_id(contact.peer_id.as_str(), available);
+            }
+            label.push_str(&unread);
             ListItem::new(Line::from(vec![
-                Span::styled(format!("{glyph} "), Style::new().fg(color)),
+                marker,
                 Span::styled(label, Style::new().fg(theme.text)),
+                Span::styled(hint, Style::new().fg(theme.muted)),
             ]))
         })
         .collect();
@@ -186,6 +205,10 @@ fn render_relays(
     render_selectable_list(frame, area, items, props.selected, theme)
 }
 
+fn has_scrollbar(area: Rect, item_count: usize) -> bool {
+    item_count > usize::from(area.height) && area.width > 0
+}
+
 /// Draws one scrollable, selection-aware list with the clamped index applied.
 fn render_selectable_list(
     frame: &mut Frame,
@@ -206,7 +229,7 @@ fn render_selectable_list(
     let mut state = ListState::default().with_selected(Some(selected));
     frame.render_stateful_widget(list, area, &mut state);
 
-    if item_count > area.height as usize && area.width > 0 {
+    if has_scrollbar(area, item_count) {
         let mut scrollbar_state = ScrollbarState::new(item_count)
             .position(selected)
             .viewport_content_length(area.height as usize);
@@ -368,6 +391,65 @@ mod tests {
         );
         assert!(text.contains(&short_peer_id(&contact.peer_id)));
         assert!(!text.contains("presence"));
+    }
+
+    #[test]
+    fn approved_devices_share_an_account_hint_but_keep_distinct_peer_ids() {
+        let account = crate::tui::tests::account_id();
+        let contacts = [4, 5].map(|index| {
+            let mut contact = ContactView::from_peer_id(peer_id_for_test(index));
+            contact.account_id = Some(account);
+            contact
+        });
+        let config = UiConfig::default();
+        let text = render_sidebar_props(
+            SidebarProps {
+                focused: true,
+                tab: SidebarTab::Contacts,
+                contacts: &contacts,
+                relays: &[],
+                selected: 1,
+                connecting_frame: 0,
+            },
+            &config.sidebar,
+            &config.theme,
+            config.layout.sidebar_width,
+            16,
+        );
+        for contact in contacts {
+            assert!(
+                text.contains(&format!("{} @uy8jwk", short_peer_id(&contact.peer_id))),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn unread_device_rows_reserve_the_account_hint_and_scrollbar() {
+        let config = UiConfig::default();
+        let mut contacts: Vec<_> = (1..=12)
+            .map(|id| ContactView::from_peer_id(peer_id_for_test(id)))
+            .collect();
+        contacts[0].account_id = Some(crate::tui::tests::account_id());
+        contacts[0].unread_count = 1;
+        for (count, peer_width) in [(1, 14), (12, 13)] {
+            let text = render_sidebar_props(
+                SidebarProps {
+                    focused: true,
+                    tab: SidebarTab::Contacts,
+                    contacts: &contacts[..count],
+                    relays: &[],
+                    selected: 0,
+                    connecting_frame: 0,
+                },
+                &config.sidebar,
+                &config.theme,
+                config.layout.sidebar_width,
+                12,
+            );
+            let peer = fit_peer_id(contacts[0].peer_id.as_str(), peer_width);
+            assert!(text.contains(&format!("{peer} (1) @uy8jwk")), "{text}");
+        }
     }
 
     #[test]

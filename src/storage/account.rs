@@ -10,14 +10,176 @@ use std::{
 use tempfile::NamedTempFile;
 use zeroize::Zeroizing;
 
-use super::{StorageProfile, keyring};
-use crate::domain::identity::AccountId;
+use super::{
+    ContactRepository, StorageProfile, TomlContactRepository, keyring, sync_public_parent,
+    write_public,
+};
+use crate::{
+    domain::identity::{AccountId, PeerId},
+    invitation::{ConfirmedInvitation, MAX_EVENT_BYTES, VerifiedInvitation, request::Request},
+    network::identity::{generate_secret, peer_id_from_secret, restore_secret},
+};
+
+pub(crate) const MARKER: &str = "account.npub";
+pub(crate) const ROSTER: &str = "roster.json";
+const LINKED_PREFIX: &str = "linked-v1\n";
+const PENDING_PREFIX: &str = "pending-v1\n";
+
+pub(crate) enum Authority {
+    Owner(Keys),
+    Linked(Box<VerifiedInvitation>),
+}
+
+impl Authority {
+    pub(crate) fn signer(&self) -> Result<&Keys> {
+        match self {
+            Self::Owner(keys) => Ok(keys),
+            Self::Linked(_) => anyhow::bail!("linked devices cannot sign account rosters"),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Marker {
+    Owner(AccountId),
+    Pending(String),
+    Linked(Box<VerifiedInvitation>),
+}
 
 pub(crate) struct Identity {
     pub device: Zeroizing<[u8; 32]>,
     pub created: bool,
     pub account_id: AccountId,
-    pub signer: Keys,
+    pub authority: Authority,
+}
+
+fn has_signed_state(directory: &Path) -> Result<bool> {
+    Ok(directory.join(ROSTER).try_exists()? || directory.join("friends.json").try_exists()?)
+}
+
+fn clean_profile(directory: &Path) -> Result<()> {
+    ensure!(
+        !has_signed_state(directory)?,
+        "profile has signed roster or contact history; use a clean profile"
+    );
+    ensure!(
+        TomlContactRepository::new(directory.join("contacts.toml"))
+            .load()?
+            .is_empty(),
+        "cannot link a profile with existing contacts"
+    );
+    Ok(())
+}
+
+fn identity_lock(directory: &Path) -> Result<File> {
+    let lock = super::open_lock(directory, "identity.lock")?;
+    lock.lock().context("could not lock local identity")?;
+    Ok(lock)
+}
+
+fn existing_device(profile: StorageProfile, directory: &Path) -> Result<Zeroizing<[u8; 32]>> {
+    profile
+        .device_key_store(directory)?
+        .load()?
+        .context("missing device key for the pinned Nostr account")
+}
+
+fn verify_pending(request: &str, owner: AccountId, device: &iroh::SecretKey) -> Result<()> {
+    // The exact canonical request includes deterministic Ed25519 consent.
+    ensure!(
+        Request::create(owner, device)? == request,
+        "pending request does not match owner or local device"
+    );
+    Ok(())
+}
+
+/// Persist consent before releasing it. After a lost response only that
+/// exact owner and device can reproduce the request.
+pub(crate) fn request(
+    profile: StorageProfile,
+    directory: &Path,
+    owner: AccountId,
+) -> Result<(PeerId, String)> {
+    let _lock = identity_lock(directory)?;
+    let marker = directory.join(MARKER);
+    clean_profile(directory)?;
+    let pin = read_marker(&marker)?;
+    match pin {
+        Some(Marker::Pending(request)) => {
+            let device = restore_secret(existing_device(profile, directory)?.as_ref())?;
+            verify_pending(&request, owner, &device)?;
+            sync_public_parent(&marker)?;
+            Ok((peer_id_from_secret(&device), request))
+        }
+        Some(Marker::Linked(_)) => anyhow::bail!("profile already linked"),
+        None | Some(Marker::Owner(_)) => {
+            let identity = bootstrap_locked(profile, directory, pin, || {
+                Zeroizing::new(generate_secret().to_bytes())
+            })?;
+            ensure!(
+                identity.account_id != owner,
+                "cannot request a link to this profile's own account"
+            );
+            let device = restore_secret(identity.device.as_ref())?;
+            let request = Request::create(owner, &device)?;
+            write_public(&marker, format!("{PENDING_PREFIX}{request}").as_bytes())
+                .context("could not pin pending request")?;
+            Ok((peer_id_from_secret(&device), request))
+        }
+    }
+}
+
+fn verify_secondary(invitation: &VerifiedInvitation, device: &[u8]) -> Result<()> {
+    let peer = peer_id_from_secret(&restore_secret(device)?);
+    ensure!(
+        invitation.peers()[1..].contains(&peer),
+        "roster does not authorise this secondary device"
+    );
+    Ok(())
+}
+
+/// One marker replacement commits the account role. The caller also holds
+/// the profile lock, preventing contact changes during this transition.
+pub(crate) fn link(
+    profile: StorageProfile,
+    directory: &Path,
+    invitation: ConfirmedInvitation,
+) -> Result<()> {
+    let _lock = identity_lock(directory)?;
+    let marker = directory.join(MARKER);
+    let previous = read_marker(&marker)?;
+    ensure!(
+        matches!(previous, Some(Marker::Pending(_) | Marker::Linked(_))),
+        "run devices request on this device before linking"
+    );
+    if matches!(previous, Some(Marker::Pending(_))) {
+        clean_profile(directory)?;
+    }
+    ensure!(
+        !directory.join(ROSTER).try_exists()?,
+        "linked profile has conflicting owner roster"
+    );
+    let device = existing_device(profile, directory)?;
+    let event = invitation.into_verified(nostr::types::Timestamp::now())?;
+    verify_secondary(&event, device.as_ref())?;
+    match previous {
+        Some(Marker::Pending(request)) => {
+            verify_pending(&request, event.account(), &restore_secret(device.as_ref())?)?;
+        }
+        Some(Marker::Linked(prior)) => {
+            verify_secondary(&prior, device.as_ref())?;
+            if prior.event_id() == event.event_id() {
+                return sync_public_parent(&marker);
+            }
+            event.ensure_successor(&prior)?;
+        }
+        _ => unreachable!("only pending and linked markers can transition"),
+    }
+    write_public(
+        &marker,
+        format!("{LINKED_PREFIX}{}", event.json()).as_bytes(),
+    )
+    .context("could not save linked account marker")
 }
 
 /// Serialise both credentials and their public pin. A process interrupted
@@ -27,10 +189,24 @@ pub(crate) fn bootstrap(
     directory: &Path,
     create_device: impl FnOnce() -> Zeroizing<[u8; 32]>,
 ) -> Result<Identity> {
-    let lock = super::open_lock(directory, "identity.lock")?;
-    lock.lock().context("could not lock local identity")?;
-    let marker = directory.join("account.npub");
-    let pinned = read_marker(&marker).context("could not read account.npub")?;
+    let _lock = identity_lock(directory)?;
+    let pin = read_marker(&directory.join(MARKER)).context("could not read account.npub")?;
+    bootstrap_locked(profile, directory, pin, create_device)
+}
+
+fn bootstrap_locked(
+    profile: StorageProfile,
+    directory: &Path,
+    pin: Option<Marker>,
+    create_device: impl FnOnce() -> Zeroizing<[u8; 32]>,
+) -> Result<Identity> {
+    let marker = directory.join(MARKER);
+    if pin.is_none() {
+        ensure!(
+            !has_signed_state(directory)?,
+            "missing account.npub with existing signed contact history or owner roster"
+        );
+    }
     let store = profile.device_key_store(directory)?;
     let existing = store.load()?;
     let created = existing.is_none();
@@ -38,13 +214,33 @@ pub(crate) fn bootstrap(
         Some(device) => device,
         None => {
             ensure!(
-                pinned.is_none(),
+                pin.is_none(),
                 "missing device key for the pinned Nostr account"
             );
             let device = create_device();
             store.save(&device)?;
             device
         }
+    };
+    let pinned = match pin {
+        Some(Marker::Pending(_)) => anyhow::bail!(
+            "device link pending; repeat devices request for the same owner or complete devices link. If declined, use a fresh device identity"
+        ),
+        Some(Marker::Linked(event)) => {
+            ensure!(
+                !directory.join(ROSTER).try_exists()?,
+                "linked profile has conflicting owner roster"
+            );
+            verify_secondary(&event, device.as_ref())?;
+            return Ok(Identity {
+                device,
+                created,
+                account_id: event.account(),
+                authority: Authority::Linked(event),
+            });
+        }
+        Some(Marker::Owner(id)) => Some(id),
+        None => None,
     };
     let keys = match profile {
         StorageProfile::DevFile => development_keys(&device)?,
@@ -65,7 +261,7 @@ pub(crate) fn bootstrap(
         device,
         created,
         account_id,
-        signer: keys,
+        authority: Authority::Owner(keys),
     })
 }
 
@@ -87,16 +283,24 @@ fn keychain_keys(
     Ok(keys)
 }
 
-fn read_marker(path: &Path) -> Result<Option<AccountId>> {
+fn read_marker(path: &Path) -> Result<Option<Marker>> {
     let file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
     let mut text = String::new();
-    file.take((AccountId::NPUB_LEN + 1) as u64)
+    file.take((LINKED_PREFIX.len() + MAX_EVENT_BYTES + 1) as u64)
         .read_to_string(&mut text)?;
-    AccountId::parse_npub(&text).map(Some)
+    if let Some(json) = text.strip_prefix(LINKED_PREFIX) {
+        return Ok(Some(Marker::Linked(Box::new(VerifiedInvitation::parse(
+            json,
+        )?))));
+    }
+    if let Some(request) = text.strip_prefix(PENDING_PREFIX) {
+        return Ok(Some(Marker::Pending(request.to_owned())));
+    }
+    AccountId::parse_npub(&text).map(Marker::Owner).map(Some)
 }
 
 fn verify_or_pin(
@@ -155,9 +359,9 @@ mod tests {
         assert_eq!(first.public_key(), next.public_key());
         let id = verify_or_pin(directory.path(), &marker, None, &next).unwrap();
         let pin = read_marker(&marker).unwrap();
-        assert_eq!(pin, Some(id));
-        assert!(keychain_keys(None, pin, |_| panic!("unexpected replacement")).is_err());
-        assert!(verify_or_pin(directory.path(), &marker, pin, &Keys::generate()).is_err());
+        assert_eq!(pin, Some(Marker::Owner(id)));
+        assert!(keychain_keys(None, Some(id), |_| panic!("unexpected replacement")).is_err());
+        assert!(verify_or_pin(directory.path(), &marker, Some(id), &Keys::generate()).is_err());
         assert_eq!(read_marker(&marker).unwrap(), pin);
         assert!(keychain_keys(None, None, |_| anyhow::bail!("denied")).is_err());
     }
@@ -184,7 +388,10 @@ mod tests {
         assert!(launch().is_err());
         fs::remove_file(&device).unwrap();
         assert!(launch().is_err());
-        assert_eq!(read_marker(&marker).unwrap(), Some(first.account_id));
+        assert_eq!(
+            read_marker(&marker).unwrap(),
+            Some(Marker::Owner(first.account_id))
+        );
         for invalid in [
             "",
             "npub1",

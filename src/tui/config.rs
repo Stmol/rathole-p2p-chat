@@ -47,6 +47,8 @@ impl UiConfig {
 /// Sidebar-specific spacing and marker glyphs.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct SidebarConfig {
+    /// Npub payload characters shown beside each approved endpoint.
+    pub account_prefix_length: usize,
     /// Height reserved for the tab row.
     pub tab_height: u16,
     /// Vertical padding around list content.
@@ -73,6 +75,7 @@ impl SidebarConfig {
 impl Default for SidebarConfig {
     fn default() -> Self {
         Self {
+            account_prefix_length: 6,
             tab_height: 2,
             content_padding_y: 1,
             active_glyph: "●",

@@ -3,7 +3,7 @@
 
 use std::{
     fs::File,
-    io::{ErrorKind, Read},
+    io::{ErrorKind, Read, Write},
     path::Path,
 };
 
@@ -12,28 +12,32 @@ use nostr::types::Timestamp;
 
 use super::exclusive_identity;
 use crate::{
-    cli::InviteCommand,
+    cli::{DeviceCommand, InviteCommand},
     domain::identity::AccountId,
-    invitation::{MAX_EVENT_BYTES, VerifiedInvitation},
+    invitation::{Change, MAX_EVENT_BYTES, VerifiedInvitation, canonical_peer, request::Request},
     network::identity::{peer_id_from_secret, restore_secret},
-    storage::{account::Identity, friends::FriendRepository, sync_public_parent, write_public},
+    storage::{
+        account::{self, Authority, Identity},
+        friends::FriendRepository,
+        sync_public_parent, write_public,
+    },
 };
+
+const APPROVAL_NOTICE: &str =
+    "Accepting a new roster approves every active device, including locally removed devices.";
 
 pub(super) fn run(command: InviteCommand) -> Result<()> {
     match command {
-        InviteCommand::Create => {
-            let (_lock, directory, identity) = exclusive_identity()?;
-            let invitation = issue(&directory, &identity, Timestamp::now())?;
-            println!("{}", invitation.json());
-        }
+        InviteCommand::Create => return update_owner(Change::Renew),
         InviteCommand::Inspect => {
             let invitation = VerifiedInvitation::read(std::io::stdin().lock())?;
             invitation.check_window(Timestamp::now())?;
             println!("Account: {}", invitation.account().npub());
-            println!("Device: {}", invitation.peer().as_str());
+            show_devices(&invitation, std::io::stdout().lock())?;
             println!("Revision: {}", invitation.revision());
             println!("Issued: {}", invitation.revision());
             println!("Expires: {}", invitation.expires_at());
+            println!("{APPROVAL_NOTICE}");
         }
         InviteCommand::Accept { expected_npub } => {
             let expected = AccountId::parse_npub(&expected_npub)?;
@@ -41,16 +45,97 @@ pub(super) fn run(command: InviteCommand) -> Result<()> {
                 .confirm(expected, Timestamp::now())?;
             let (_lock, directory, identity) = exclusive_identity()?;
             let own_peer = peer_id_from_secret(&restore_secret(identity.device.as_ref())?);
-            FriendRepository::new(&directory, identity.account_id, own_peer).accept(invitation)?;
+            FriendRepository::new(&directory, identity.account_id, own_peer).accept(
+                invitation,
+                |updated, restored| {
+                    let mut output = std::io::stderr().lock();
+                    writeln!(output, "{APPROVAL_NOTICE}")?;
+                    show_devices(updated, &mut output)?;
+                    for peer in restored {
+                        writeln!(
+                            output,
+                            "Restoring locally removed device: {}",
+                            peer.as_str()
+                        )?;
+                    }
+                    output.flush()?;
+                    Ok(())
+                },
+            )?;
             println!("Approved {}", expected.npub());
         }
     }
     Ok(())
 }
 
-fn issue(directory: &Path, identity: &Identity, now: Timestamp) -> Result<VerifiedInvitation> {
-    let path = directory.join("roster.json");
-    let device = restore_secret(identity.device.as_ref())?;
+pub(super) fn devices(command: DeviceCommand) -> Result<()> {
+    match command {
+        DeviceCommand::Request { owner_npub } => {
+            let owner = AccountId::parse_npub(&owner_npub)?;
+            let (_lock, directory, profile) = super::exclusive_profile()?;
+            let (peer, request) = account::request(profile, &directory, owner)?;
+            writeln!(std::io::stderr().lock(), "Device: {}", peer.as_str())?;
+            writeln!(std::io::stdout().lock(), "{request}")?;
+        }
+        DeviceCommand::Approve { expected_peer } => {
+            let expected = canonical_peer(&expected_peer)?;
+            let request = Request::read(std::io::stdin().lock(), &expected)?;
+            return update_owner(Change::Approve(request));
+        }
+        DeviceCommand::Revoke { peer } => {
+            return update_owner(Change::Revoke(canonical_peer(&peer)?));
+        }
+        DeviceCommand::Link { owner_npub } => {
+            let owner = AccountId::parse_npub(&owner_npub)?;
+            let invitation = VerifiedInvitation::read(std::io::stdin().lock())?
+                .confirm(owner, Timestamp::now())?;
+            let (_lock, directory, profile) = super::exclusive_profile()?;
+            account::link(profile, &directory, invitation)?;
+            println!("Linked {}", owner.npub());
+        }
+        DeviceCommand::List => {
+            let (_lock, directory, identity) = exclusive_identity()?;
+            let device = restore_secret(identity.device.as_ref())?;
+            let roster = match &identity.authority {
+                Authority::Owner(_) => load_roster(&directory, &identity, &device)?,
+                Authority::Linked(event) => Some((**event).clone()),
+            };
+            println!("Account: {}", identity.account_id.npub());
+            if let Some(roster) = roster {
+                show_devices(&roster, std::io::stdout().lock())?;
+                println!("Revision: {}", roster.revision());
+            } else {
+                println!("Primary: {}", peer_id_from_secret(&device).as_str());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn update_owner(change: Change) -> Result<()> {
+    let (_lock, directory, identity) = exclusive_identity()?;
+    let invitation = issue(&directory, &identity, change, Timestamp::now())?;
+    println!("{}", invitation.json());
+    Ok(())
+}
+
+fn show_devices(invitation: &VerifiedInvitation, mut output: impl Write) -> Result<()> {
+    writeln!(output, "Primary: {}", invitation.primary().as_str())?;
+    for peer in &invitation.peers()[1..] {
+        writeln!(output, "Secondary: {}", peer.as_str())?;
+    }
+    for peer in invitation.revoked() {
+        writeln!(output, "Revoked: {}", peer.as_str())?;
+    }
+    Ok(())
+}
+
+fn load_roster(
+    directory: &Path,
+    identity: &Identity,
+    device: &iroh::SecretKey,
+) -> Result<Option<VerifiedInvitation>> {
+    let path = directory.join(account::ROSTER);
     match File::open(&path) {
         Ok(file) => {
             let mut json = String::new();
@@ -60,22 +145,47 @@ fn issue(directory: &Path, identity: &Identity, now: Timestamp) -> Result<Verifi
             let previous = VerifiedInvitation::parse(&json).context("invalid roster.json")?;
             ensure!(
                 previous.account() == identity.account_id
-                    && previous.peer() == &peer_id_from_secret(&device),
+                    && previous.primary() == &peer_id_from_secret(device),
                 "roster.json does not match local account and device"
             );
-            ensure!(
-                previous.revision() <= now.as_secs(),
-                "clock precedes the last signed roster"
-            );
-            if previous.revision() == now.as_secs() {
-                sync_public_parent(&path).context("could not confirm durability of roster.json")?;
-                return Ok(previous);
-            }
+            Ok(Some(previous))
         }
-        Err(error) if error.kind() == ErrorKind::NotFound => {}
-        Err(error) => return Err(error).context("could not open roster.json"),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).context("could not open roster.json"),
     }
-    let invitation = VerifiedInvitation::issue(&identity.signer, &device, now)?;
+}
+
+fn issue(
+    directory: &Path,
+    identity: &Identity,
+    change: Change,
+    mut now: Timestamp,
+) -> Result<VerifiedInvitation> {
+    let signer = identity.authority.signer()?;
+    let device = restore_secret(identity.device.as_ref())?;
+    let path = directory.join(account::ROSTER);
+    let previous = load_roster(directory, identity, &device)?;
+    if let Some(previous) = &previous {
+        ensure!(
+            previous.revision() <= now.as_secs(),
+            "clock precedes the last signed roster"
+        );
+        if previous.revision() == now.as_secs() {
+            if matches!(change, Change::Renew) {
+                sync_public_parent(&path).context("could not confirm durability of roster.json")?;
+                return Ok(previous.clone());
+            }
+            // Nostr orders addressable events by whole seconds. A mutation
+            // must strictly advance the timestamp without signing future events.
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            now = Timestamp::now();
+            ensure!(
+                now.as_secs() > previous.revision(),
+                "clock did not advance after roster issuance"
+            );
+        }
+    }
+    let invitation = VerifiedInvitation::update(signer, &device, previous.as_ref(), change, now)?;
     write_public(&path, invitation.json().as_bytes()).context("could not store roster.json")?;
     Ok(invitation)
 }
@@ -94,7 +204,12 @@ mod tests {
                 Zeroizing::new(iroh::SecretKey::generate().to_bytes())
             })
             .unwrap();
-            issue(home.path(), &identity, Timestamp::from_secs(seconds))
+            issue(
+                home.path(),
+                &identity,
+                Change::Renew,
+                Timestamp::from_secs(seconds),
+            )
         };
         let first = launch(100).unwrap();
         assert_eq!(launch(100).unwrap().json(), first.json());

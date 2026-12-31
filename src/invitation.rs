@@ -21,13 +21,41 @@ const KIND: Kind = Kind::Custom(32187);
 const IDENTIFIER: &str = "rathole/devices/v1";
 const IMPORT_WINDOW: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 pub(crate) const MAX_EVENT_BYTES: usize = 16 * 1024;
+const MAX_ACTIVE: usize = 8;
+const MAX_SECONDARIES: usize = 64;
+
+pub(crate) mod request;
+
+pub(crate) enum Change {
+    Renew,
+    Approve(request::Request),
+    Revoke(PeerId),
+}
+
+fn read_document(input: impl Read) -> Result<String> {
+    let mut text = String::new();
+    input
+        .take((MAX_EVENT_BYTES + 2) as u64)
+        .read_to_string(&mut text)
+        .context("could not read public document as UTF-8")?;
+    if text.ends_with('\n') {
+        text.pop();
+    }
+    ensure!(
+        text.len() <= MAX_EVENT_BYTES,
+        "public document exceeds {MAX_EVENT_BYTES} bytes"
+    );
+    Ok(text)
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Roster {
     revision: u64,
     expires_at: u64,
-    devices: [Device; 1],
+    devices: Vec<Device>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    revoked: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -35,6 +63,12 @@ struct Roster {
 struct Device {
     peer_id: String,
     consent: String,
+}
+
+pub(crate) fn canonical_peer(text: &str) -> Result<PeerId> {
+    let peer = parse_endpoint_id(text).map_err(|_| anyhow!("invalid device peer ID"))?;
+    ensure!(peer.as_str() == text, "noncanonical device peer ID");
+    Ok(peer)
 }
 
 fn statement(account: AccountId, peer: &PeerId) -> String {
@@ -56,12 +90,7 @@ impl Device {
     }
 
     fn verify(&self, account: AccountId) -> Result<PeerId> {
-        let peer =
-            parse_endpoint_id(&self.peer_id).map_err(|_| anyhow!("invalid invitation peer ID"))?;
-        ensure!(
-            peer.as_str() == self.peer_id,
-            "noncanonical invitation peer ID"
-        );
+        let peer = canonical_peer(&self.peer_id)?;
         let bytes = HEXLOWER
             .decode(self.consent.as_bytes())
             .context("invalid device signature encoding")?;
@@ -86,24 +115,85 @@ fn expiry(issued: Timestamp) -> Result<u64> {
 pub(crate) struct VerifiedInvitation {
     event: Event,
     account: AccountId,
-    peer: PeerId,
+    peers: Vec<PeerId>,
+    revoked: Vec<PeerId>,
     expires_at: Timestamp,
 }
 
 impl VerifiedInvitation {
+    #[cfg(test)]
     pub(crate) fn issue(
         account: &Keys,
         device: &iroh::SecretKey,
         issued: Timestamp,
     ) -> Result<Self> {
-        let roster = Roster {
-            revision: issued.as_secs(),
-            expires_at: expiry(issued)?,
-            devices: [Device::sign(
-                AccountId::from_public_key(account.public_key())?,
-                device,
-            )],
+        Self::update(account, device, None, Change::Renew, issued)
+    }
+
+    pub(crate) fn update(
+        account: &Keys,
+        device: &iroh::SecretKey,
+        previous: Option<&Self>,
+        change: Change,
+        issued: Timestamp,
+    ) -> Result<Self> {
+        let owner = AccountId::from_public_key(account.public_key())?;
+        let mut roster = match previous {
+            Some(prior) => {
+                ensure!(
+                    prior.account == owner && prior.primary() == &peer_id_from_secret(device),
+                    "roster does not match local account and device"
+                );
+                let mut retained: Roster = serde_json::from_str(&prior.event.content)
+                    .expect("a verified roster has canonical content");
+                retained.revision = issued.as_secs();
+                retained.expires_at = expiry(issued)?;
+                retained
+            }
+            None => Roster {
+                revision: issued.as_secs(),
+                expires_at: expiry(issued)?,
+                devices: vec![Device::sign(owner, device)],
+                revoked: Vec::new(),
+            },
         };
+        match change {
+            Change::Renew => {}
+            Change::Approve(request) => {
+                let new = request.for_owner(owner)?;
+                ensure!(
+                    !roster.revoked.contains(&new.peer_id),
+                    "device was permanently revoked"
+                );
+                ensure!(
+                    !roster
+                        .devices
+                        .iter()
+                        .any(|device| device.peer_id == new.peer_id),
+                    "device is already authorised"
+                );
+                roster.devices.push(new);
+                roster.devices[1..].sort_by(|a, b| a.peer_id.cmp(&b.peer_id));
+            }
+            Change::Revoke(peer) => {
+                let index = roster
+                    .devices
+                    .iter()
+                    .position(|device| device.peer_id == peer.as_str())
+                    .context("device is not authorised")?;
+                ensure!(index != 0, "cannot revoke the primary device");
+                roster.revoked.push(roster.devices.remove(index).peer_id);
+                roster.revoked.sort();
+            }
+        }
+        let event = Self::sign(account, roster, issued)?;
+        if let Some(previous) = previous {
+            event.ensure_successor(previous)?;
+        }
+        Ok(event)
+    }
+
+    fn sign(account: &Keys, roster: Roster, issued: Timestamp) -> Result<Self> {
         let event = EventBuilder::new(KIND, serde_json::to_string(&roster)?)
             .tag(Tag::identifier(IDENTIFIER))
             .custom_created_at(issued)
@@ -147,22 +237,44 @@ impl VerifiedInvitation {
                 && roster.expires_at == expiry(event.created_at)?,
             "invalid roster revision or expiry"
         );
-        let peer = roster.devices[0].verify(account)?;
+        ensure!(
+            (1..=MAX_ACTIVE).contains(&roster.devices.len()),
+            "roster requires 1 to {MAX_ACTIVE} active devices"
+        );
+        ensure!(
+            roster.devices.len() - 1 + roster.revoked.len() <= MAX_SECONDARIES,
+            "roster exceeds {MAX_SECONDARIES} lifetime secondary devices"
+        );
+        let peers = roster
+            .devices
+            .iter()
+            .map(|device| device.verify(account))
+            .collect::<Result<Vec<_>>>()?;
+        let revoked = roster
+            .revoked
+            .iter()
+            .map(|peer| canonical_peer(peer))
+            .collect::<Result<Vec<_>>>()?;
+        ensure!(
+            !peers[1..].contains(&peers[0]) && peers[1..].windows(2).all(|pair| pair[0] < pair[1]),
+            "duplicate or unsorted secondary devices"
+        );
+        ensure!(
+            revoked.windows(2).all(|pair| pair[0] < pair[1])
+                && !revoked.iter().any(|peer| peers.contains(peer)),
+            "duplicate, active or unsorted revoked devices"
+        );
         Ok(Self {
             event,
             account,
-            peer,
+            peers,
+            revoked,
             expires_at: Timestamp::from_secs(roster.expires_at),
         })
     }
 
     pub(crate) fn read(input: impl Read) -> Result<Self> {
-        let mut text = String::new();
-        input
-            .take((MAX_EVENT_BYTES + 2) as u64)
-            .read_to_string(&mut text)
-            .context("could not read invitation as UTF-8")?;
-        Self::parse(text.strip_suffix('\n').unwrap_or(&text))
+        Self::parse(&read_document(input)?)
     }
 
     pub(crate) fn check_window(&self, now: Timestamp) -> Result<()> {
@@ -190,8 +302,41 @@ impl VerifiedInvitation {
     pub(crate) fn account(&self) -> AccountId {
         self.account
     }
-    pub(crate) fn peer(&self) -> &PeerId {
-        &self.peer
+    pub(crate) fn peers(&self) -> &[PeerId] {
+        &self.peers
+    }
+    pub(crate) fn revoked(&self) -> &[PeerId] {
+        &self.revoked
+    }
+    pub(crate) fn primary(&self) -> &PeerId {
+        &self.peers[0]
+    }
+    pub(crate) fn ensure_successor(&self, previous: &Self) -> Result<()> {
+        ensure!(
+            self.account == previous.account && self.primary() == previous.primary(),
+            "roster would replace account or primary device"
+        );
+        ensure!(
+            self.revision() > previous.revision(),
+            "roster revision {} must exceed {}",
+            self.revision(),
+            previous.revision()
+        );
+        ensure!(
+            previous
+                .revoked
+                .iter()
+                .all(|peer| self.revoked.contains(peer)),
+            "roster would discard a withdrawal"
+        );
+        ensure!(
+            previous
+                .peers
+                .iter()
+                .all(|peer| self.peers.contains(peer) || self.revoked.contains(peer)),
+            "missing withdrawal for a removed device"
+        );
+        Ok(())
     }
     pub(crate) fn revision(&self) -> u64 {
         self.event.created_at.as_secs()
@@ -217,20 +362,134 @@ impl ConfirmedInvitation {
 }
 
 #[cfg(test)]
+pub(crate) fn test_roster(
+    account: &Keys,
+    devices: &[&iroh::SecretKey],
+    revoked: &[PeerId],
+    revision: u64,
+) -> ConfirmedInvitation {
+    let now = Timestamp::from_secs(revision);
+    let owner = AccountId::from_public_key(account.public_key()).unwrap();
+    let mut roster = Roster {
+        revision,
+        expires_at: expiry(now).unwrap(),
+        devices: devices
+            .iter()
+            .map(|device| Device::sign(owner, device))
+            .collect(),
+        revoked: revoked
+            .iter()
+            .map(|peer| peer.as_str().to_owned())
+            .collect(),
+    };
+    roster.devices[1..].sort_by(|a, b| a.peer_id.cmp(&b.peer_id));
+    roster.revoked.sort();
+    VerifiedInvitation::sign(account, roster, now)
+        .unwrap()
+        .confirm(owner, now)
+        .unwrap()
+}
+
+#[cfg(test)]
 pub(crate) fn test_invitation(
     account: &Keys,
     device: &iroh::SecretKey,
     revision: u64,
 ) -> ConfirmedInvitation {
-    let now = Timestamp::from_secs(revision);
-    let invitation = VerifiedInvitation::issue(account, device, now).unwrap();
-    let expected = invitation.account();
-    invitation.confirm(expected, now).unwrap()
+    test_roster(account, &[device], &[], revision)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_request_is_bound_to_both_parties_and_cannot_reverse_a_withdrawal() {
+        let account = Keys::generate();
+        let primary = iroh::SecretKey::generate();
+        let first =
+            VerifiedInvitation::issue(&account, &primary, Timestamp::from_secs(10)).unwrap();
+        assert!(!first.event.content.contains("revoked"));
+        let secondary = iroh::SecretKey::generate();
+        let id = peer_id_from_secret(&secondary);
+        let json = request::Request::create(first.account(), &secondary).unwrap();
+        let approve = || Change::Approve(request::Request::read(json.as_bytes(), &id).unwrap());
+        assert!(request::Request::read(json.as_bytes(), first.primary()).is_err());
+        assert!(request::Request::read(b"{}".as_slice(), &id).is_err());
+        assert!(
+            VerifiedInvitation::update(
+                &Keys::generate(),
+                &primary,
+                None,
+                approve(),
+                Timestamp::from_secs(11)
+            )
+            .is_err()
+        );
+        let approved = VerifiedInvitation::update(
+            &account,
+            &primary,
+            Some(&first),
+            approve(),
+            Timestamp::from_secs(11),
+        )
+        .unwrap();
+        let withdrawn = VerifiedInvitation::update(
+            &account,
+            &primary,
+            Some(&approved),
+            Change::Revoke(id.clone()),
+            Timestamp::from_secs(12),
+        )
+        .unwrap();
+        assert_eq!(withdrawn.revoked(), std::slice::from_ref(&id));
+        assert_eq!(withdrawn.peers(), first.peers());
+        assert!(
+            VerifiedInvitation::update(
+                &account,
+                &primary,
+                Some(&withdrawn),
+                approve(),
+                Timestamp::from_secs(13)
+            )
+            .is_err()
+        );
+        assert!(first.ensure_successor(&approved).is_err());
+        let reset =
+            VerifiedInvitation::issue(&account, &primary, Timestamp::from_secs(14)).unwrap();
+        assert!(reset.ensure_successor(&approved).is_err());
+        assert!(reset.ensure_successor(&withdrawn).is_err());
+    }
+
+    #[test]
+    fn every_secondary_must_be_authorised_unique_sorted_and_within_bounds() {
+        let account = Keys::generate();
+        let owner = AccountId::from_public_key(account.public_key()).unwrap();
+        let sign = |devices| {
+            VerifiedInvitation::sign(
+                &account,
+                Roster {
+                    revision: 1,
+                    expires_at: expiry(Timestamp::from_secs(1)).unwrap(),
+                    devices,
+                    revoked: vec![],
+                },
+                Timestamp::from_secs(1),
+            )
+        };
+        let key = iroh::SecretKey::generate();
+        let device = || Device::sign(owner, &iroh::SecretKey::generate());
+        assert!(sign(vec![Device::sign(owner, &key), Device::sign(owner, &key)]).is_err());
+        let mut bad = device();
+        bad.consent = device().consent;
+        assert!(sign(vec![device(), bad]).is_err());
+        let mut unsorted = vec![device(), device(), device()];
+        unsorted[1..].sort_by(|a, b| b.peer_id.cmp(&a.peer_id));
+        assert!(sign(unsorted).is_err());
+        let mut too_many: Vec<_> = (0..=MAX_ACTIVE).map(|_| device()).collect();
+        too_many[1..].sort_by(|a, b| a.peer_id.cmp(&b.peer_id));
+        assert!(sign(too_many).is_err());
+    }
 
     #[test]
     fn only_a_fresh_confirmed_event_grants_access() {

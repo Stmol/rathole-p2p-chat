@@ -29,6 +29,9 @@ pub enum Command {
     /// Exchange signed device invitations offline.
     #[command(subcommand)]
     Invite(InviteCommand),
+    /// Authorise and withdraw devices without sharing account secrets.
+    #[command(subcommand)]
+    Devices(DeviceCommand),
     /// Manage the local one-way contact list.
     Contacts,
     /// Inspect and manage relay configuration.
@@ -39,13 +42,27 @@ pub enum Command {
 
 #[derive(Debug, Subcommand)]
 pub enum InviteCommand {
-    /// Print a new signed invitation for this device.
+    /// Print a signed invitation for all authorised devices.
     Create,
     /// Verify a signed invitation from stdin without changing contacts.
     Inspect,
-    /// Approve an invitation from stdin after independent account confirmation.
+    /// Approve all listed devices, including locally removed ones on a newer roster.
     Accept {
         /// Full canonical npub confirmed through a trusted channel.
         expected_npub: String,
     },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DeviceCommand {
+    /// Reserve this clean profile for one owner and print consent. Chat stays locked until linked.
+    Request { owner_npub: String },
+    /// Verify a request from stdin and authorise the independently checked peer.
+    Approve { expected_peer: String },
+    /// Adopt the confirmed owner's signed roster from stdin on the requesting device.
+    Link { owner_npub: String },
+    /// Show the locally known roster.
+    List,
+    /// Withdraw a secondary endpoint and print the updated roster for distribution.
+    Revoke { peer: String },
 }

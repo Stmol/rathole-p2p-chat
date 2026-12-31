@@ -1395,6 +1395,38 @@ mod tests {
     }
 
     #[test]
+    fn same_account_drafts_and_send_target_follow_the_selected_endpoint() {
+        let account = crate::tui::tests::account_id();
+        let contacts = [21, 22].map(|index| {
+            let mut contact = ContactView::from_peer_id(peer_id_for_test(index));
+            contact.account_id = Some(account);
+            contact.connection_state = ContactConnectionState::Connected;
+            contact
+        });
+        let second = contacts[1].id();
+        let mut app = app_with_contacts(contacts.into());
+        enter_draft(&mut app, "first draft");
+        app.update(Action::FocusList);
+        app.update(Action::Navigate(1));
+        assert_eq!(app.details_props().contact.unwrap().id(), second);
+        enter_draft(&mut app, "only second");
+        app.update(Action::SubmitDraft);
+        assert_eq!(
+            app.take_effect(),
+            Some(UiEffect::SendText {
+                peer_id: second.clone(),
+                body: "only second".into()
+            })
+        );
+        app.apply_command(UiCommand::ContactRemoved(second));
+        assert_eq!(app.chat_props().draft, "first draft");
+        assert_eq!(
+            app.details_props().contact.unwrap().account_id,
+            Some(account)
+        );
+    }
+
+    #[test]
     fn submit_emits_send_effect_but_keeps_draft_until_queue_admission() {
         let mut contact = ContactView::from_peer_id(peer_id_for_test(1));
         contact.connection_state = ContactConnectionState::Connected;

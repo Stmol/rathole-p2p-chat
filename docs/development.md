@@ -93,7 +93,7 @@ The development profile stores its identity and contacts under:
 
 `device.key` contains exactly 32 raw bytes. On Unix it is created with owner-only `0600` permissions. It is intentionally unencrypted. Never copy, share, commit, or synchronize it. Development derives a separate Nostr key in memory using HKDF-SHA256 with no salt and info `rathole/dev/nostr-account/v1`. Anyone with this file controls both development identities. Use disposable accounts only.
 
-Both profiles lock `identity.lock` during bootstrap and pin the public account in `account.npub` in the profile directory. Missing or inconsistent account credentials stop startup. The public marker cannot recover a lost secret. Removing only the device key and pin leaves the old signed roster, contact permissions and revision history behind.
+Both profiles lock `identity.lock` during bootstrap and role changes. The owner marker in `account.npub` is a bare canonical npub. A pending marker contains `pending-v1`, LF and the canonical signed request. A linked marker contains `linked-v1`, LF and the canonical signed roster. Neither includes a final newline. Both retain any original local account secret in its existing store without using it for the linked account. Missing or inconsistent credentials stop startup. Without a marker, any existing `friends.json` or `roster.json` prevents account initialisation. Loss of the marker alone on a clean secondary can erase its role. Never delete or roll back profile state to reset an identity.
 
 For a fresh disposable Unix profile, build first and run the binary with an isolated home. Keep the same `dev_home` for all commands on that profile.
 
@@ -117,21 +117,32 @@ The application signs locally with the account key and obtains separate
 consent from the Iroh device key. The TUI receives only public identifiers.
 
 `roster.json` contains the last locally signed public event.
-`friends.json` version 1 stores approved events and local removal decisions
-separately from device-only contacts. It is limited to 1 MiB and 256 records,
-including removal history. Both files reveal account-to-device links.
+`friends.json` version 2 stores public signed events and an `active` array
+of locally approved device IDs in roster order. Version 1 decisions,
+including removals, load unchanged and upgrade on the next write.
+Limits are 1 MiB, 256 records including removal history and 256 active
+approved endpoints. Both files reveal account-to-device links.
 Never publish profile directories. Writes sync a temporary file before
 atomic replacement, then sync the parent directory on Unix. Deleting these
-documents destroys local revision history.
+documents destroys local revision history. Deleting or rolling back
+`roster.json` can let the owner approve a withdrawn peer's request again.
+Friends retaining their newer record will reject the conflicting roster.
+Older clients cannot interpret pending or linked markers, extended rosters
+or version 2 approvals.
 
 The invitation is a Rathole-specific NIP-01 event of kind 32187 with one
 `d` tag set to `rathole/devices/v1`. Its canonical JSON content binds the
 revision (positive Unix issuance seconds), import expiry (seven days later)
-and one device. The device signs the UTF-8 bytes of
+and one to eight active devices. The primary is first, followed by
+secondaries sorted by peer ID. The optional trailing `revoked` list
+contains sorted withdrawn IDs and is omitted when empty. At most 64
+distinct secondary IDs can be enrolled, including withdrawals.
+Each device signs the UTF-8 bytes of
 `rathole/device-consent/v1\n<npub>\n<peer-id>`, using LF separators and no
 trailing newline. The consent signature uses lowercase hex. The outer
-account signature covers the roster. A second issue within the same second
-returns the stored event. Clock rollback fails visibly.
+account signature covers the roster. Renewal within the same second
+returns the stored event. A roster mutation waits one second if needed to
+advance the revision. Clock rollback fails visibly.
 
 ## OpenSpec workflow
 

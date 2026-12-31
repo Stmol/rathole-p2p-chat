@@ -13,7 +13,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use nostr::types::Timestamp;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de::DeserializeOwned};
 
 use super::{ContactRepository, TomlContactRepository, sync_public_parent, write_public};
 use crate::{
@@ -25,23 +25,24 @@ use crate::{
     network::identity::peer_id_to_endpoint_id,
 };
 
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 const MAX_RECORDS: usize = 256;
+const MAX_ACTIVE_DEVICES: usize = 256;
 const MAX_BYTES: u64 = 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Document {
+struct Document<T = Vec<PeerId>> {
     version: u8,
-    friends: Vec<Approval>,
+    friends: Vec<Approval<T>>,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Approval {
+struct Approval<T = Vec<PeerId>> {
     #[serde(serialize_with = "encode_event", deserialize_with = "verify_event")]
     event: VerifiedInvitation,
-    active: bool,
+    active: T,
 }
 
 fn encode_event<S: Serializer>(
@@ -59,8 +60,76 @@ fn verify_event<'de, D: Deserializer<'de>>(
 }
 
 impl Approval {
-    fn contact(&self) -> Contact {
-        Contact::approved(self.event.peer().clone(), self.event.account())
+    fn full(event: VerifiedInvitation) -> Self {
+        Self {
+            active: event.peers().to_vec(),
+            event,
+        }
+    }
+
+    fn contacts(&self) -> impl Iterator<Item = Contact> + '_ {
+        self.active
+            .iter()
+            .map(|peer| Contact::approved(peer.clone(), self.event.account()))
+    }
+}
+
+fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+    serde_json::from_slice(bytes).map_err(|error| {
+        anyhow::anyhow!(
+            "invalid friends.json or signed evidence at line {}, column {}",
+            error.line(),
+            error.column()
+        )
+    })
+}
+
+impl<T: DeserializeOwned + Serialize> Document<T> {
+    fn canonical(bytes: &[u8]) -> Result<Self> {
+        let document: Self = decode(bytes)?;
+        ensure!(
+            document.friends.len() <= MAX_RECORDS,
+            "friends.json exceeds {MAX_RECORDS} records"
+        );
+        ensure!(
+            serde_json::to_vec(&document)? == bytes,
+            "noncanonical friends.json"
+        );
+        Ok(document)
+    }
+}
+
+impl Document {
+    fn parse(bytes: &[u8]) -> Result<Self> {
+        #[derive(Deserialize)]
+        struct Header {
+            version: u8,
+        }
+        match decode::<Header>(bytes)?.version {
+            VERSION => Self::canonical(bytes),
+            1 => {
+                let old = Document::<bool>::canonical(bytes)?;
+                let mut friends = Vec::with_capacity(old.friends.len());
+                for approval in old.friends {
+                    let event = approval.event;
+                    ensure!(
+                        event.peers().len() == 1 && event.revoked().is_empty(),
+                        "multi-device evidence in v1 friends.json"
+                    );
+                    let active = if approval.active {
+                        event.peers().to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                    friends.push(Approval { event, active });
+                }
+                Ok(Self {
+                    version: VERSION,
+                    friends,
+                })
+            }
+            version => anyhow::bail!("unsupported friends.json version {version}"),
+        }
     }
 }
 
@@ -100,23 +169,7 @@ impl FriendRepository {
             bytes.len() as u64 <= MAX_BYTES,
             "friends.json exceeds {MAX_BYTES} bytes"
         );
-        let document: Document = serde_json::from_slice(&bytes).map_err(|error| {
-            anyhow::anyhow!(
-                "invalid friends.json or signed evidence at line {}, column {}",
-                error.line(),
-                error.column()
-            )
-        })?;
-        ensure!(
-            document.version == VERSION,
-            "unsupported friends.json version {}",
-            document.version
-        );
-        ensure!(
-            serde_json::to_vec(&document)? == bytes,
-            "noncanonical friends.json"
-        );
-        Ok(document)
+        Document::parse(&bytes)
     }
 
     /// Check the combined set both before use and before any edit. Compare
@@ -128,6 +181,7 @@ impl FriendRepository {
         );
         let mut accounts = HashSet::from([self.own_account]);
         let mut endpoints = HashSet::from([peer_id_to_endpoint_id(&self.own_peer)?]);
+        let mut active_count = 0;
         for contact in devices {
             ensure!(
                 endpoints.insert(peer_id_to_endpoint_id(contact.peer_id())?),
@@ -141,12 +195,23 @@ impl FriendRepository {
                 "local or duplicate account in friends.json"
             );
             ensure!(
-                event.peer() != &self.own_peer,
+                !event.peers().contains(&self.own_peer),
                 "local device in friends.json"
             );
-            if approval.active {
+            active_count += approval.active.len();
+            ensure!(
+                active_count <= MAX_ACTIVE_DEVICES,
+                "friends.json exceeds {MAX_ACTIVE_DEVICES} active devices"
+            );
+            // A local decision may only remove entries from the signed order.
+            let mut signed = event.peers().iter();
+            for peer in &approval.active {
                 ensure!(
-                    endpoints.insert(peer_id_to_endpoint_id(event.peer())?),
+                    signed.any(|candidate| candidate == peer),
+                    "invalid or out-of-order local approval in friends.json"
+                );
+                ensure!(
+                    endpoints.insert(peer_id_to_endpoint_id(peer)?),
                     "invited device already belongs to a contact"
                 );
             }
@@ -171,48 +236,64 @@ impl FriendRepository {
     }
 
     /// Only a fresh, explicitly confirmed invitation may add or renew a grant.
-    pub(crate) fn accept(&self, invitation: ConfirmedInvitation) -> Result<()> {
-        self.accept_with_clock(invitation, Timestamp::now)
+    /// Report locally disabled devices that would regain access before
+    /// committing the new roster. A failed report leaves permissions unchanged.
+    pub(crate) fn accept(
+        &self,
+        invitation: ConfirmedInvitation,
+        before_save: impl FnOnce(&VerifiedInvitation, &[PeerId]) -> Result<()>,
+    ) -> Result<()> {
+        self.accept_with_clock(invitation, Timestamp::now, before_save)
     }
 
     fn accept_with_clock(
         &self,
         invitation: ConfirmedInvitation,
-        now: impl FnOnce() -> Timestamp,
+        now: impl Fn() -> Timestamp,
+        before_save: impl FnOnce(&VerifiedInvitation, &[PeerId]) -> Result<()>,
     ) -> Result<()> {
         let (devices, mut document) = self.snapshot()?;
         // Unlocking the keychain and verifying existing records can outlast the import window.
         let event = invitation.into_verified(now())?;
-        if let Some(previous) = document
+        let report = |event: &VerifiedInvitation, restored: &[PeerId]| {
+            before_save(event, restored)?;
+            // A blocked output stream can outlive the remaining import window.
+            event.check_window(now())
+        };
+        let mut restored = Vec::new();
+        let index = if let Some(index) = document
             .friends
-            .iter_mut()
-            .find(|row| row.event.account() == event.account())
+            .iter()
+            .position(|row| row.event.account() == event.account())
         {
-            if previous.active && previous.event.event_id() == event.event_id() {
+            let previous = &mut document.friends[index];
+            if previous.event.event_id() == event.event_id() {
+                ensure!(
+                    previous.active == event.peers(),
+                    "a newer invitation is required after local removal"
+                );
+                report(&event, &[])?;
                 return sync_public_parent(&self.path)
                     .context("could not confirm durability of friends.json");
             }
-            ensure!(
-                event.revision() > previous.event.revision(),
-                "invitation revision {} must exceed recorded revision {}",
-                event.revision(),
-                previous.event.revision()
+            event.ensure_successor(&previous.event)?;
+            restored.extend(
+                event
+                    .peers()
+                    .iter()
+                    .filter(|peer| {
+                        previous.event.peers().contains(peer) && !previous.active.contains(peer)
+                    })
+                    .cloned(),
             );
-            ensure!(
-                event.peer() == previous.event.peer(),
-                "an invitation cannot replace an account's device"
-            );
-            *previous = Approval {
-                event,
-                active: true,
-            };
+            *previous = Approval::full(event);
+            index
         } else {
-            document.friends.push(Approval {
-                event,
-                active: true,
-            });
-        }
+            document.friends.push(Approval::full(event));
+            document.friends.len() - 1
+        };
         self.validate(&devices, &document)?;
+        report(&document.friends[index].event, &restored)?;
         self.save(&document)
     }
 }
@@ -220,13 +301,7 @@ impl FriendRepository {
 impl ContactRepository for FriendRepository {
     fn load(&self) -> Result<Vec<Contact>> {
         let (mut devices, document) = self.snapshot()?;
-        devices.extend(
-            document
-                .friends
-                .iter()
-                .filter(|row| row.active)
-                .map(Approval::contact),
-        );
+        devices.extend(document.friends.iter().flat_map(Approval::contacts));
         devices.sort_by(|a, b| a.peer_id().cmp(b.peer_id()));
         Ok(devices)
     }
@@ -239,13 +314,15 @@ impl ContactRepository for FriendRepository {
             .partition(|contact| contact.account_id().is_none());
         let mut retained = 0;
         let mut removed = false;
-        for row in document.friends.iter_mut().filter(|row| row.active) {
-            if approved.contains(&row.contact()) {
-                retained += 1;
-            } else {
-                row.active = false;
-                removed = true;
-            }
+        for row in &mut document.friends {
+            row.active.retain(|peer| {
+                let keep = approved.iter().any(|contact| {
+                    contact.account_id() == Some(row.event.account()) && contact.peer_id() == peer
+                });
+                removed |= !keep;
+                keep
+            });
+            retained += row.active.len();
         }
         ensure!(
             retained == approved.len(),
@@ -270,7 +347,10 @@ impl ContactRepository for FriendRepository {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{invitation::test_invitation, network::identity::peer_id_from_secret};
+    use crate::{
+        invitation::{test_invitation, test_roster},
+        network::identity::peer_id_from_secret,
+    };
     use iroh::SecretKey;
     use nostr::key::Keys;
     use std::fs;
@@ -291,6 +371,140 @@ mod tests {
         Timestamp::from_secs(12)
     }
 
+    fn report_ok(_: &VerifiedInvitation, _: &[PeerId]) -> Result<()> {
+        Ok(())
+    }
+
+    #[test]
+    fn canonical_v1_decisions_survive_until_the_next_signed_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repository(dir.path());
+        let owner = Keys::generate();
+        let device = SecretKey::generate();
+        let event = test_invitation(&owner, &device, 10)
+            .into_verified(during_window())
+            .unwrap();
+        for active in [true, false] {
+            let bytes = serde_json::to_vec(&Document {
+                version: 1,
+                friends: vec![Approval {
+                    event: event.clone(),
+                    active,
+                }],
+            })
+            .unwrap();
+            fs::write(&repo.path, &bytes).unwrap();
+            assert_eq!(repo.load().unwrap().len(), usize::from(active));
+            assert_eq!(
+                repo.accept_with_clock(
+                    test_invitation(&owner, &device, 10),
+                    during_window,
+                    report_ok
+                )
+                .is_ok(),
+                active
+            );
+            assert_eq!(fs::read(&repo.path).unwrap(), bytes);
+            repo.accept_with_clock(
+                test_invitation(&owner, &device, 11),
+                during_window,
+                report_ok,
+            )
+            .unwrap();
+            assert_eq!(
+                Document::canonical(&fs::read(&repo.path).unwrap())
+                    .map(|doc: Document| doc.version)
+                    .unwrap(),
+                VERSION
+            );
+        }
+        let multiple = test_roster(&owner, &[&device, &SecretKey::generate()], &[], 11)
+            .into_verified(during_window())
+            .unwrap();
+        let invalid = Document {
+            version: 1,
+            friends: vec![Approval {
+                event: multiple,
+                active: true,
+            }],
+        };
+        fs::write(&repo.path, serde_json::to_vec(&invalid).unwrap()).unwrap();
+        assert!(repo.load().is_err());
+    }
+
+    #[test]
+    fn partial_removal_requires_fresh_approval_and_withdrawal_survives_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repository(dir.path());
+        let owner = Keys::generate();
+        let primary = SecretKey::generate();
+        let linked = SecretKey::generate();
+        let linked_id = peer_id_from_secret(&linked);
+        let full = |revision| {
+            repo.accept_with_clock(
+                test_roster(&owner, &[&primary, &linked], &[], revision),
+                during_window,
+                report_ok,
+            )
+        };
+        full(8).unwrap();
+        let mut contacts = repo.load().unwrap();
+        assert_eq!(contacts.len(), 2);
+        contacts.retain(|c| c.peer_id() != &linked_id);
+        repo.replace(&contacts).unwrap();
+        assert!(full(8).is_err());
+        assert_eq!(repo.load().unwrap(), contacts);
+        let failed = repo.accept_with_clock(
+            test_roster(&owner, &[&primary, &linked, &SecretKey::generate()], &[], 9),
+            during_window,
+            |updated, restored| {
+                assert_eq!(updated.revision(), 9);
+                assert_eq!(updated.peers().len(), 3);
+                assert_eq!(restored, std::slice::from_ref(&linked_id));
+                anyhow::bail!("approval output failed")
+            },
+        );
+        assert_eq!(failed.unwrap_err().to_string(), "approval output failed");
+        assert_eq!(repo.load().unwrap(), contacts);
+        full(9).unwrap();
+        assert_eq!(repo.load().unwrap().len(), 2);
+        repo.accept_with_clock(
+            test_roster(&owner, &[&primary], std::slice::from_ref(&linked_id), 10),
+            during_window,
+            report_ok,
+        )
+        .unwrap();
+        assert!(full(9).is_err());
+        assert!(full(11).is_err());
+        assert_eq!(repo.load().unwrap(), contacts);
+    }
+
+    #[test]
+    fn local_selections_must_be_an_ordered_subset_of_verified_devices() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repository(dir.path());
+        let primary = SecretKey::generate();
+        let secondary = SecretKey::generate();
+        repo.accept_with_clock(
+            test_roster(&Keys::generate(), &[&primary, &secondary], &[], 12),
+            during_window,
+            report_ok,
+        )
+        .unwrap();
+        let mut document = repo.document().unwrap();
+        let a = peer_id_from_secret(&primary);
+        let b = peer_id_from_secret(&secondary);
+        for invalid in [
+            vec![a.clone(), a.clone()],
+            vec![b, a],
+            vec![peer_id_from_secret(&SecretKey::generate())],
+        ] {
+            document.friends[0].active = invalid;
+            fs::write(&repo.path, serde_json::to_vec(&document).unwrap()).unwrap();
+            assert!(repo.load().is_err());
+        }
+    }
+
     #[test]
     fn an_invitation_expiring_during_profile_access_does_not_grant_permission() {
         let dir = tempfile::tempdir().unwrap();
@@ -300,10 +514,26 @@ mod tests {
                 .unwrap();
         let expiry = Timestamp::from_secs(event.expires_at());
         let account = event.account();
-        let invitation = event.confirm(account, during_window()).unwrap();
-        let result = repo.accept_with_clock(invitation, || expiry);
-        assert!(result.unwrap_err().to_string().contains("expired"));
-        assert!(!repo.path.exists());
+        for expired_before_report in [true, false] {
+            let invitation = event.clone().confirm(account, during_window()).unwrap();
+            let now = std::cell::Cell::new(if expired_before_report {
+                expiry
+            } else {
+                during_window()
+            });
+            let result = repo.accept_with_clock(
+                invitation,
+                || now.get(),
+                |_, restored| {
+                    assert!(!expired_before_report);
+                    assert!(restored.is_empty());
+                    now.set(expiry);
+                    Ok(())
+                },
+            );
+            assert!(result.unwrap_err().to_string().contains("expired"));
+            assert!(!repo.path.exists());
+        }
     }
 
     #[test]
@@ -316,7 +546,11 @@ mod tests {
         let alice = Keys::generate();
         let device = SecretKey::generate();
         let approve = |revision| {
-            repo.accept_with_clock(test_invitation(&alice, &device, revision), during_window)
+            repo.accept_with_clock(
+                test_invitation(&alice, &device, revision),
+                during_window,
+                report_ok,
+            )
         };
         approve(10).unwrap();
         let initial = fs::read(&repo.path).unwrap();
@@ -327,6 +561,7 @@ mod tests {
         repo.accept_with_clock(
             test_invitation(&bob, &SecretKey::generate(), 12),
             during_window,
+            report_ok,
         )
         .unwrap();
         let mut contacts = repo.load().unwrap();
@@ -362,8 +597,12 @@ mod tests {
         let other = SecretKey::generate();
         let raw = Contact::new(peer_id_from_secret(&other));
         repo.replace(std::slice::from_ref(&raw)).unwrap();
-        repo.accept_with_clock(test_invitation(&alice, &device, 2), during_window)
-            .unwrap();
+        repo.accept_with_clock(
+            test_invitation(&alice, &device, 2),
+            during_window,
+            report_ok,
+        )
+        .unwrap();
         let before = repo.load().unwrap();
         for bad in [
             test_invitation(&local, &SecretKey::generate(), 1),
@@ -373,7 +612,10 @@ mod tests {
             test_invitation(&alice, &SecretKey::generate(), 2),
             test_invitation(&alice, &SecretKey::generate(), 3),
         ] {
-            assert!(repo.accept_with_clock(bad, during_window).is_err());
+            assert!(
+                repo.accept_with_clock(bad, during_window, report_ok)
+                    .is_err()
+            );
         }
         assert!(repo.replace(&[]).is_err());
         let mut duplicate = before.clone();
@@ -393,6 +635,7 @@ mod tests {
         repo.accept_with_clock(
             test_invitation(&Keys::generate(), &SecretKey::generate(), 1),
             during_window,
+            report_ok,
         )
         .unwrap();
         let mut document: serde_json::Value =
@@ -404,7 +647,7 @@ mod tests {
         for corrupt in [
             document.to_string().into_bytes(),
             b"{".to_vec(),
-            br#"{"version":2,"friends":[]}"#.to_vec(),
+            br#"{"version":3,"friends":[]}"#.to_vec(),
             br#"{"version":1,"friends":[],"unknown":true}"#.to_vec(),
             vec![b' '; usize::try_from(MAX_BYTES).unwrap() + 1],
         ] {

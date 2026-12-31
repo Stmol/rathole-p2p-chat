@@ -38,10 +38,15 @@ fn storage_profile() -> Result<StorageProfile> {
     StorageProfile::from_env_value(value.as_deref())
 }
 
-fn exclusive_identity() -> Result<(ProfileLock, PathBuf, account::Identity)> {
+fn exclusive_profile() -> Result<(ProfileLock, PathBuf, StorageProfile)> {
     let profile = storage_profile()?;
     let directory = profile.data_dir()?;
     let lock = ProfileLock::acquire(&directory)?;
+    Ok((lock, directory, profile))
+}
+
+fn exclusive_identity() -> Result<(ProfileLock, PathBuf, account::Identity)> {
+    let (lock, directory, profile) = exclusive_profile()?;
     let identity = bootstrap_identity(profile, &directory)?;
     Ok((lock, directory, identity))
 }
@@ -76,10 +81,10 @@ pub async fn run(cli: Cli) -> Result<()> {
                     device,
                     created,
                     account_id,
-                    signer,
+                    authority,
                 },
             ) = exclusive_identity()?;
-            drop(signer);
+            drop(authority);
             let secret_key = restore_secret(device.as_ref())?;
             drop(device);
             let peer_id = peer_id_from_secret(&secret_key);
@@ -173,6 +178,7 @@ pub async fn run(cli: Cli) -> Result<()> {
         }
         Some(Command::Relays) => print_relays(cli_command_path_mode()?),
         Some(Command::Invite(command)) => invitations::run(command),
+        Some(Command::Devices(command)) => invitations::devices(command),
         Some(Command::Account) => {
             let profile = storage_profile()?;
             let account = bootstrap_identity(profile, &profile.data_dir()?)?.account_id;
