@@ -12,18 +12,17 @@ mod invitations;
 use std::{env, io::Write, path::PathBuf};
 
 use anyhow::{Context, Result};
-use zeroize::Zeroizing;
 
 use crate::{
     cli::{Cli, Command},
     domain::relay::{RelayServer, RelaySource},
     logging::{self, LogFields, Logger},
     network::chat::{ChatTransportConfig, IrohPathMode, PATH_MODE_ENV},
-    network::identity::{generate_secret, peer_id_from_secret, restore_secret},
+    network::identity::{peer_id_from_secret, restore_secret},
     storage::{
-        ContactRepository, ProfileLock, STORAGE_PROFILE_ENV, StorageProfile, account,
-        friends::FriendRepository,
+        ProfileLock, STORAGE_PROFILE_ENV, StorageProfile, account,
         settings::{SettingsPaths, SettingsSource},
+        sqlite::Repository,
     },
     tracing_log,
     tui::{self, RelayView, TransportMode, TuiData},
@@ -87,20 +86,10 @@ fn exclusive_profile() -> Result<(ProfileLock, PathBuf, StorageProfile)> {
     Ok((lock, directory, profile))
 }
 
-fn exclusive_identity() -> Result<(ProfileLock, PathBuf, account::Identity)> {
-    let (lock, directory, profile) = exclusive_profile()?;
-    let identity = bootstrap_identity(profile, &directory)?;
-    Ok((lock, directory, identity))
-}
-
-fn bootstrap_identity(
-    profile: StorageProfile,
-    directory: &std::path::Path,
-) -> Result<account::Identity> {
-    account::bootstrap(profile, directory, || {
-        Zeroizing::new(generate_secret().to_bytes())
-    })
-    .with_context(|| format!("could not initialise identity in {}", directory.display()))
+fn exclusive_identity() -> Result<(ProfileLock, Repository, account::Identity)> {
+    let (lock, _, profile) = exclusive_profile()?;
+    let (identity, repository) = account::bootstrap(profile, &lock)?;
+    Ok((lock, repository, identity))
 }
 
 /// Runs the selected CLI command, and for the default command the full TUI
@@ -124,12 +113,13 @@ pub async fn run(cli: Cli) -> Result<()> {
             let relays = settings.settings().relays();
             check_launch(path_mode, relays)
                 .with_context(|| format!("cannot start with {:?}", settings.config_path()))?;
+            let (identity, mut database) = account::bootstrap(profile, &lock)?;
             let account::Identity {
                 device,
                 created,
                 account_id,
                 authority,
-            } = bootstrap_identity(profile, &data_dir)?;
+            } = identity;
             drop(authority);
             let secret_key = restore_secret(device.as_ref())?;
             drop(device);
@@ -144,8 +134,10 @@ pub async fn run(cli: Cli) -> Result<()> {
                 LogFields::default().detail("created", created.to_string()),
             );
             println!();
-            let repository = FriendRepository::new(&data_dir, account_id, peer_id.clone());
-            let contacts = repository.load()?;
+            let snapshot = database.load()?;
+            drop(database);
+            let contacts = snapshot.contacts();
+            let repository = chat_session::StoredContacts { lock, snapshot };
             logging::log_event(
                 "application",
                 "contacts_loaded",
@@ -224,7 +216,7 @@ pub async fn run(cli: Cli) -> Result<()> {
         Some(Command::Discover(command)) => discovery::run(command).await,
         Some(Command::Account) => {
             let profile = storage_profile()?;
-            let account = bootstrap_identity(profile, &profile.data_dir()?)?.account_id;
+            let account = account::inspect(profile, &profile.data_dir()?)?.account_id;
             write_report(std::io::stdout().lock(), |output| {
                 writeln!(output, "{}", account.npub())
             })

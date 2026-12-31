@@ -1,7 +1,7 @@
 //! Explicit Nostr operations. Lookup never opens a local profile. Publishing
 //! holds the same exclusive lock as offline roster issuance through relay OK.
 
-use std::{io::Write, path::Path};
+use std::io::Write;
 
 use anyhow::{Context, Result, ensure};
 use nostr::{
@@ -18,7 +18,7 @@ use crate::{
         discovery::{Profile, Relay},
         nip05::Identifier,
     },
-    storage::account::Identity,
+    storage::{account::Identity, sqlite::Repository},
 };
 
 #[cfg(test)]
@@ -45,13 +45,13 @@ pub(super) async fn run(command: DiscoverCommand) -> Result<()> {
     match command {
         DiscoverCommand::Publish { relay, nip05 } => {
             let relay = Relay::parse(&relay)?;
-            let (_lock, directory, identity) = exclusive_identity()?;
+            let (_lock, repository, identity) = exclusive_identity()?;
             identity.authority.signer()?;
             let mapping = match nip05 {
                 Some(name) => Some(Mapping::resolve(&name).await?),
                 None => None,
             };
-            let receipt = publish(&relay, &directory, identity, mapping).await?;
+            let receipt = publish(&relay, repository, identity, mapping).await?;
             receipt.report(std::io::stdout().lock())
         }
         DiscoverCommand::Lookup { identifier, relay } => {
@@ -128,7 +128,7 @@ impl Receipt {
 
 async fn publish(
     relay: &Relay,
-    directory: &Path,
+    repository: Repository,
     identity: Identity,
     mapping: Option<Mapping>,
 ) -> Result<Receipt> {
@@ -157,7 +157,7 @@ async fn publish(
         "Publishing {} exposes all active and withdrawn device IDs publicly.",
         identity.account_id.npub()
     )?;
-    let roster = invitations::issue(directory, identity, Change::Renew, Timestamp::now())?;
+    let roster = invitations::issue(repository, identity, Change::Renew, Timestamp::now())?;
     let mut receipt = String::new();
     if let Some(metadata) = metadata {
         relay

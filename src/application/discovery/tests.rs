@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     invitation::{IDENTIFIER, KIND},
     network::identity::{peer_id_from_secret, restore_secret},
-    storage::{ContactRepository, StorageProfile, friends::FriendRepository},
+    storage::{ProfileLock, StorageProfile, account},
 };
 use futures_util::{SinkExt, StreamExt};
 use nostr::event::Event;
@@ -82,9 +82,9 @@ impl LocalRelay {
 async fn domain_publication_lookup_and_explicit_grant_survive_restart() {
     let owner = tempfile::tempdir().unwrap();
     let friend = tempfile::tempdir().unwrap();
-    let bootstrap =
-        |path| crate::application::bootstrap_identity(StorageProfile::DevFile, path).unwrap();
-    let identity = bootstrap(owner.path());
+    let owner_lock = ProfileLock::acquire(owner.path()).unwrap();
+    let bootstrap = |lock| account::bootstrap(StorageProfile::DevFile, lock).unwrap();
+    let (identity, _) = bootstrap(&owner_lock);
     let account = identity.account_id;
     let (server, relay) = LocalRelay::start(account).await;
     let requests = async {
@@ -104,14 +104,10 @@ async fn domain_publication_lookup_and_explicit_grant_survive_restart() {
     };
     let client = async {
         for attempt in 0..2 {
-            let receipt = publish(
-                &relay,
-                owner.path(),
-                bootstrap(owner.path()),
-                Some(mapping(account).await),
-            )
-            .await
-            .unwrap();
+            let (identity, repository) = bootstrap(&owner_lock);
+            let receipt = publish(&relay, repository, identity, Some(mapping(account).await))
+                .await
+                .unwrap();
             if attempt == 0 {
                 let error = receipt.report(&mut [][..]).unwrap_err().to_string();
                 assert!(error.contains("Relay acknowledged name profile"));
@@ -136,15 +132,16 @@ async fn domain_publication_lookup_and_explicit_grant_survive_restart() {
                 .unwrap()
                 .json()
         );
-        assert!(!friend.path().join("friends.json").exists());
+        assert!(!friend.path().join("rathole.db").exists());
+        let lock = ProfileLock::acquire(friend.path()).unwrap();
         let repository = || {
-            let local = bootstrap(friend.path());
-            let peer = peer_id_from_secret(&restore_secret(local.device.as_ref()).unwrap());
-            FriendRepository::new(friend.path(), local.account_id, peer)
+            account::bootstrap(StorageProfile::DevFile, &lock)
+                .unwrap()
+                .1
         };
         let approved = verified.confirm(account, Timestamp::now()).unwrap();
         repository().accept(approved, |_, _| Ok(())).unwrap();
-        let stored = repository().load().unwrap();
+        let stored = repository().load().unwrap().contacts();
         assert_eq!(stored.len(), 1);
         assert_eq!(stored[0].account_id(), Some(account));
         assert_eq!(
@@ -180,13 +177,8 @@ async fn relay_replay_cannot_reverse_an_imported_withdrawal() {
     let owner = nostr::key::Keys::generate();
     let account = AccountId::from_public_key(owner.public_key()).unwrap();
     let friend = tempfile::tempdir().unwrap();
-    let local =
-        crate::application::bootstrap_identity(StorageProfile::DevFile, friend.path()).unwrap();
-    let repository = FriendRepository::new(
-        friend.path(),
-        local.account_id,
-        peer_id_from_secret(&restore_secret(local.device.as_ref()).unwrap()),
-    );
+    let lock = ProfileLock::acquire(friend.path()).unwrap();
+    let (local, mut repository) = account::bootstrap(StorageProfile::DevFile, &lock).unwrap();
     let primary = iroh::SecretKey::generate();
     let secondary = iroh::SecretKey::generate();
     let now = Timestamp::now();
@@ -225,32 +217,31 @@ async fn relay_replay_cannot_reverse_an_imported_withdrawal() {
         );
         let confirmed = evidence.confirm(account, Timestamp::now()).unwrap();
         assert_eq!(repository.accept(confirmed, |_, _| Ok(())).is_ok(), success);
-        assert_eq!(repository.load().unwrap().len(), count);
+        assert_eq!(repository.load().unwrap().contacts().len(), count);
     }
 }
 
 #[tokio::test]
 async fn named_publication_distinguishes_mapping_mismatch_and_partial_failure() {
     let owner = tempfile::tempdir().unwrap();
-    let identity =
-        crate::application::bootstrap_identity(StorageProfile::DevFile, owner.path()).unwrap();
+    let lock = ProfileLock::acquire(owner.path()).unwrap();
+    let (identity, repository) = account::bootstrap(StorageProfile::DevFile, &lock).unwrap();
     let account = identity.account_id;
     let (server, relay) = LocalRelay::start(account).await;
     let other = AccountId::from_public_key(nostr::key::Keys::generate().public_key()).unwrap();
-    let error = publish(&relay, owner.path(), identity, Some(mapping(other).await))
+    let error = publish(&relay, repository, identity, Some(mapping(other).await))
         .await
         .unwrap_err();
     assert!(error.to_string().contains("domain mapping"));
-    assert!(!owner.path().join("roster.json").exists());
+    let (identity, repository) = account::bootstrap(StorageProfile::DevFile, &lock).unwrap();
+    assert!(identity.authority.roster().is_none());
     let requests = async {
         server.read(Kind::Metadata, None).await;
         server.write(Kind::Metadata, true).await;
         server.write(KIND, false).await;
     };
     let name = mapping(account).await;
-    let identity =
-        crate::application::bootstrap_identity(StorageProfile::DevFile, owner.path()).unwrap();
-    let publication = std::pin::pin!(publish(&relay, owner.path(), identity, Some(name)));
+    let publication = std::pin::pin!(publish(&relay, repository, identity, Some(name)));
     let (_, result) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         tokio::join!(requests, publication)
     })
@@ -259,4 +250,6 @@ async fn named_publication_distinguishes_mapping_mismatch_and_partial_failure() 
     let error = result.unwrap_err().to_string();
     assert!(error.contains("Relay acknowledged name profile"));
     assert!(error.contains("roster publication unconfirmed"));
+    let (identity, _) = account::bootstrap(StorageProfile::DevFile, &lock).unwrap();
+    assert!(identity.authority.roster().is_some());
 }

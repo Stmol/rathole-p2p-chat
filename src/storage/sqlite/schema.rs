@@ -10,7 +10,7 @@ use super::{LocalIdentity, Role};
 use crate::invitation::MAX_EVENT_BYTES;
 
 const VERSION: i64 = 1;
-const SIDECARS: [&str; 3] = ["-journal", "-wal", "-shm"];
+pub(in crate::storage) const SIDECARS: [&str; 3] = ["-journal", "-wal", "-shm"];
 
 // Compare the same definitions SQLite records in sqlite_schema. WITHOUT
 // ROWID avoids implicit extra index entries in the schema manifest.
@@ -45,16 +45,22 @@ pub(super) fn install(db: &Connection, local: &LocalIdentity) -> Result<()> {
     for (_, definition) in TABLES {
         db.execute(definition, [])?;
     }
+    save_identity(db, local)?;
+    db.pragma_update(None, "user_version", VERSION)?;
+    Ok(())
+}
+
+pub(super) fn save_identity(db: &Connection, local: &LocalIdentity) -> Result<()> {
     let (role, proof) = match &local.role {
         Role::Owner(proof) => ("owner", proof.as_deref()),
         Role::Pending(request) => ("pending", Some(request.as_str())),
         Role::Linked(roster) => ("linked", Some(roster.as_str())),
     };
     db.execute(
-        "INSERT INTO local (id, account, peer, role, proof) VALUES (1, ?1, ?2, ?3, ?4)",
+        "INSERT INTO local (id, account, peer, role, proof) VALUES (1, ?1, ?2, ?3, ?4)
+         ON CONFLICT(id) DO UPDATE SET account=excluded.account, role=excluded.role, proof=excluded.proof",
         params![local.account.npub(), local.peer.as_str(), role, proof],
     )?;
-    db.pragma_update(None, "user_version", VERSION)?;
     Ok(())
 }
 

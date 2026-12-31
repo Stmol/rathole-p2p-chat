@@ -18,6 +18,14 @@ The first client is a Rust terminal application. Future compatible clients may b
 
 ### Local account (unreleased)
 
+**Upgrading is one-way.** Close older clients first. The first operation
+that opens your identity moves public account data and contacts into
+`rathole.db`. Rathole verifies existing permissions and saves the original
+public files in `legacy-backup/`. Older clients cannot open the migrated
+account. Keep using the current client and see
+[profile migration and recovery](docs/development.md#profile-migration-and-recovery)
+if startup fails.
+
 The first launch of the TUI, `rathole account`, `invite create` or a valid
 `invite accept` initialises a local Nostr account.
 Run `rathole account` to print its full public identifier (`npub`) offline.
@@ -68,7 +76,7 @@ the profile directory. Never send keys or copy profile directories.
 2. On the secondary, run `rathole devices request "$owner_npub" > request.json`.
    This reserves the device for that owner and blocks normal startup until
    linked. You can repeat the request for the same owner. If refused, use
-   a new installation with a fresh device identity. Never reset the marker
+   a new installation with a fresh device identity. Never reset the profile
    to reuse this peer, since someone may already have approved the request.
 3. Give the primary the request privately. Independently compare the full
    device ID printed on stderr. Set `expected_peer` to that ID and run
@@ -88,8 +96,8 @@ To withdraw that device, run
 Send the update to each friend. **Withdrawal takes effect on each friend's
 installation only when they accept the newer roster.** It cannot remotely
 log out the device. Use `rathole invite create` on the primary to renew an
-expired invitation. Keep the latest `roster.json` intact. Losing it or
-restoring an older copy can allow approval of an old request again.
+expired invitation. Restoring an older database can erase withdrawal
+history and allow approval of an old request again.
 
 If an account, invitation or device command reports an output error,
 discard any partial output. A saved change remains in effect. Check
@@ -176,7 +184,7 @@ The TUI and `rathole relays` use the same order of precedence. Neither command h
 2. Without an override, the profile's `config.toml` supplies the mode. Successful mode edits become the new default.
 3. Before first use, the mode defaults to `auto`. The first TUI launch adopts the profile's existing `relays.toml` v2 list, including disabled entries and empty lists, or seeds the built-in set if no list exists. The old file stays untouched.
 
-An override never bypasses validation of the saved settings. Edit files only while the client is stopped. Saving in the TUI rewrites the document and drops comments. Older clients may use stale relay settings. See [storage paths and recovery](docs/development.md) before downgrading.
+An override never bypasses validation of the saved settings. Edit the settings file only while the client is stopped. Saving in the TUI rewrites the document and drops comments. See [settings and recovery](docs/development.md#chat-settings-and-recovery).
 
 Enabled rows are candidates for **this device's home relay**. Disabling a relay does not block it. Rathole may still contact it to reach a peer who uses it as their home relay.
 

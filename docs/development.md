@@ -91,16 +91,13 @@ The development profile stores its identity and contacts under:
 ~/.config/rathole/account.npub
 ~/.config/rathole/identity.lock
 ~/.config/rathole/profile.lock
-~/.config/rathole/roster.json
-~/.config/rathole/friends.json
-~/.config/rathole/contacts.toml
+~/.config/rathole/rathole.db
+~/.config/rathole/profile-migration.json
 ~/.config/rathole/dev/config.toml
 ~/.config/rathole/config.initialized
 ```
 
 `device.key` contains exactly 32 raw bytes. On Unix it is created with owner-only `0600` permissions. It is intentionally unencrypted. Never copy, share, commit, or synchronize it. Development derives a separate Nostr key in memory using HKDF-SHA256 with no salt and info `rathole/dev/nostr-account/v1`. Anyone with this file controls both development identities. Use disposable accounts only.
-
-Both profiles lock `identity.lock` during bootstrap and role changes. The owner marker in `account.npub` is a bare canonical npub. A pending marker contains `pending-v1`, LF and the canonical signed request. A linked marker contains `linked-v1`, LF and the canonical signed roster. Neither includes a final newline. Both retain any original local account secret in its existing store without using it for the linked account. Missing or inconsistent credentials stop startup. Without a marker, any existing `friends.json` or `roster.json` prevents account initialisation. Loss of the marker alone on a clean secondary can erase its role. Never delete or roll back profile state to reset an identity.
 
 For a fresh disposable Unix profile, build first and run the binary with an isolated home. Keep the same `dev_home` for all commands on that profile.
 
@@ -115,6 +112,52 @@ HOME="$dev_home" RATHOLE_STORAGE_PROFILE=dev target/debug/rathole invite create
 Development logs created by `just dev` remain under `target/debug/rathole-logs/`.
 
 Each launch writes two diagnostic files: the application JSONL log and, next to it, the Iroh trace (`.trace.log`) described in [`diagnostics.md`](diagnostics.md). The normal profile uses the platform-specific Rathole data directory for contacts and both log files. The application prints the exact paths before entering the TUI.
+
+## Profile migration and recovery
+
+**The switch to SQLite is one-way.** Stop all older clients before first
+use. Opening the TUI or running an identity command such as `rathole account`
+can migrate the selected profile. Relay inspection, invitation inspection
+and discovery lookup do not start migration. Existing credentials stay in
+their original stores. A linked device never uses a local account signer.
+
+The normal data directory is `~/Library/Application Support/org.rathole.Rathole`
+on macOS, `$XDG_DATA_HOME/rathole` (default `~/.local/share/rathole`) on
+Linux and `%LOCALAPPDATA%\rathole\Rathole\data` on Windows. Development
+uses the directory above. On Unix Rathole restricts an owner-controlled
+legacy directory such as mode `0755` to `0700`. It rejects shared writable
+directories and linked migration files. New database and backup files
+use mode `0600`.
+
+1. Rathole validates credentials and public state under both locks.
+   When present, it preserves exact copies of `contacts.toml` v1,
+   `friends.json` v1 or v2, `roster.json` and the old `account.npub` under
+   `legacy-backup/`. A fresh profile has no legacy backup. Keep these
+   files private because they reveal who can contact whom.
+2. The client reopens `rathole.db.staging`, checks identity and permissions
+   against the originals and verifies the installed `rathole.db` again.
+   Replacing `account.npub` with the exact text `sqlite-v1` switches
+   authority to SQLite. Use `rathole account` to read the npub.
+3. Rathole retires the old contact and roster files and keeps
+   `profile-migration.json` as a completion record. Keep it and the marker
+   with the database. Relay settings and `config.initialized` stay separate.
+
+**After interruption**, stop other instances and restart the same current
+client with the same profile. For pending devices, repeat the original
+`devices request` with the same owner. Recognized stages resume after
+verification. If Rathole reports changed sources, conflicting artifacts or
+an incomplete database, leave the files in place. Never promote staging
+files manually, delete journals or clear markers to force a new import.
+
+**After adoption**, a missing database, inconsistent evidence or lost
+credentials stops startup. With all clients stopped, restore only a verified
+current, transactionally consistent database snapshot and its matching
+`account.npub` and `profile-migration.json` for the same credentials.
+Check the account and `rathole devices list` before resuming chat. If
+current state cannot be established, keep the profile offline. The
+one-time legacy backup omits subsequent withdrawals and removals. An
+older snapshot can silently reinstate access. Never copy `device.key` or
+an entire profile, or run an older binary against a migrated profile.
 
 ## Chat settings and recovery
 
@@ -148,38 +191,31 @@ If settings disappear after adoption, restore a verified current
 `config.toml` while stopped. For damaged evidence, restore the verified
 marker and matching settings together. Never remove the marker to force
 re-import. Losing both files can make a profile look unused. The client
-leaves legacy bytes untouched, so older binaries can revive stale relay
-choices and ignore the saved mode. Before a downgrade, reconcile legacy
-settings and launch mode offline. Never run both generations against the
-same active profile.
+leaves legacy relay bytes untouched. Older clients may read stale relay
+choices and cannot safely use a migrated profile.
 
 ## Offline invitations
 
 The TUI and commands that change invitations hold an exclusive `profile.lock`
-through completion. Identity inspection uses the shorter `identity.lock`.
+through completion. Identity inspection on a completed profile uses
+the shorter `identity.lock`. Migration takes the profile lock first and
+the identity lock second.
 The application signs locally with the account key and obtains separate
 consent from the Iroh device key. The TUI receives only public identifiers.
 
-`roster.json` contains the last locally signed public event.
-An owner can start without this file. When present, it must pass the
+The database retains the last locally signed public event.
+An owner can start without one. When present, it must pass the
 bounded canonical event and signature checks and match both the pinned
 account and local primary device. Every owner bootstrap checks this
 before returning credentials, including TUI startup, account inspection
 and invitation acceptance. Expiry limits imports only. Renewal uses the
 verified local history even after expiry.
 
-`friends.json` version 2 stores public signed events and an `active` array
-of locally approved device IDs in roster order. Version 1 decisions,
-including removals, load unchanged and upgrade on the next write.
-Limits are 1 MiB, 256 records including removal history and 256 active
-approved endpoints. Both files reveal account-to-device links.
-Never publish profile directories. Writes sync a temporary file before
-atomic replacement, then sync the parent directory on Unix. Deleting these
-documents destroys local revision history. Deleting or rolling back
-`roster.json` can let the owner approve a withdrawn peer's request again.
-Friends retaining their newer record will reject the conflicting roster.
-Older clients cannot interpret pending or linked markers, extended rosters
-or version 2 approvals.
+SQLite stores signed events separately from active endpoint grants.
+The limits are 256 signed records including removal history and 256
+active approved endpoints. The 1 MiB limit applies to legacy
+`friends.json` input. Both legacy versions preserve local removals during
+import. An accepted roster survives removal of its final active grant.
 
 The invitation is a Rathole-specific NIP-01 event of kind 32187 with one
 `d` tag set to `rathole/devices/v1`. Its canonical JSON content binds the

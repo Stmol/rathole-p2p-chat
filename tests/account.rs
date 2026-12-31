@@ -1,7 +1,8 @@
 //! Exercise the real, isolated dev bootstrap across process boundaries.
 #![cfg(unix)]
 
-use rathole::domain::identity::AccountId;
+mod common;
+use common::snapshot;
 use std::{
     fs,
     process::{Command, Stdio},
@@ -21,9 +22,11 @@ fn concurrent_account_commands_create_one_stable_identity_offline() {
             .spawn()
             .unwrap()
     };
-    let help = launch("--help").wait_with_output().unwrap();
-    assert!(help.status.success());
-    assert!(!directory.exists());
+    for argument in ["--help", "--version", "contacts", "identity", "relays"] {
+        let output = launch(argument).wait_with_output().unwrap();
+        assert!(output.status.success(), "{argument} failed: {output:?}");
+        assert!(!directory.exists());
+    }
 
     let first = launch("account");
     let second = launch("account");
@@ -31,10 +34,14 @@ fn concurrent_account_commands_create_one_stable_identity_offline() {
     let second = second.wait_with_output().unwrap();
     assert!(first.status.success() && second.status.success());
     assert_eq!(first.stdout, second.stdout);
-    let pin = fs::read_to_string(directory.join("account.npub")).unwrap();
-    let account = AccountId::parse_npub(&pin).unwrap();
+    let account = snapshot(&home).local.account();
     assert_eq!(first.stdout, format!("{}\n", account.npub()).as_bytes());
     assert!(directory.join("device.key").is_file());
     assert!(!directory.join("contacts.toml").exists());
     assert!(!directory.join("relays.toml").exists());
+    let guard = fs::File::open(directory.join("profile.lock")).unwrap();
+    guard.try_lock().unwrap();
+    let inspection = launch("account").wait_with_output().unwrap();
+    assert!(inspection.status.success(), "{inspection:?}");
+    assert_eq!(inspection.stdout, first.stdout);
 }

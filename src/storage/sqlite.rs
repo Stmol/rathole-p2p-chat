@@ -1,4 +1,4 @@
-//! Standalone public storage, independent of profile discovery and credentials.
+//! Public storage for adopted profiles, independent of discovery and credentials.
 //!
 //! Supply an existing private directory (Unix mode 0700) and a new filename
 //! to [Repository::create]. Creation commits schema, version and public identity
@@ -12,7 +12,8 @@
 //! rollback error the handle refuses further work. Reopen and inspect the
 //! committed decisions before taking action. Never retry automatically.
 
-mod schema;
+mod decisions;
+pub(super) mod schema;
 mod snapshot;
 #[cfg(test)]
 mod tests;
@@ -20,8 +21,7 @@ mod tests;
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
-use nostr::types::Timestamp;
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::{Connection, TransactionBehavior};
 
 use super::sync_public_parent;
 use crate::{
@@ -92,10 +92,10 @@ impl LocalIdentity {
 }
 
 /// The latest signed decision survives even when every grant was removed.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Approval {
-    event: VerifiedInvitation,
-    active: Vec<PeerId>,
+    pub(super) event: VerifiedInvitation,
+    pub(super) active: Vec<PeerId>,
 }
 
 impl Approval {
@@ -119,7 +119,7 @@ impl Approval {
 /// Device-only contacts and signed decisions from one consistent transaction.
 /// Active grants follow signed roster order. The other signed members have
 /// been locally removed. Neither list includes signed withdrawals.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Snapshot {
     pub local: LocalIdentity,
     pub devices: Vec<PeerId>,
@@ -130,17 +130,6 @@ impl Snapshot {
     fn approval(&self, account: AccountId) -> Option<&Approval> {
         self.approvals.iter().find(|row| row.account() == account)
     }
-
-    fn owner(&self, peer: &PeerId) -> Result<Option<&Approval>> {
-        if self.devices.contains(peer) {
-            return Ok(None);
-        }
-        self.approvals
-            .iter()
-            .find(|row| row.active.contains(peer))
-            .map(Some)
-            .with_context(|| format!("no active permission for {}", peer.as_str()))
-    }
 }
 
 /// A single connection. Separate processes serialize edits through SQLite.
@@ -150,6 +139,19 @@ pub struct Repository {
 
 impl Repository {
     pub fn create(path: &Path, local: &LocalIdentity) -> Result<Self> {
+        Self::import(
+            path,
+            &Snapshot {
+                local: local.clone(),
+                devices: Vec::new(),
+                approvals: Vec::new(),
+            },
+        )
+    }
+
+    /// Only a new candidate accepts historical decisions. Expiry never
+    /// removes prior grants, and an empty subset retains the signed event.
+    pub(super) fn import(path: &Path, source: &Snapshot) -> Result<Self> {
         let connection = schema::connect(path, schema::Access::Create)
             .with_context(|| format!("could not create SQLite database {path:?}"))?;
         let mut repository = Self {
@@ -157,10 +159,16 @@ impl Repository {
         };
         repository
             .transaction(TransactionBehavior::Immediate, |db| {
-                schema::install(db, local)?;
+                schema::install(db, &source.local)?;
+                for peer in &source.devices {
+                    decisions::insert_device(db, peer)?;
+                }
+                for row in &source.approvals {
+                    decisions::save_approval(db, &row.event, &row.active)?;
+                }
                 ensure!(
-                    snapshot::read(db)?.local == *local,
-                    "initial SQLite identity mismatch"
+                    snapshot::read(db)? == *source,
+                    "initial SQLite decisions differ from source"
                 );
                 Ok(())
             })
@@ -186,86 +194,14 @@ impl Repository {
             .context("could not load SQLite decisions")
     }
 
-    pub fn add_device(&mut self, peer: &PeerId) -> Result<()> {
-        canonical_peer(peer.as_str())?;
-        self.edit(|db, _| {
-            db.execute("INSERT INTO grants(peer) VALUES (?1)", [peer.as_str()])?;
-            Ok(())
-        })
-        .context("could not add device-only contact")
-    }
-
-    /// Withdraw one active permission without deleting signed evidence.
-    pub fn remove(&mut self, expected: &Snapshot, peer: &PeerId) -> Result<()> {
-        canonical_peer(peer.as_str())?;
-        self.edit(|db, current| {
-            ensure!(
-                current.local == expected.local && current.owner(peer)? == expected.owner(peer)?,
-                "permission changed since review for {}",
-                peer.as_str()
-            );
-            ensure!(
-                db.execute("DELETE FROM grants WHERE peer = ?1", [peer.as_str()])? == 1,
-                "no active permission for {}",
-                peer.as_str()
-            );
-            Ok(())
-        })
-        .context("could not remove SQLite permission")
-    }
-
-    /// Explicitly grant all signed members at the supplied approval time.
-    /// The caller must independently confirm the expected account. Historical
-    /// evidence is never imported through this operation.
-    pub fn approve(
+    fn edit(
         &mut self,
-        expected: &Snapshot,
-        account: AccountId,
-        event: &str,
-        now: Timestamp,
-    ) -> Result<()> {
-        let invitation = VerifiedInvitation::parse(event)?.confirm(account, now)?;
-        self.edit(|db, current| {
-            let next = invitation.into_verified(now)?;
-            let previous = current.approval(account);
-            ensure!(
-                current.local == expected.local && previous == expected.approval(account),
-                "account decision changed since review"
-            );
-            if let Some(previous) = previous {
-                if previous.event.event_id() == next.event_id() {
-                    ensure!(
-                        previous.active() == next.peers(),
-                        "a newer invitation is required after local removal"
-                    );
-                    return Ok(());
-                }
-                next.ensure_successor(&previous.event)?;
-            }
-            let npub = account.npub();
-            db.execute(
-                "INSERT INTO approvals(account,event) VALUES (?1,?2)
-                ON CONFLICT(account) DO UPDATE SET event = excluded.event",
-                params![npub, event],
-            )?;
-            db.execute("DELETE FROM grants WHERE account = ?1", [&npub])?;
-            for peer in next.peers() {
-                db.execute(
-                    "INSERT INTO grants(peer,account) VALUES (?1,?2)",
-                    params![peer.as_str(), npub],
-                )?;
-            }
-            Ok(())
-        })
-        .context("could not approve SQLite roster")
-    }
-
-    fn edit(&mut self, change: impl FnOnce(&Connection, &Snapshot) -> Result<()>) -> Result<()> {
+        change: impl FnOnce(&Connection, &Snapshot) -> Result<()>,
+    ) -> Result<Snapshot> {
         self.transaction(TransactionBehavior::Immediate, |db| {
             let current = snapshot::read(db)?;
             change(db, &current)?;
-            snapshot::read(db)?;
-            Ok(())
+            snapshot::read(db)
         })
     }
 

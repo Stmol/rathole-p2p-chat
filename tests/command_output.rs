@@ -1,8 +1,10 @@
 //! Close the receiving end before launch so even a one-line report fails reliably.
 #![cfg(unix)]
 
+mod common;
+use common::snapshot;
+use rathole::storage::sqlite::Role;
 use std::{
-    fs,
     io::{Write, pipe},
     process::{Command, Stdio},
 };
@@ -47,14 +49,13 @@ fn report(home: &TempDir, args: &[&str]) -> String {
 #[test]
 fn closed_stdout_preserves_account_and_signed_invitation() {
     let home = tempfile::tempdir().unwrap();
-    let directory = home.path().join(".config/rathole");
     broken_stdout(&home, &["account"], b"", "could not write account ID");
-    let pin = fs::read_to_string(directory.join("account.npub")).unwrap();
+    let pin = snapshot(&home).local.account().npub();
     assert_eq!(report(&home, &["account"]), format!("{pin}\n"));
 
     broken_stdout(&home, &["invite", "create"], b"", "signed roster retained");
-    let roster = directory.join("roster.json");
-    let retained = fs::read(&roster).unwrap();
+    let retained = snapshot(&home);
+    assert!(matches!(retained.local.role(), Role::Owner(Some(_))));
     broken_stdout(
         &home,
         &["devices", "list"],
@@ -62,7 +63,18 @@ fn closed_stdout_preserves_account_and_signed_invitation() {
         "could not write device list",
     );
     assert!(report(&home, &["devices", "list"]).contains("Revision: "));
-    assert_eq!(fs::read(roster).unwrap(), retained);
+    assert_eq!(snapshot(&home), retained);
+    let Role::Owner(Some(event)) = retained.local.role() else {
+        panic!("missing signed roster");
+    };
+    let friend = tempfile::tempdir().unwrap();
+    broken_stdout(
+        &friend,
+        &["invite", "accept", &pin],
+        event.as_bytes(),
+        "could not write confirmation",
+    );
+    assert_eq!(snapshot(&friend).approvals[0].event(), *event);
 }
 
 #[test]
@@ -72,17 +84,19 @@ fn device_changes_survive_failed_reports_and_restart() {
     let account = report(&owner, &["account"]);
     let npub = account.trim_end();
     let request_args = ["devices", "request", npub];
-    let marker = secondary.path().join(".config/rathole/account.npub");
     let failed = client(&secondary, &request_args)
         .stderr(closed_pipe())
         .output()
         .unwrap();
     assert_eq!(failed.status.code(), Some(1));
     assert!(failed.stdout.is_empty());
-    let pending = fs::read_to_string(&marker).unwrap();
+    let pending = snapshot(&secondary);
     broken_stdout(&secondary, &request_args, b"", "pending request pinned");
     let request = report(&secondary, &request_args);
-    assert_eq!(pending, format!("pending-v1\n{}", request.trim_end()));
+    assert_eq!(
+        pending.local.role(),
+        &Role::Pending(request.trim_end().to_owned())
+    );
     let parsed: serde_json::Value = serde_json::from_str(&request).unwrap();
     let peer = parsed["device"]["peer_id"].as_str().unwrap();
 
@@ -92,14 +106,17 @@ fn device_changes_survive_failed_reports_and_restart() {
         request.as_bytes(),
         "device approved",
     );
-    let roster = fs::read(owner.path().join(".config/rathole/roster.json")).unwrap();
+    let stored = snapshot(&owner);
+    let Role::Owner(Some(roster)) = stored.local.role() else {
+        panic!("approval did not persist the signed owner roster");
+    };
     let list = ["devices", "list"];
     let approved = report(&owner, &list);
     assert!(approved.contains(&format!("Secondary: {peer}\n")));
     broken_stdout(
         &secondary,
         &["devices", "link", npub],
-        &roster,
+        roster.as_bytes(),
         "profile linked",
     );
     assert_eq!(report(&secondary, &list), approved);

@@ -1,7 +1,7 @@
 //! Shared invitation workflows. Inspection never opens a local profile.
 //! Mutations hold a profile lock from bootstrap through durable commit.
 
-use std::{io::Write, path::Path};
+use std::io::Write;
 
 use anyhow::{Context, Result, ensure};
 use nostr::types::Timestamp;
@@ -14,8 +14,7 @@ use crate::{
     network::identity::{peer_id_from_secret, restore_secret},
     storage::{
         account::{self, Identity},
-        friends::FriendRepository,
-        sync_public_parent, write_public,
+        sqlite::{LocalIdentity, Repository, Role},
     },
 };
 
@@ -50,25 +49,22 @@ pub(super) fn inspect(invitation: VerifiedInvitation) -> Result<()> {
 
 pub(super) fn accept(invitation: VerifiedInvitation, expected: AccountId) -> Result<()> {
     let invitation = invitation.confirm(expected, Timestamp::now())?;
-    let (_lock, directory, identity) = exclusive_identity()?;
-    let own_peer = peer_id_from_secret(&restore_secret(identity.device.as_ref())?);
-    FriendRepository::new(&directory, identity.account_id, own_peer).accept(
-        invitation,
-        |updated, restored| {
-            let mut output = std::io::stderr().lock();
-            writeln!(output, "{APPROVAL_NOTICE}")?;
-            show_devices(updated, &mut output)?;
-            for peer in restored {
-                writeln!(
-                    output,
-                    "Restoring locally removed device: {}",
-                    peer.as_str()
-                )?;
-            }
-            output.flush()?;
-            Ok(())
-        },
-    )?;
+    let (_lock, mut repository, identity) = exclusive_identity()?;
+    drop(identity);
+    repository.accept(invitation, |updated, restored| {
+        let mut output = std::io::stderr().lock();
+        writeln!(output, "{APPROVAL_NOTICE}")?;
+        show_devices(updated, &mut output)?;
+        for peer in restored {
+            writeln!(
+                output,
+                "Restoring locally removed device: {}",
+                peer.as_str()
+            )?;
+        }
+        output.flush()?;
+        Ok(())
+    })?;
     write_report(std::io::stdout().lock(), |output| {
         writeln!(output, "Approved {}", expected.npub())
     })
@@ -84,8 +80,8 @@ pub(super) fn devices(command: DeviceCommand) -> Result<()> {
     match command {
         DeviceCommand::Request { owner_npub } => {
             let owner = AccountId::parse_npub(&owner_npub)?;
-            let (_lock, directory, profile) = super::exclusive_profile()?;
-            let (peer, request) = account::request(profile, &directory, owner)?;
+            let (lock, _, profile) = super::exclusive_profile()?;
+            let (peer, request) = account::request(profile, &lock, owner)?;
             write_report(std::io::stderr().lock(), |output| {
                 writeln!(output, "Device: {}", peer.as_str())
             })
@@ -105,15 +101,15 @@ pub(super) fn devices(command: DeviceCommand) -> Result<()> {
             let owner = AccountId::parse_npub(&owner_npub)?;
             let invitation = VerifiedInvitation::read(std::io::stdin().lock())?
                 .confirm(owner, Timestamp::now())?;
-            let (_lock, directory, profile) = super::exclusive_profile()?;
-            account::link(profile, &directory, invitation)?;
+            let (lock, _, profile) = super::exclusive_profile()?;
+            account::link(profile, &lock, invitation)?;
             write_report(std::io::stdout().lock(), |output| {
                 writeln!(output, "Linked {}", owner.npub())
             })
             .context("profile linked but could not write confirmation")
         }
         DeviceCommand::List => {
-            let (_lock, _directory, identity) = exclusive_identity()?;
+            let (_lock, _, identity) = exclusive_identity()?;
             let device = restore_secret(identity.device.as_ref())?;
             write_report(std::io::stdout().lock(), |output| {
                 writeln!(output, "Account: {}", identity.account_id.npub())?;
@@ -131,13 +127,13 @@ pub(super) fn devices(command: DeviceCommand) -> Result<()> {
 }
 
 fn update_owner(change: Change) -> Result<()> {
-    let (_lock, directory, identity) = exclusive_identity()?;
+    let (_lock, repository, identity) = exclusive_identity()?;
     let failure = match &change {
         Change::Renew => "signed roster retained but could not write invitation",
         Change::Approve(_) => "device approved but could not write signed roster",
         Change::Revoke(_) => "device revoked but could not write signed roster",
     };
-    let invitation = issue(&directory, identity, change, Timestamp::now())?;
+    let invitation = issue(repository, identity, change, Timestamp::now())?;
     write_report(std::io::stdout().lock(), |output| {
         writeln!(output, "{}", invitation.json())
     })
@@ -157,21 +153,26 @@ fn show_devices(invitation: &VerifiedInvitation, output: &mut dyn Write) -> std:
 
 /// Consume the bootstrapped snapshot so a second issuance must reload durable state.
 pub(super) fn issue(
-    directory: &Path,
+    mut repository: Repository,
     identity: Identity,
     change: Change,
     mut now: Timestamp,
 ) -> Result<VerifiedInvitation> {
     let Identity {
         authority,
+        account_id,
         device: raw_device,
         ..
     } = identity;
     let signer = authority.signer()?;
     let device = restore_secret(raw_device.as_ref())?;
     drop(raw_device);
-    let path = directory.join(account::ROSTER);
     let previous = authority.roster();
+    let expected = LocalIdentity::new(
+        account_id,
+        peer_id_from_secret(&device),
+        Role::Owner(previous.map(VerifiedInvitation::json)),
+    )?;
     if let Some(previous) = previous {
         ensure!(
             previous.revision() <= now.as_secs(),
@@ -179,7 +180,10 @@ pub(super) fn issue(
         );
         if previous.revision() == now.as_secs() {
             if matches!(change, Change::Renew) {
-                sync_public_parent(&path).context("could not confirm durability of roster.json")?;
+                ensure!(
+                    repository.load()?.local == expected,
+                    "owner roster changed since bootstrap"
+                );
                 return Ok(previous.clone());
             }
             // Nostr orders addressable events by whole seconds. A mutation
@@ -193,25 +197,23 @@ pub(super) fn issue(
         }
     }
     let invitation = VerifiedInvitation::update(signer, &device, previous, change, now)?;
-    write_public(&path, invitation.json().as_bytes()).context("could not store roster.json")?;
+    repository.save_roster(&expected, &invitation)?;
     Ok(invitation)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::{StorageProfile, account};
-    use zeroize::Zeroizing;
+    use crate::storage::{ProfileLock, StorageProfile};
 
     #[test]
     fn reissue_survives_restart_and_refuses_rollback_or_corruption() {
         let home = tempfile::tempdir().unwrap();
         let launch = |seconds| {
-            let identity = account::bootstrap(StorageProfile::DevFile, home.path(), || {
-                Zeroizing::new(iroh::SecretKey::generate().to_bytes())
-            })?;
+            let lock = ProfileLock::acquire(home.path())?;
+            let (identity, repository) = account::bootstrap(StorageProfile::DevFile, &lock)?;
             issue(
-                home.path(),
+                repository,
                 identity,
                 Change::Renew,
                 Timestamp::from_secs(seconds),
@@ -221,9 +223,12 @@ mod tests {
         assert_eq!(launch(100).unwrap().json(), first.json());
         assert!(launch(99).is_err());
         assert_eq!(launch(101).unwrap().revision(), 101);
-        let path = home.path().join("roster.json");
-        std::fs::write(&path, "{").unwrap();
+        let db = rusqlite::Connection::open(home.path().join("rathole.db")).unwrap();
+        db.execute("UPDATE local SET proof = '{'", []).unwrap();
         assert!(launch(102).is_err());
-        assert_eq!(std::fs::read_to_string(path).unwrap(), "{");
+        let proof: String = db
+            .query_row("SELECT proof FROM local", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(proof, "{");
     }
 }

@@ -1,7 +1,7 @@
 //! Persistence boundaries for device identity, contacts, and relay configuration.
 //!
-//! Profiles select secret storage and account bootstrap policy. Contacts
-//! and relays are file-backed public configuration in both profiles.
+//! Profiles select credential storage. SQLite holds public identity and
+//! permissions after adoption. Relay settings remain independent.
 
 use std::{
     fs::{self, File},
@@ -13,14 +13,16 @@ use anyhow::{Context, Result};
 use directories::{BaseDirs, ProjectDirs};
 
 pub(crate) mod account;
-pub mod contacts_toml;
+mod contacts_toml;
 pub mod file;
 pub(crate) mod friends;
 pub mod keyring;
+mod migration;
 pub(crate) mod settings;
 pub mod sqlite;
+#[cfg(test)]
+mod test_process;
 
-pub use contacts_toml::{ContactRepository, TomlContactRepository};
 pub use file::FileDeviceKeyStore;
 pub use keyring::{DeviceKeyStore, KeyringDeviceKeyStore};
 
@@ -52,12 +54,23 @@ fn create_private_directory(directory: &Path) -> Result<()> {
 fn open_lock(directory: &Path, name: &str) -> Result<File> {
     create_private_directory(directory)
         .with_context(|| format!("could not prepare profile directory {directory:?}"))?;
-    File::options()
+    migration::private_directory(directory, true)?;
+    let path = directory.join(name);
+    migration::regular(&path, false)?;
+    let mut options = File::options();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed());
+    }
+    options
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
-        .open(directory.join(name))
+        .open(path)
         .with_context(|| format!("could not open {name} in {directory:?}"))
 }
 

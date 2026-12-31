@@ -19,6 +19,10 @@ pub(crate) struct Request {
 }
 
 impl Request {
+    pub(crate) fn owner(&self) -> AccountId {
+        self.owner
+    }
+
     pub(crate) fn create(owner: AccountId, device: &iroh::SecretKey) -> Result<String> {
         Ok(serde_json::to_string(&WireRequest {
             version: VERSION,

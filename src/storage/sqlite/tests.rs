@@ -1,9 +1,4 @@
-use std::{
-    fs,
-    io::{Read, Write},
-    path::Path,
-    process::{Command, Stdio},
-};
+use std::{fs, path::Path};
 
 use iroh::SecretKey;
 use nostr::{
@@ -21,6 +16,7 @@ use crate::{
         IDENTIFIER, KIND, MAX_EVENT_BYTES, VerifiedInvitation, request::Request, test_roster,
     },
     network::identity::peer_id_from_secret,
+    storage::test_process,
 };
 
 fn directory() -> TempDir {
@@ -57,13 +53,31 @@ fn roster(
 }
 
 fn approve(repo: &mut Repository, event: &VerifiedInvitation) -> anyhow::Result<()> {
-    let expected = repo.load()?;
-    repo.approve(
-        &expected,
-        event.account(),
-        &event.json(),
-        Timestamp::from_secs(100),
+    let now = Timestamp::from_secs(100);
+    repo.accept_with_clock(
+        event.clone().confirm(event.account(), now)?,
+        || now,
+        |_, _| Ok(()),
     )
+}
+
+impl Repository {
+    fn add_device(&mut self, peer: &PeerId) -> anyhow::Result<()> {
+        let expected = self.load()?;
+        let mut contacts = expected.contacts();
+        contacts.push(crate::domain::contact::Contact::new(peer.clone()));
+        self.replace(&expected, &contacts).map(drop)
+    }
+
+    fn remove(&mut self, expected: &super::Snapshot, peer: &PeerId) -> anyhow::Result<()> {
+        let mut contacts = expected.contacts();
+        let index = contacts
+            .iter()
+            .position(|row| row.peer_id() == peer)
+            .unwrap();
+        contacts.remove(index);
+        self.replace(expected, &contacts).map(drop)
+    }
 }
 
 #[test]
@@ -187,56 +201,19 @@ fn invalid_files_are_neither_repaired_nor_replaced() {
     }
 }
 
-const CHILD_MARKER: &str = "sqlite-subprocess-v1";
+const CHILD_MARKER: &str = "sqlite";
 
 fn child_database() -> Option<&'static Path> {
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if args
-        != [
-            "--exact",
-            std::thread::current().name().unwrap(),
-            "--skip",
-            CHILD_MARKER,
-        ]
-    {
-        return None;
-    }
-    let mut handshake = String::new();
-    std::io::stdin()
-        .take(128)
-        .read_to_string(&mut handshake)
-        .unwrap();
-    assert_eq!(handshake, CHILD_MARKER);
-    let cwd = std::env::current_dir().unwrap();
-    assert_eq!(
-        cwd.parent().unwrap(),
-        std::env::temp_dir().canonicalize().unwrap()
-    );
+    let payload = test_process::payload()?;
+    assert_eq!(payload, CHILD_MARKER);
     Some(Path::new("./store.db"))
 }
 
 fn run_child(dir: &TempDir, expected_code: i32) {
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            std::thread::current().name().unwrap(),
-            "--skip",
-            CHILD_MARKER,
-        ])
-        .current_dir(dir.path())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+    let result = test_process::spawn(dir.path(), CHILD_MARKER)
+        .wait()
         .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(CHILD_MARKER.as_bytes())
-        .unwrap();
-    let output = child.wait_with_output().unwrap();
-    assert_eq!(output.status.code(), Some(expected_code), "{output:?}");
+    assert_eq!(result.code(), Some(expected_code));
 }
 
 #[test]
@@ -348,13 +325,14 @@ fn removals_replay_and_signed_withdrawals_survive_restart() {
     }
     check(&original, &[]);
     let restored = roster(&keys, &devices, &[], 11);
-    let removed = repo.load().unwrap();
     assert!(
-        repo.approve(
-            &removed,
-            restored.account(),
-            &restored.json(),
-            Timestamp::from_secs(restored.expires_at())
+        repo.accept_with_clock(
+            restored
+                .clone()
+                .confirm(restored.account(), Timestamp::from_secs(100))
+                .unwrap(),
+            || Timestamp::from_secs(restored.expires_at()),
+            |_, _| panic!("expired event must fail before output")
         )
         .is_err()
     );
@@ -554,18 +532,20 @@ fn competing_process_must_retry_explicitly_and_stale_edits_preserve_removal() {
     writer.execute_batch("ROLLBACK").unwrap();
     assert_eq!(repo.load().unwrap(), before);
     let newer = roster(&keys, &[&primary], &[], 11);
-    run_child(&dir, REMOVED);
-    assert!(approve(&mut stale, &first).is_err());
+    let now = Timestamp::from_secs(100);
     assert!(
         stale
-            .approve(
-                &before,
-                newer.account(),
-                &newer.json(),
-                Timestamp::from_secs(100)
+            .accept_with_clock(
+                newer.clone().confirm(newer.account(), now).unwrap(),
+                || now,
+                |_, _| {
+                    run_child(&dir, REMOVED);
+                    Ok(())
+                }
             )
             .is_err()
     );
+    assert!(approve(&mut stale, &first).is_err());
     assert!(repo.load().unwrap().approvals[0].active().is_empty());
     repo.add_device(first.primary()).unwrap();
     assert!(stale.remove(&before, first.primary()).is_err());
@@ -580,4 +560,58 @@ fn competing_process_must_retry_explicitly_and_stale_edits_preserve_removal() {
     assert_eq!(snapshot.devices, vec![unrelated]);
     assert_eq!(snapshot.approvals[0].event(), newer.json());
     assert!(snapshot.approvals[0].active().is_empty());
+}
+
+#[test]
+fn restoration_notices_and_expiry_are_checked_before_granting() {
+    use crate::domain::contact::Contact;
+    use std::cell::Cell;
+    let dir = directory();
+    let path = dir.path().join("store.db");
+    let mut repo = Repository::create(&path, &owner()).unwrap();
+    let owner = Keys::generate();
+    let primary = SecretKey::generate();
+    let secondary = SecretKey::generate();
+    let devices = [&primary, &secondary];
+    let first = roster(&owner, &devices, &[], 10);
+    approve(&mut repo, &first).unwrap();
+    let initial = repo.load().unwrap();
+    let mut desired = initial.contacts();
+    desired.retain(|contact| contact.peer_id() == first.primary());
+    let partial = repo.replace(&initial, &desired).unwrap();
+    assert!(repo.replace(&initial, &[]).is_err());
+    assert!(repo.replace(&partial, &initial.contacts()).is_err());
+    assert!(
+        repo.replace(&partial, &[Contact::new(first.primary().clone())])
+            .is_err()
+    );
+    let next = roster(&owner, &devices, &[], 11);
+    let valid = Timestamp::from_secs(12);
+    let expiry = Timestamp::from_secs(next.expires_at());
+    let invitation = || next.clone().confirm(next.account(), valid).unwrap();
+    for expired_before_report in [true, false] {
+        let now = Cell::new(if expired_before_report { expiry } else { valid });
+        let result = repo.accept_with_clock(
+            invitation(),
+            || now.get(),
+            |updated, restored| {
+                assert!(!expired_before_report);
+                assert_eq!(updated, &next);
+                assert_eq!(restored, &first.peers()[1..]);
+                now.set(expiry);
+                Ok(())
+            },
+        );
+        assert!(result.unwrap_err().to_string().contains("expired"));
+    }
+    let failure = repo.accept_with_clock(
+        invitation(),
+        || valid,
+        |_, _| anyhow::bail!("approval output failed"),
+    );
+    assert_eq!(failure.unwrap_err().to_string(), "approval output failed");
+    assert_eq!(Repository::open(&path).unwrap().load().unwrap(), partial);
+    repo.accept_with_clock(invitation(), || valid, |_, _| Ok(()))
+        .unwrap();
+    assert_eq!(repo.load().unwrap().contacts(), initial.contacts());
 }

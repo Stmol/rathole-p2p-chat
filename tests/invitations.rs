@@ -2,7 +2,9 @@
 //! before bootstrap, through the actual CLI and dev profile paths.
 #![cfg(unix)]
 
+mod common;
 use assert_cmd::cargo::cargo_bin_cmd;
+use common::snapshot;
 use tempfile::TempDir;
 
 fn client(home: &TempDir) -> assert_cmd::Command {
@@ -66,27 +68,39 @@ fn offline_invitation_exchange_requires_explicit_mutual_approval() {
     let inconsistent = tempfile::tempdir().unwrap();
     account(&inconsistent);
     let directory = inconsistent.path().join(".config/rathole");
-    let roster = directory.join("roster.json");
-    std::fs::write(&roster, "{").unwrap();
+    let database = rusqlite::Connection::open(directory.join("rathole.db")).unwrap();
+    database
+        .execute("UPDATE local SET proof = '{'", [])
+        .unwrap();
     client(&inconsistent)
         .arg("account")
         .assert()
         .failure()
         .stdout("")
-        .stderr(predicates::str::contains("invalid roster.json"));
+        .stderr(predicates::str::contains("SQLite"));
     approve(&inconsistent, &alice_id, &invitation)
         .failure()
-        .stderr(predicates::str::contains("invalid roster.json"));
+        .stderr(predicates::str::contains("SQLite"));
     assert!(!directory.join("friends.json").exists());
-    assert_eq!(std::fs::read_to_string(roster).unwrap(), "{");
+    let proof: String = database
+        .query_row("SELECT proof FROM local", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(proof, "{");
 
     approve(&bob, &alice_id, &invitation).success();
-    assert!(bob_dir.join("friends.json").is_file());
-    assert!(!alice.path().join(".config/rathole/friends.json").exists());
+    assert_eq!(snapshot(&bob).approvals[0].account().npub(), alice_id);
+    assert!(snapshot(&alice).approvals.is_empty());
     approve(&alice, &account(&bob), &create(&bob)).success();
-    for home in [&alice, &bob] {
+    for (home, other) in [(&alice, &bob), (&bob, &alice)] {
         let directory = home.path().join(".config/rathole");
-        assert!(directory.join("friends.json").is_file());
+        let state = snapshot(home);
+        assert_eq!(state.approvals.len(), 1);
+        assert_eq!(
+            state.approvals[0].active(),
+            std::slice::from_ref(snapshot(other).local.peer())
+        );
+        assert!(!directory.join("friends.json").exists());
+        assert!(!directory.join("roster.json").exists());
         assert!(!directory.join("contacts.toml").exists());
     }
     std::fs::remove_file(bob_dir.join("account.npub")).unwrap();
@@ -141,8 +155,7 @@ fn secondary_link_is_explicit_persistent_and_never_grants_account_authority() {
     link(&other).failure();
     assert_eq!(run(&other, &["account"]), other_account);
 
-    let marker = base(&secondary).join("account.npub");
-    let original = fs::read(&marker).unwrap();
+    let original = snapshot(&secondary);
     assert_eq!(run(&secondary, &["devices", "request", npub]), request);
     client(&secondary)
         .args([
@@ -167,23 +180,27 @@ fn secondary_link_is_explicit_persistent_and_never_grants_account_authority() {
             .stderr(contains("device link pending"));
     }
     assert!(!base(&secondary).join("friends.json").exists());
-    assert_eq!(fs::read(&marker).unwrap(), original);
-    let contacts = base(&secondary).join("contacts.toml");
+    assert_eq!(snapshot(&secondary), original);
     let event: serde_json::Value = serde_json::from_slice(&approved).unwrap();
     let roster: serde_json::Value =
         serde_json::from_str(event["content"].as_str().unwrap()).unwrap();
     let primary = roster["devices"][0]["peer_id"].as_str().unwrap();
-    fs::write(
-        &contacts,
-        format!("version = 1\n[[contacts]]\npeer_id = \"{primary}\"\n"),
-    )
-    .unwrap();
+    let database = rusqlite::Connection::open(base(&secondary).join("rathole.db")).unwrap();
+    database
+        .execute("INSERT INTO grants(peer) VALUES (?1)", [primary])
+        .unwrap();
     link(&secondary)
         .failure()
-        .stderr(contains("existing contacts"));
-    assert_eq!(fs::read(&marker).unwrap(), original);
-    fs::remove_file(contacts).unwrap();
+        .stderr(contains("pending SQLite identity cannot have contacts"));
+    database
+        .execute("DELETE FROM grants WHERE peer = ?1", [primary])
+        .unwrap();
+    drop(database);
+    assert_eq!(snapshot(&secondary), original);
     link(&secondary).success();
+    let linked = snapshot(&secondary);
+    link(&secondary).success();
+    assert_eq!(snapshot(&secondary), linked);
     assert_eq!(run(&secondary, &["account"]), owner_key.as_bytes());
     client(&secondary)
         .args(["devices", "list"])
@@ -213,13 +230,37 @@ fn secondary_link_is_explicit_persistent_and_never_grants_account_authority() {
         .stderr(contains("cannot sign"));
     assert!(!base(&secondary).join("roster.json").exists());
 
+    let another = tempfile::tempdir().unwrap();
+    let next_request = run(&another, &["devices", "request", npub]);
+    let next_device = snapshot(&another).local.peer().clone();
+    let newer = client(&owner)
+        .args(["devices", "approve", next_device.as_str()])
+        .write_stdin(next_request)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    client(&secondary)
+        .args(["devices", "link", npub])
+        .write_stdin(newer)
+        .assert()
+        .success();
+    let updated = snapshot(&secondary);
+    assert_ne!(updated, linked);
+    link(&secondary).failure();
+    assert_eq!(snapshot(&secondary), updated);
+
     let revoked = run(&owner, &["devices", "revoke", peer]);
     client(&other)
         .args(["invite", "accept", npub])
         .write_stdin(revoked.clone())
         .assert()
         .success()
-        .stderr(contains(format!("Primary: {primary}\nRevoked: {peer}")));
+        .stderr(contains(format!(
+            "Primary: {primary}\nSecondary: {}\nRevoked: {peer}",
+            next_device.as_str()
+        )));
     client(&owner)
         .args(["devices", "approve", peer])
         .write_stdin(request)
