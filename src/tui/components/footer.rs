@@ -44,19 +44,20 @@ pub(crate) fn footer_hint(
     config: &FooterConfig,
     theme: &UiTheme,
 ) -> Line<'static> {
-    let hint = if width >= config.full_hint_min_width {
+    let hint = if width < config.compact_hint_min_width {
+        ""
+    } else if props.focus == Panel::Chat && props.chat_mode == ChatMode::Insert {
+        " Enter Send  Esc Normal  Ctrl+C Quit"
+    } else if width >= config.full_hint_min_width {
         match props.focus {
-            Panel::List => " j/k Select  1/2 Tabs  p Profile  x Menu  Ctrl+C Quit",
-            Panel::Chat if props.chat_mode == ChatMode::Insert => {
-                " Enter Send  Esc Normal  Ctrl+C Quit"
+            Panel::List => {
+                " j/k Select  1/2 Tabs  f Add friend  d Details  p Profile  x Menu  Ctrl+C Quit"
             }
             Panel::Chat => " j/k Scroll  i/Enter Insert  x Menu  Ctrl+C Quit",
-            Panel::Details => " j/k Scroll  x Menu  Ctrl+C Quit",
+            Panel::Details => " j/k Scroll  d Friend details  x Menu  Ctrl+C Quit",
         }
-    } else if width >= config.compact_hint_min_width {
-        "x Menu  Ctrl+C Quit"
     } else {
-        ""
+        "f Add friend  x Menu  Ctrl+C Quit"
     };
     Line::from(Span::styled(hint.to_owned(), Style::new().fg(theme.muted)))
 }

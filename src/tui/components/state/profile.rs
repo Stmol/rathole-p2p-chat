@@ -8,6 +8,7 @@ use crate::domain::{
     nostr::{Relay, RelayHint},
     profile::PublicProfile,
 };
+use crate::tui::components::form::Viewport;
 
 #[derive(Debug)]
 pub(crate) enum Page {
@@ -50,16 +51,6 @@ pub(crate) enum Control {
     ToggleRetry,
     ReviewShare,
     ReviewPublication,
-}
-
-/// Only a rendered frame can enable an action. Reflow restarts long reviews.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Viewport {
-    pub width: usize,
-    pub height: usize,
-    pub offset: usize,
-    pub max: usize,
-    pub enabled: bool,
 }
 
 #[derive(Debug)]

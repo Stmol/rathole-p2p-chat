@@ -21,7 +21,8 @@ use super::{
 /// Only a frame that actually displayed the controls authorizes input to them.
 pub(super) enum RenderedFrame {
     Resize,
-    Profile(super::components::state::profile::Viewport),
+    Profile(super::components::form::Viewport),
+    Friend(super::components::form::Viewport),
     Interactive { scroll: Option<u16> },
 }
 
@@ -32,6 +33,10 @@ impl RenderedFrame {
     ) -> Option<super::components::props::InputContext> {
         match self {
             Self::Resize => None,
+            Self::Friend(viewport) => {
+                app.friend_rendered(viewport);
+                Some(app.input_context())
+            }
             Self::Profile(viewport) => {
                 app.profile_rendered(viewport);
                 Some(app.input_context())
@@ -65,6 +70,15 @@ pub(super) fn render(frame: &mut Frame, app: &TuiApp) -> RenderedFrame {
             frame.area(),
         );
         return RenderedFrame::Resize;
+    }
+    if let Some(props) = app.friend_props() {
+        return RenderedFrame::Friend(super::components::friend::render_friend(
+            frame,
+            frame.area(),
+            props,
+            &config.overlay,
+            &config.theme,
+        ));
     }
     if let Some(props) = app.profile_props() {
         return RenderedFrame::Profile(super::components::profile::render_profile(
@@ -246,7 +260,31 @@ mod tests {
     }
 
     #[test]
-    fn minimum_height_allows_scrolling_past_both_ids_to_connection_details() {
+    fn compact_footer_only_advertises_shortcuts_available_in_the_current_mode() {
+        let mut app = sample_app();
+        app.update(Action::FocusNext);
+        let config = &app.config().footer;
+        for width in [
+            config.compact_hint_min_width,
+            config.full_hint_min_width - 1,
+        ] {
+            assert!(render_text(&app, width, 16).contains("f Add friend"));
+            app.update(Action::EnterInsert);
+            let text = render_text(&app, width, 16);
+            assert!(
+                text.contains("Enter Send") && text.contains("Esc Normal"),
+                "{text}"
+            );
+            assert!(
+                !text.contains("f Add friend") && !text.contains("x Menu"),
+                "{text}"
+            );
+            app.update(Action::ExitInsert);
+        }
+    }
+
+    #[test]
+    fn minimum_height_allows_scrolling_past_account_to_connection_details() {
         let mut app = sample_app();
         app.data.contacts[0].account_id = Some(crate::tui::tests::account_id());
         app.update(Action::FocusPrevious);

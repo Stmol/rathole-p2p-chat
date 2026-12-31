@@ -1,0 +1,88 @@
+//! Public projections only. The session, never the TUI, owns the matching
+//! lookup, verified evidence and consumable approval.
+use super::{
+    contact::{Alias, ApprovalAction, ApprovalPreview, ContactId, KeyConfirmation},
+    identity::AccountId,
+    nostr::{Relay, RelayHint},
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub(crate) struct FriendId(pub u64);
+
+#[derive(Clone, Eq, PartialEq)]
+pub(crate) struct MaskedInput(String);
+
+impl MaskedInput {
+    pub fn new(text: String) -> Self {
+        Self(text)
+    }
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for MaskedInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MaskedInput")
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Address {
+    Verified(String),
+    Unavailable(String),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Destinations {
+    pub account: Option<AccountId>,
+    pub name: Option<String>,
+    pub configured: Vec<Relay>,
+    pub hints: Vec<RelayHint>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum FriendIntent {
+    Preview(FriendId, MaskedInput),
+    Refresh(FriendId, ContactId),
+    Recheck(FriendId, ContactId),
+    Search(FriendId, Vec<RelayHint>),
+    Confirm(FriendId, ApprovalAction, KeyConfirmation),
+    Cancel(FriendId),
+    Rename(FriendId, ContactId, Option<Alias>),
+    Copy(FriendId, ContactId, AccountId),
+}
+
+impl FriendIntent {
+    pub fn id(&self) -> FriendId {
+        match self {
+            Self::Preview(id, _)
+            | Self::Refresh(id, _)
+            | Self::Recheck(id, _)
+            | Self::Search(id, _)
+            | Self::Confirm(id, ..)
+            | Self::Cancel(id)
+            | Self::Rename(id, ..)
+            | Self::Copy(id, ..) => *id,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum FriendUpdate {
+    Destinations(FriendId, Destinations),
+    Review(FriendId, ApprovalPreview, Vec<String>),
+    Finished(FriendId, String, Vec<String>),
+    Failed(FriendId, String, Vec<String>),
+}
+
+impl FriendUpdate {
+    pub fn id(&self) -> FriendId {
+        match self {
+            Self::Destinations(id, _)
+            | Self::Review(id, ..)
+            | Self::Finished(id, ..)
+            | Self::Failed(id, ..) => *id,
+        }
+    }
+}

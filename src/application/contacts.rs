@@ -204,6 +204,7 @@ impl ConversionReview<'_> {
     }
 
     fn confirm_at(self, now: impl Fn() -> Timestamp) -> Result<()> {
-        self.book.offline(|db, _| db.convert(self.review, now))
+        self.book
+            .offline(|db, _| db.convert(self.review, None, now))
     }
 }

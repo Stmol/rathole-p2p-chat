@@ -143,6 +143,7 @@ async fn requests_are_cancellable_and_unapproved_hints_and_secrets_never_leave_t
         "NSEC1secret@example.test",
         "ncryptsec1secret@example.test",
         "NCRYPTSEC1secret@example.test",
+        "amy-nsec1secret@example.test",
     ] {
         let error = book.preview_search(secret).err().unwrap().to_string();
         assert!(!error.contains("secret"));
@@ -157,6 +158,7 @@ async fn requests_are_cancellable_and_unapproved_hints_and_secrets_never_leave_t
             .unwrap();
     let search = book.preview_search(&encoded).unwrap();
     assert_eq!(search.destinations().len(), 1);
+    assert_eq!(search.pinned_account(), Some(key));
     assert_eq!(search.hints().len(), 1);
     let client = tokio::spawn(search.run(None));
     let mut socket = RequestSocket::accept(&listener).await;
@@ -223,7 +225,7 @@ async fn address_refresh_never_follows_a_reassigned_key_or_changes_grants() {
     let refresh = book.preview_refresh(grant.contact).unwrap();
     tokio::time::pause();
     let result = refresh
-        .resolve(None, |_| std::future::pending())
+        .timeout_fixture()
         .await
         .unwrap()
         .apply(&mut book)
@@ -232,10 +234,7 @@ async fn address_refresh_never_follows_a_reassigned_key_or_changes_grants() {
     assert!(matches!(result.outcome, Outcome::Unavailable(..)));
     assert_eq!(book.bound_name(grant.contact).unwrap(), Some(name));
     let refresh = book.preview_refresh(grant.contact).unwrap();
-    let (result, ()) = tokio::join!(
-        refresh.resolve(None, |n| async move { n.resolve_fixture(key).await }),
-        serve()
-    );
+    let (result, ()) = tokio::join!(refresh.resolve_fixture(key), serve());
     assert!(matches!(
         result.unwrap().apply(&mut book).unwrap().outcome,
         Outcome::Verified(_)
@@ -244,7 +243,7 @@ async fn address_refresh_never_follows_a_reassigned_key_or_changes_grants() {
     let refresh = book.preview_refresh(grant.contact).unwrap();
     let result = tokio::select! {
         _=listener.accept()=>panic!("query for reassigned key"),
-        result=refresh.resolve(None,|n|async move{n.resolve_fixture(other).await})=>result.unwrap(),
+        result=refresh.resolve_fixture(other)=>result.unwrap(),
     };
     assert!(matches!(
         result.apply(&mut book).unwrap().outcome,
@@ -335,3 +334,5 @@ async fn capacity_check_counts_names_and_final_hint_selection_before_io() {
         result=search.run(None)=>assert!(result.err().unwrap().to_string().contains("evidence rows")),
     }
 }
+
+mod approval;

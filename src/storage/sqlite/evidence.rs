@@ -179,16 +179,41 @@ impl Repository {
         id: ContactId,
         binding: Option<&Binding>,
     ) -> Result<Snapshot> {
-        self.edit(|db,current|{
-            ensure!(current==expected,"contact or binding changed during verification");
-            let removed=db.execute("DELETE FROM discovery_bindings WHERE contact=?1",[id.get()])?;
-            if let Some(binding)=binding{
-                db.execute("INSERT INTO discovery_bindings(contact,account,name,proof) VALUES(?1,?2,?3,?4)",
-                    params![id.get(),binding.account.npub(),binding.name.as_str(),binding.proof.json()])?;
-            }else{
-                ensure!(removed==1,"missing discovery binding for contact {}",id.get());
+        self.edit(|db, current| {
+            ensure!(
+                current == expected,
+                "contact or binding changed during verification"
+            );
+            match binding {
+                Some(binding) => binding.save(db, current, id),
+                None => {
+                    ensure!(
+                        db.execute(
+                            "DELETE FROM discovery_bindings WHERE contact=?1",
+                            [id.get()]
+                        )? == 1,
+                        "missing discovery binding for contact {}",
+                        id.get()
+                    );
+                    Ok(())
+                }
             }
-            Ok(())
         })
+    }
+}
+
+impl Binding {
+    pub(super) fn save(&self, db: &Connection, current: &Snapshot, id: ContactId) -> Result<()> {
+        current
+            .discovery
+            .evidence
+            .check_profile(self.account, &self.proof)?;
+        self.proof.check_binding(&self.name)?;
+        db.execute(
+            "INSERT INTO discovery_bindings(contact,account,name,proof) VALUES(?1,?2,?3,?4)
+             ON CONFLICT(contact) DO UPDATE SET account=excluded.account,name=excluded.name,proof=excluded.proof",
+            params![id.get(),self.account.npub(),self.name.as_str(),self.proof.json()],
+        )?;
+        Ok(())
     }
 }

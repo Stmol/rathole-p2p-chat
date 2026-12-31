@@ -341,7 +341,11 @@ async fn stronger_signed_evidence_survives_bad_tails_and_requires_a_complete_suc
             .unwrap();
         assert_eq!(result.roster.is_ok(), accepted);
         if accepted {
-            assert!(matches!(result.sources[1].status, SourceStatus::Invalid(_)));
+            if event.pubkey == keys.public_key() {
+                assert_eq!(result.sources[1].status, SourceStatus::InvalidSignature);
+            } else {
+                assert!(matches!(result.sources[1].status, SourceStatus::Invalid(_)));
+            }
         }
     }
     let reset = VerifiedInvitation::issue(&keys, &primary, Timestamp::from_secs(300)).unwrap();

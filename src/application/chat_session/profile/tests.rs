@@ -1,3 +1,4 @@
+mod friend;
 use super::super::{
     ChatSession, ChatSessionStartup, Contacts, UiEffect,
     tests::{connect_routes, recv_command},
@@ -393,12 +394,16 @@ async fn identity_lock_wait_does_not_block_edits_or_session_shutdown() {
 }
 
 #[tokio::test]
-async fn stalled_publication_does_not_block_chat_or_shutdown_or_repeat_an_interrupted_send() {
+async fn stalled_publication_and_search_do_not_block_chat_shutdown_or_repeat_sends() {
+    use crate::domain::friend::{FriendId, FriendIntent, FriendUpdate, MaskedInput};
+    use futures_util::StreamExt;
     let home = tempfile::tempdir().unwrap();
     let mut book = open(&home);
     let account = book.current().unwrap().local.account();
     let (server, relay) = LocalRelay::start(account).await;
-    configure(&mut book, std::slice::from_ref(&relay));
+    let row = NostrRow::new(relay.as_str(), RelaySource::User, true, true).unwrap();
+    book.save_nostr_policy(NostrPolicy::new(1, vec![row]).unwrap())
+        .unwrap();
     let remote = iroh::SecretKey::generate();
     let peer = peer_id_from_secret(&remote);
     book.offline(|db, snapshot| db.apply(snapshot, Edit::Add(peer.clone())))
@@ -438,6 +443,24 @@ async fn stalled_publication_does_not_block_chat_or_shutdown_or_repeat_an_interr
         .await
         .unwrap()
         .unwrap();
+    let id = FriendId(1);
+    app.effects
+        .send(UiEffect::Friend(FriendIntent::Preview(
+            id,
+            MaskedInput::new(account.npub()),
+        )))
+        .await
+        .unwrap();
+    while !matches!(
+        recv_command(&app.commands).await,
+        UiCommand::Friend(FriendUpdate::Destinations(..))
+    ) {}
+    app.effects
+        .send(UiEffect::Friend(FriendIntent::Search(id, vec![])))
+        .await
+        .unwrap();
+    let (mut search, request) = timeout(LIMIT, server.request()).await.unwrap();
+    assert_eq!(request[0], "REQ");
     app.effects
         .send(UiEffect::SendText {
             contact_id: grant.contact,
@@ -476,6 +499,10 @@ async fn stalled_publication_does_not_block_chat_or_shutdown_or_repeat_an_interr
     .await
     .unwrap();
     timeout(LIMIT, session.shutdown()).await.unwrap().unwrap();
+    assert!(!matches!(
+        timeout(LIMIT, search.next()).await.unwrap(),
+        Some(Ok(_))
+    ));
     drop(socket);
     assert!(incoming.try_recv().is_err());
     bob.shutdown().await.unwrap();

@@ -1,13 +1,13 @@
 //! Runtime decisions are relative to the state reviewed by the caller.
 //! No external report or credential access runs inside the write transaction.
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use nostr::types::Timestamp;
 
-use super::{LocalIdentity, Repository, Role, Snapshot, ownership, schema};
+use super::{LocalIdentity, Repository, Role, Snapshot, evidence::Binding, ownership, schema};
 use crate::{
     domain::{
-        contact::{Alias, ContactKind},
+        contact::{Alias, ApprovalAction, ApprovalRefusal, ContactKind},
         identity::{AccountId, PeerId},
     },
     invitation::{ConfirmedInvitation, VerifiedInvitation},
@@ -52,60 +52,128 @@ impl Repository {
     ) -> Result<Snapshot> {
         let expected = self.load()?;
         let next = invitation.into_verified(now())?;
-        expected.discovery.evidence.check_roster(&next)?;
+        let (action, restored) = expected.assess(&next)?;
+        ensure!(
+            !matches!(action, ApprovalAction::Link(_)),
+            "active device-only contact; separate conversion approval is required"
+        );
+        before_save(&next, &restored)?;
+        self.save_approval(&expected, &next, action, None, now)
+    }
+
+    pub(crate) fn accept_reviewed(
+        &mut self,
+        expected: &Snapshot,
+        invitation: ConfirmedInvitation,
+        action: ApprovalAction,
+        binding: Option<&Binding>,
+        now: impl Fn() -> Timestamp,
+    ) -> Result<Snapshot> {
+        let next = invitation
+            .into_verified(now())
+            .context(ApprovalRefusal::Stale)?;
+        self.save_approval(expected, &next, action, binding, now)
+    }
+
+    fn save_approval(
+        &mut self,
+        expected: &Snapshot,
+        next: &VerifiedInvitation,
+        action: ApprovalAction,
+        binding: Option<&Binding>,
+        now: impl Fn() -> Timestamp,
+    ) -> Result<Snapshot> {
+        self.edit(|db, current| {
+            ensure!(current == expected, "account decision changed since review");
+            ensure!(current.assess(next)?.0 == action, ApprovalRefusal::Stale);
+            next.check_window(now())?;
+            let id = match action {
+                ApprovalAction::Link(_) => anyhow::bail!("separate conversion approval required"),
+                ApprovalAction::AlreadyAdded(id) => id,
+                ApprovalAction::Add | ApprovalAction::Update(_) => {
+                    ownership::approve(db, current, next)?
+                }
+            };
+            if let Some(binding) = binding {
+                binding.save(db, current, id)?;
+            }
+            Ok(())
+        })
+    }
+}
+
+impl Snapshot {
+    /// A second signature over the same event ID is still a replay.
+    pub(crate) fn check_replay(&self, next: &VerifiedInvitation) -> Result<bool> {
+        let Some(row) = self
+            .approval(next.account())
+            .filter(|row| row.event.event().id == next.event().id)
+        else {
+            return Ok(false);
+        };
+        if row.active() != next.peers() {
+            return Err(anyhow::Error::new(ApprovalRefusal::Stale)
+                .context("a newer invitation is required after local removal"));
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn assess(
+        &self,
+        next: &VerifiedInvitation,
+    ) -> Result<(ApprovalAction, Vec<PeerId>)> {
+        self.discovery.evidence.check_roster(next)?;
         let account = next.account();
         ensure!(
-            account != expected.local.account && !next.peers().contains(&expected.local.peer),
-            "cannot approve the local account or device"
+            account != self.local.account && !next.peers().contains(&self.local.peer),
+            ApprovalRefusal::Local
+        );
+        ensure!(
+            !matches!(self.local.role, Role::Pending(_)),
+            "pending identity cannot approve contacts"
         );
         for peer in next.peers() {
-            if let Some(grant) = expected.owner(peer) {
-                match expected.identities[&grant.contact].kind {
-                    ContactKind::Device(_) => anyhow::bail!(
-                        "endpoint {} already has an active device-only contact; separate conversion approval is required",
-                        peer.as_str()
-                    ),
-                    ContactKind::Verified(owner) => ensure!(
-                        owner == account,
-                        "endpoint {} already belongs to another verified contact",
-                        peer.as_str()
-                    ),
+            if let Some(grant) = self.owner(peer) {
+                match self.identities[&grant.contact].kind {
+                    ContactKind::Device(_) => {
+                        let (_, matched) = ownership::conversion_match(self, next)
+                            .context(ApprovalRefusal::Conflict)
+                            .context("device-only contact cannot be merged with other contacts")?;
+                        return Ok((ApprovalAction::Link(matched.contact), Vec::new()));
+                    }
+                    ContactKind::Verified(owner) => {
+                        ensure!(owner == account, ApprovalRefusal::Conflict)
+                    }
                 }
             }
         }
         let mut restored = Vec::new();
-        let previous = expected.approval(account);
-        let replay = previous.is_some_and(|row| row.event.event_id() == next.event_id());
-        if let Some(row) = previous {
+        let action = if let Some(row) = self.approval(account) {
+            let id = self
+                .identities()
+                .find(|row| row.kind == ContactKind::Verified(account))
+                .expect("approval has a contact")
+                .id;
             restored.extend(
                 next.peers()
                     .iter()
                     .filter(|peer| row.event.peers().contains(peer) && !row.active.contains(peer))
                     .cloned(),
             );
-            if replay {
-                ensure!(
-                    row.active() == next.peers(),
-                    "a newer invitation is required after local removal"
-                );
+            if self.check_replay(next)? {
+                ApprovalAction::AlreadyAdded(id)
             } else {
                 next.ensure_successor(&row.event)?;
+                ApprovalAction::Update(id)
             }
-        }
-        before_save(&next, &restored)?;
-        self.edit(|db, current| {
-            ensure!(
-                current == &expected,
-                "account decision changed since review"
-            );
-            next.check_window(now())?;
-            if !replay {
-                ownership::approve(db, current, &next)?;
-            }
-            Ok(())
-        })
+        } else {
+            ApprovalAction::Add
+        };
+        Ok((action, restored))
     }
+}
 
+impl Repository {
     pub(crate) fn request(
         &mut self,
         expected: &LocalIdentity,

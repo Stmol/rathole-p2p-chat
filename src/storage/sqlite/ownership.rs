@@ -5,7 +5,7 @@ use anyhow::{Context, Result, ensure};
 use nostr::types::Timestamp;
 use rusqlite::{Connection, params};
 
-use super::{Conversion, Edit, Repository, Snapshot};
+use super::{Conversion, Edit, Repository, Snapshot, evidence::Binding};
 use crate::{
     domain::{
         contact::{ContactId, ContactKind, Grant, GrantId, LocalContact},
@@ -66,7 +66,7 @@ pub(super) fn approve(
     db: &Connection,
     current: &Snapshot,
     event: &VerifiedInvitation,
-) -> Result<()> {
+) -> Result<ContactId> {
     let account = event.account();
     save_event(db, event)?;
     let contact = match current
@@ -93,7 +93,7 @@ pub(super) fn approve(
             insert_grant(db, peer, contact)?;
         }
     }
-    Ok(())
+    Ok(contact)
 }
 
 impl Repository {
@@ -143,6 +143,7 @@ impl Repository {
     pub(crate) fn convert(
         &mut self,
         review: Conversion,
+        binding: Option<&Binding>,
         now: impl Fn() -> Timestamp,
     ) -> Result<Snapshot> {
         self.edit(|db, current| {
@@ -169,6 +170,9 @@ impl Repository {
             );
             for member in event.peers() {
                 insert_grant(db, member, grant.contact)?;
+            }
+            if let Some(binding) = binding {
+                binding.save(db, current, grant.contact)?;
             }
             Ok(())
         })
@@ -199,7 +203,7 @@ fn retire_independent(db: &Connection, contact: ContactId) -> Result<()> {
     Ok(())
 }
 
-fn conversion_match<'a>(
+pub(super) fn conversion_match<'a>(
     snapshot: &Snapshot,
     event: &'a VerifiedInvitation,
 ) -> Result<(&'a PeerId, Grant)> {

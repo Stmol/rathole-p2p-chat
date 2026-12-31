@@ -126,6 +126,7 @@ fn dispatch_effect(app: &mut TuiApp, effect_tx: &tokio::sync::mpsc::Sender<UiEff
         return;
     };
     let (event, fields) = match &effect {
+        UiEffect::Friend(_) => ("ui_effect_friend_dispatched", LogFields::default()),
         UiEffect::Profile(_) => ("ui_effect_profile_dispatched", LogFields::default()),
         UiEffect::PersistContact(peer_id) => (
             "ui_effect_persist_contact_dispatched",
@@ -159,7 +160,14 @@ fn dispatch_effect(app: &mut TuiApp, effect_tx: &tokio::sync::mpsc::Sender<UiEff
             contact_log(*contact_id).body_bytes(body.len()),
         ),
     };
-    let (effect, reason, message) = match effect_tx.try_send(effect) {
+    // The TUI is the only sender. Leave room for dismissal while a hidden
+    // search and normal chat share the bounded queue.
+    let sent = if app.searching_friend() && effect_tx.capacity() == 1 && !effect_tx.is_closed() {
+        Err(TrySendError::Full(effect))
+    } else {
+        effect_tx.try_send(effect)
+    };
+    let (effect, reason, message) = match sent {
         Ok(()) => {
             logging::log_event("tui", event, fields);
             return;
@@ -169,6 +177,11 @@ fn dispatch_effect(app: &mut TuiApp, effect_tx: &tokio::sync::mpsc::Sender<UiEff
     };
     logging::log_warn("tui", "ui_effect_dropped", fields.reason(reason));
     app.apply_command(match effect {
+        UiEffect::Friend(intent) => UiCommand::Friend(crate::domain::friend::FriendUpdate::Failed(
+            intent.id(),
+            message.into(),
+            vec![],
+        )),
         UiEffect::Profile(intent) => match intent.request_id() {
             Some(id) => UiCommand::Profile(crate::domain::account_profile::ProfileUpdate::Failed(
                 id, message,

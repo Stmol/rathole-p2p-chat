@@ -2,11 +2,16 @@
 //! contact-book borrow. Only the current request can finish or consume a
 //! review. Applying results writes signed evidence before exposing a review.
 //! Address bindings are historical associations, not persistent badges.
+//! A decision owns the post-search snapshot until cancellation or a single
+//! commit. The profile lock stays with the session throughout human review.
 
 use crate::{
-    application::contacts::ContactBook,
+    application::contacts::{ContactBook, WriteFailure},
     domain::{
-        contact::ContactId,
+        contact::{
+            ApprovalAction, ApprovalPreview, ApprovalRefusal, ContactId, KeyConfirmation,
+            Permission, ReviewedDevice,
+        },
         identity::AccountId,
         nostr::{Relay, RelayHint, SearchRelays},
         profile::PublicProfile,
@@ -18,7 +23,7 @@ use crate::{
     },
     storage::{
         account,
-        sqlite::{Snapshot, evidence::Binding},
+        sqlite::{Conversion, Snapshot, evidence::Binding},
     },
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -59,9 +64,9 @@ impl Request {
         ensure!(
             self.cancelled.same_channel(&book.lookup.subscribe())
                 && !self.cancelled.has_changed()?,
-            "obsolete discovery request"
+            ApprovalRefusal::Stale
         );
-        ensure!(policy(book)? == self.configured, "search policy changed");
+        ensure!(policy(book)? == self.configured, ApprovalRefusal::Stale);
         Ok(())
     }
 }
@@ -69,11 +74,24 @@ impl Request {
 impl ContactBook {
     pub fn preview_search(&mut self, text: &str) -> Result<Search> {
         ensure!(
-            !crate::domain::profile::has_secret_prefix(text),
+            !crate::domain::profile::contains_secret(text),
             "expected a public identifier"
         );
         let target = if text.contains('@') {
-            Target::Name(Identifier::parse(text)?)
+            let name = Identifier::parse(text)?;
+            // Re-entering an existing name cannot authorise disclosing its
+            // replacement key. Use the same pinned check as explicit refresh.
+            if let Some((&id, _)) = self
+                .current()?
+                .discovery
+                .evidence
+                .bindings
+                .iter()
+                .find(|(_, binding)| binding.name == name)
+            {
+                return self.preview_refresh(id);
+            }
+            Target::Name(name)
         } else {
             Target::Public(PublicProfile::parse(text)?)
         };
@@ -122,6 +140,33 @@ impl ContactBook {
 }
 
 impl Search {
+    pub(crate) fn recheck(&self) -> Option<(ContactId, &str)> {
+        match &self.target {
+            Target::Refresh(id, binding) => Some((*id, binding.name.as_str())),
+            Target::Name(_) | Target::Public(_) => None,
+        }
+    }
+
+    pub(crate) fn check(&self, book: &ContactBook) -> Result<()> {
+        self.request.check(book)
+    }
+    pub(crate) fn pinned_account(&self) -> Option<AccountId> {
+        match &self.target {
+            Target::Public(profile) => Some(profile.account()),
+            Target::Refresh(_, binding) => Some(binding.account),
+            Target::Name(_) => None,
+        }
+    }
+    pub(crate) fn name(&self) -> Option<&str> {
+        self.identifier().map(Identifier::as_str)
+    }
+    fn identifier(&self) -> Option<&Identifier> {
+        match &self.target {
+            Target::Public(_) => None,
+            Target::Refresh(_, binding) => Some(&binding.name),
+            Target::Name(name) => Some(name),
+        }
+    }
     pub fn destinations(&self) -> &[Relay] {
         self.relays.relays()
     }
@@ -143,6 +188,20 @@ impl Search {
     pub async fn run(self, expected: Option<AccountId>) -> Result<Completion> {
         self.resolve(expected, |name| async move { name.resolve().await })
             .await
+    }
+
+    #[cfg(test)]
+    pub(in crate::application) async fn resolve_fixture(
+        self,
+        key: AccountId,
+    ) -> Result<Completion> {
+        self.resolve(None, |name| async move { name.resolve_fixture(key).await })
+            .await
+    }
+
+    #[cfg(test)]
+    pub(in crate::application) async fn timeout_fixture(self) -> Result<Completion> {
+        self.resolve(None, |_| std::future::pending()).await
     }
 
     async fn resolve<F: Future<Output = Result<AccountId>>>(
@@ -167,11 +226,7 @@ impl Search {
         let deadline = Instant::now() + DEADLINE;
         let mut cancel = self.request.cancelled.clone();
         let work = async {
-            let name = match &self.target {
-                Target::Public(_) => None,
-                Target::Name(name) => Some(name),
-                Target::Refresh(_, binding) => Some(&binding.name),
-            };
+            let name = self.identifier();
             let account = match &self.target {
                 Target::Public(profile) => profile.account(),
                 _ => {
@@ -242,6 +297,7 @@ pub enum Outcome {
 
 impl Completion {
     pub fn apply(self, book: &mut ContactBook) -> Result<Report> {
+        let pinned = self.search.pinned_account();
         let Search {
             request, target, ..
         } = self.search;
@@ -275,6 +331,10 @@ impl Completion {
                 });
             }
         };
+        ensure!(
+            pinned.is_none_or(|account| account == key),
+            ApprovalRefusal::Stale
+        );
         let local = current.approval(key).map(|a| a.verified());
         let history = current
             .discovery
@@ -309,15 +369,10 @@ impl Completion {
                 let snapshot = book.current()?;
                 Outcome::Search(binding.and_then(|binding| {
                     let event = selection.roster?;
-                    if let Some(prior) = snapshot.approval(key)
-                        && prior.verified().event().id == event.event().id
-                    {
-                        ensure!(
-                            prior.active() == event.peers(),
-                            "newer roster required after local removal"
-                        );
-                    }
+                    ensure!(event.account() == key, ApprovalRefusal::Stale);
+                    snapshot.check_replay(&event)?;
                     Ok(Box::new(Review {
+                        pinned,
                         event,
                         binding,
                         request,
@@ -335,6 +390,7 @@ impl Completion {
 
 #[must_use]
 pub struct Review {
+    pinned: Option<AccountId>,
     event: VerifiedInvitation,
     binding: Option<Binding>,
     request: Request,
@@ -342,6 +398,69 @@ pub struct Review {
 }
 
 impl Review {
+    pub(crate) fn decision(self: Box<Self>) -> Result<Decision> {
+        let (action, restored) = self.expected.assess(&self.event)?;
+        let account = self.account();
+        let mut devices = Vec::new();
+        for peer in self.event.peers().iter().chain(self.event.revoked()) {
+            let grant = self.expected.owner(peer);
+            let permission = if self.event.revoked().contains(peer) {
+                if self
+                    .expected
+                    .approval(account)
+                    .is_some_and(|prior| prior.active().contains(peer))
+                {
+                    Permission::Lose
+                } else {
+                    Permission::Withdrawn
+                }
+            } else if grant.is_some() {
+                if matches!(action, ApprovalAction::Link(_)) {
+                    Permission::Convert
+                } else {
+                    Permission::Keep
+                }
+            } else if restored.contains(peer) {
+                Permission::Restore
+            } else {
+                Permission::Gain
+            };
+            // A withdrawn endpoint can now belong to an unrelated contact.
+            // Never expose that contact's grant as one of this account's.
+            let label = match (permission, grant) {
+                (Permission::Keep | Permission::Lose | Permission::Convert, Some(grant)) => {
+                    format!("Device #{}", grant.id.get())
+                }
+                _ => {
+                    use sha2::{Digest, Sha256};
+                    let digest = Sha256::digest(peer.as_str().as_bytes());
+                    format!("Device {}", data_encoding::HEXLOWER.encode(&digest[..6]))
+                }
+            };
+            ensure!(
+                !devices.iter().any(|d: &ReviewedDevice| d.label == label),
+                "ambiguous device labels"
+            );
+            devices.push(ReviewedDevice {
+                label,
+                primary: peer == self.event.primary(),
+                permission,
+            });
+        }
+        let preview = ApprovalPreview {
+            account,
+            name: self.name().map(str::to_owned),
+            revision: self.event.revision(),
+            expires_at: self.event.expires_at(),
+            action,
+            devices,
+        };
+        Ok(Decision {
+            review: self,
+            preview,
+        })
+    }
+
     pub fn account(&self) -> AccountId {
         self.event.account()
     }
@@ -363,12 +482,75 @@ impl Review {
         self.event.check_window(Timestamp::now())
     }
 
-    /// Only an existing independently approved contact can receive a name.
-    /// No discovery operation can create or restore endpoint permissions.
+    /// Binding alone requires an existing approved contact. Only an explicit
+    /// approval decision can create or restore endpoint permissions.
     pub fn bind(self, book: &mut ContactBook, id: ContactId, expected: AccountId) -> Result<()> {
         self.validate(book, expected)?;
         let binding = self.binding.context("review contains no verified name")?;
         book.offline(|db, snapshot| db.set_binding(snapshot, id, Some(&binding)))
+    }
+}
+
+/// Dropping this value cancels the proposed grant changes. No caller can
+/// replace its event, destination consent, grant instances or address proof.
+#[must_use]
+pub(crate) struct Decision {
+    review: Box<Review>,
+    preview: ApprovalPreview,
+}
+
+impl Decision {
+    pub(crate) fn preview(&self) -> &ApprovalPreview {
+        &self.preview
+    }
+
+    pub(crate) fn commit(
+        self,
+        book: &mut ContactBook,
+        action: ApprovalAction,
+        key: KeyConfirmation,
+    ) -> Result<Option<anyhow::Error>, WriteFailure> {
+        self.commit_at(book, action, key, Timestamp::now)
+    }
+
+    fn commit_at(
+        self,
+        book: &mut ContactBook,
+        action: ApprovalAction,
+        key: KeyConfirmation,
+        now: impl Fn() -> Timestamp,
+    ) -> Result<Option<anyhow::Error>, WriteFailure> {
+        let review = *self.review;
+        review
+            .request
+            .check(book)
+            .map_err(WriteFailure::Unchanged)?;
+        book.write(|db, current| {
+            ensure!(
+                self.preview.action == action && current == review.expected.as_ref(),
+                ApprovalRefusal::Stale
+            );
+            let expected = match (review.pinned, key) {
+                (Some(account), KeyConfirmation::Pinned)
+                | (None, KeyConfirmation::Compared(account)) => account,
+                _ => bail!(ApprovalRefusal::Stale),
+            };
+            let confirmed = VerifiedInvitation::parse(&review.event.json())?
+                .confirm(expected, now())
+                .context(ApprovalRefusal::Stale)?;
+            match action {
+                ApprovalAction::Link(id) => {
+                    let conversion = Conversion::review(*review.expected, confirmed, now())?;
+                    ensure!(conversion.grant().contact == id, ApprovalRefusal::Stale);
+                    db.convert(conversion, review.binding.as_ref(), now)
+                }
+                ApprovalAction::Add
+                | ApprovalAction::Update(_)
+                | ApprovalAction::AlreadyAdded(_) => {
+                    db.accept_reviewed(current, confirmed, action, review.binding.as_ref(), now)
+                }
+            }
+        })
     }
 }
 

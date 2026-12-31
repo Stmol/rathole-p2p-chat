@@ -37,7 +37,7 @@ pub(super) fn action_for_event(context: Option<InputContext>, event: Event) -> A
 /// panel's normal command map.
 fn action_for_key(context: InputContext, key: KeyEvent) -> Action {
     if context.overlay_open {
-        if context.profile_open {
+        if context.form_open {
             match key.code {
                 KeyCode::Tab | KeyCode::Down => return Action::Navigate(1),
                 KeyCode::BackTab | KeyCode::Up => return Action::Navigate(-1),
@@ -63,6 +63,8 @@ fn action_for_key(context: InputContext, key: KeyEvent) -> Action {
         KeyCode::Char('1') => return Action::SelectSidebarTab(SidebarTab::Contacts),
         KeyCode::Char('2') => return Action::SelectSidebarTab(SidebarTab::Relays),
         KeyCode::Char('p') => return Action::OpenProfile,
+        KeyCode::Char('f') => return Action::AddFriend,
+        KeyCode::Char('d') => return Action::FriendDetails,
         _ => {}
     }
     normal_action(context, key)
@@ -72,6 +74,11 @@ fn action_for_key(context: InputContext, key: KeyEvent) -> Action {
 fn overlay_action(key: KeyEvent) -> Action {
     match key.code {
         KeyCode::Char('y') if key.modifiers == KeyModifiers::NONE => Action::ConfirmReview,
+        KeyCode::Char('v') if key.modifiers == KeyModifiers::NONE => Action::ComparedKey,
+        KeyCode::Char('f') if key.modifiers == KeyModifiers::NONE => Action::AddFriend,
+        KeyCode::Char(ch @ '1'..='9') if key.modifiers == KeyModifiers::NONE => {
+            Action::ToggleHint(ch as usize - '1' as usize)
+        }
         KeyCode::Char('j') | KeyCode::Down => Action::Navigate(1),
         KeyCode::Char('k') | KeyCode::Up => Action::Navigate(-1),
         KeyCode::Char('h') | KeyCode::Left => Action::Navigate(-1),
@@ -183,7 +190,7 @@ mod tests {
             focus,
             chat_mode,
             overlay_open,
-            profile_open: false,
+            form_open: false,
             overlay_text_entry,
         }
     }

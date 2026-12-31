@@ -11,6 +11,7 @@ use crate::tui::action::{ChatMode, SidebarTab};
 
 use super::{editor::TextEditor, overlay::Overlay};
 
+pub(crate) mod friend;
 pub(crate) mod profile;
 
 /// Number of glyphs used by the sidebar connecting animation.
@@ -158,6 +159,7 @@ pub(crate) struct DetailsState {
 /// Currently open overlay, if any.
 #[derive(Debug, Default)]
 pub(crate) struct OverlayState {
+    pub friend: Option<friend::FriendState>,
     pub profile: Option<profile::ProfileState>,
     pub last_request: u64,
     /// Modal/menu state rendered above the base panels.

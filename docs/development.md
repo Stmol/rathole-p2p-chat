@@ -335,8 +335,23 @@ evidence to bypass a conflict. Obtain a newer, consistent signed event.
 An address binding retains its signed profile and belongs only to an active
 verified contact. A failed refresh leaves the association unverified. A
 changed HTTPS assignment removes it without querying the replacement key.
-Removing the last grant clears the association. Discovery cannot grant
-access or restore a removed endpoint.
+Removing the last grant clears the association. The verified badge lasts
+only for the current session. A stored address starts unverified after
+restart. Dispatching an address recheck clears the badge even if the
+request is later cancelled. Only a matching HTTPS assignment and a
+confirmed signed profile restore it. Entering a bound address in Add
+friend also rechecks it against its original account. Reassignment
+warnings identify the original address and contact number. A new search
+is required to look up the replacement. Refreshing devices uses the pinned
+npub and never consults the address domain.
+
+Search alone cannot grant access or restore a removed endpoint. The TUI
+retains a single review for explicit confirmation. For NIP-05, compare
+the entire npub independently first. Cancelling, changing permissions or
+changing search policy invalidates the review. A profile write can also
+make the reviewed snapshot obsolete. Search again to review the current
+state. Approving an address stores it together with the permissions.
+Neither approval nor a local alias edit starts publication.
 
 ### Publication and recovery
 
@@ -403,6 +418,7 @@ Run the local WebSocket and HTTPS suites with
 set -euo pipefail
 cargo test --locked --all-features --lib network::nip05
 cargo test --locked --all-features --lib discovery
+cargo test --locked --all-features --lib chat_session::profile::tests::friend
 ```
 
 The test fixtures bind loopback sockets. An isolated test-only CA and

@@ -10,7 +10,8 @@ use std::{collections::BTreeMap, time::Instant};
 use crate::domain::{
     account_profile::ProfileView,
     connection::{ContactConnectionState, ContactRecovery, SelectedPath},
-    contact::{ContactId, ContactKind, Grant, LocalContact},
+    contact::{Alias, ContactId, ContactKind, Grant, LocalContact},
+    friend::Address,
     identity::{AccountId, PeerId},
     relay::RelaySource,
 };
@@ -39,6 +40,8 @@ pub struct DeviceView {
 pub struct ContactView {
     id: ContactId,
     label: String,
+    pub alias: Option<Alias>,
+    pub address: Option<Address>,
     pub account_id: Option<AccountId>,
     pub devices: Vec<DeviceView>,
     primary: Option<Grant>,
@@ -61,6 +64,8 @@ impl ContactView {
         Self {
             id: contact.id,
             label: contact.label(),
+            alias: contact.alias,
+            address: None,
             account_id: match contact.kind {
                 ContactKind::Device(_) => None,
                 ContactKind::Verified(account) => Some(account),
@@ -73,6 +78,11 @@ impl ContactView {
             approval_required,
             unread_count: 0,
         }
+    }
+
+    pub fn with_address(mut self, address: Option<Address>) -> Self {
+        self.address = address;
+        self
     }
 
     pub fn id(&self) -> ContactId {
@@ -109,11 +119,22 @@ impl ContactView {
     }
 
     pub fn compact_label(&self) -> String {
-        fit_peer_id(&self.label, 15)
+        fit_peer_id(self.label(), 15)
     }
 
     pub fn label(&self) -> &str {
-        &self.label
+        match (&self.alias, &self.address) {
+            (None, Some(Address::Verified(name))) => name,
+            _ => &self.label,
+        }
+    }
+
+    pub fn address_status(&self) -> String {
+        match &self.address {
+            Some(Address::Verified(name)) => format!("Verified · {name}"),
+            Some(Address::Unavailable(name)) => format!("Verification unavailable · {name}"),
+            None => "No address linked".into(),
+        }
     }
 }
 

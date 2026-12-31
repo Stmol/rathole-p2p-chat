@@ -4,6 +4,9 @@
 
 ### Added
 
+- Press `f` to find a friend by npub, nprofile or NIP-05 address. Review destinations and device permissions before adding a friend or linking an existing device-only conversation. Search can continue while you chat.
+- Press `d` to edit a local alias, copy a friend's Nostr ID, refresh devices or recheck an address. Review warns about restored permissions and address checks flag reassignment.
+
 - Press `p` to edit a local display name, copy your Nostr ID or review optional public hints before sharing an `nprofile`. Skip setup with `Esc` to start chatting without publishing.
 - Primary devices can review, publish, refresh and stop a signed device list in Profile. Check confirmations and renewal status per account, with results for each relay and optional retries across restarts. Stopping cannot erase remote copies.
 

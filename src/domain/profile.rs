@@ -12,7 +12,7 @@ use super::{
     nostr::{MAX_RELAYS, RelayHint},
 };
 
-const MAX_PROFILE_BYTES: usize = 4096;
+pub(crate) const MAX_PROFILE_BYTES: usize = 4096;
 
 /// Check before displaying search input or passing it to a name resolver.
 pub fn has_secret_prefix(text: &str) -> bool {

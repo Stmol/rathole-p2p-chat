@@ -1,0 +1,375 @@
+//! Friend discovery exposes only parsed public identifiers. Unparsed
+//! input never enters the terminal buffer, even for one frame.
+use super::{
+    form::{Document, Viewport, date},
+    state::friend::{Control, FriendState, Page},
+};
+use crate::{
+    domain::{
+        connection::ContactConnectionState,
+        contact::{ApprovalAction, Permission},
+        nostr::MAX_RELAYS,
+    },
+    tui::{config::OverlayConfig, model::ContactView, theme::UiTheme},
+};
+use ratatui::{Frame, layout::Rect, style::Style};
+
+pub(crate) struct FriendProps<'a> {
+    pub state: &'a FriendState,
+    pub contact: Option<&'a ContactView>,
+}
+
+pub(crate) fn render_friend(
+    frame: &mut Frame,
+    area: Rect,
+    props: FriendProps<'_>,
+    config: &OverlayConfig,
+    theme: &UiTheme,
+) -> Viewport {
+    let FriendProps { state, contact } = props;
+    let title = match &state.page {
+        Page::Input(_) => " Add friend ",
+        Page::Details(_) => " Friend details ",
+        Page::Alias(..) => " Edit alias ",
+        Page::Preparing => " Preparing search ",
+        Page::Destinations(..) => " Search destinations ",
+        Page::Searching(_) => " Searching ",
+        Page::Review { preview, .. } => match preview.action {
+            ApprovalAction::Add => " Review friend · Add ",
+            ApprovalAction::Link(_) => " Review friend · Link ",
+            ApprovalAction::Update(_) => " Review friend · Update ",
+            ApprovalAction::AlreadyAdded(_) => " Review friend · Bind address ",
+        },
+        Page::Committing => " Applying decision ",
+        Page::Result(..) => " Friend result ",
+    };
+    let mut doc = Document::open(frame, area, title, config, theme);
+    let normal = Style::new().fg(theme.text);
+    let warning = Style::new().fg(theme.amber);
+    let muted = Style::new().fg(theme.muted);
+    let mut selection = None;
+    let mut allowed = true;
+    let restoring = contact.is_none() && state.page.restores_inactive_contact();
+    let missing = state.page.target().is_some() && contact.is_none() && !restoring;
+    let hint = match &state.page {
+        _ if missing => {
+            doc.push("Contact changed. Start again.", warning);
+            allowed = false;
+            "Esc Close"
+        }
+        Page::Input(editor) => {
+            doc.push("Enter npub, nprofile or NIP-05 address", normal.bold());
+            doc.push("Use a trusted source. Never enter private keys.", warning);
+            doc.push(
+                &format!(
+                    "Hidden input · {} characters",
+                    editor.text().chars().count()
+                ),
+                normal,
+            );
+            doc.push("Preview destinations offline.", muted);
+            "Enter Preview   Esc Cancel"
+        }
+        Page::Details(_) => {
+            let row = contact.expect("available contact");
+            doc.push(
+                &format!("#{} · {}", row.id().get(), row.compact_label()),
+                normal.bold(),
+            );
+            if let Some(account) = row.account_id {
+                doc.push(&account.npub(), normal);
+                doc.push(&row.address_status(), normal);
+            } else {
+                doc.push("Device only", muted);
+            }
+            let status = match row.connection_state() {
+                ContactConnectionState::Connected => "Connected (local handshake)",
+                ContactConnectionState::Connecting => "Connecting",
+                ContactConnectionState::NotConnected => "Not connected",
+            };
+            doc.push(&format!("Devices {} · {status}", row.devices.len()), normal);
+            for (index, control) in Control::for_contact(row).iter().enumerate() {
+                let selected = index == state.selected;
+                let start = doc.lines.len();
+                doc.push(
+                    control.label(),
+                    if selected {
+                        normal.bg(theme.blue).bold()
+                    } else {
+                        normal
+                    },
+                );
+                if selected {
+                    selection = Some((start, doc.lines.len()));
+                }
+            }
+            doc.push("Use x in Contacts to remove all access.", muted);
+            "Tab Move  Enter  PgUp/Dn  Esc Close"
+        }
+        Page::Alias(_, editor, notice) => {
+            doc.push("Local alias · leave empty to clear", normal);
+            doc.push(&editor.with_cursor(), normal.bold());
+            if let Some(message) = notice {
+                doc.push(message, warning);
+                allowed = false;
+            }
+            "Enter Save   Esc Cancel"
+        }
+        Page::Preparing => "Esc Cancel",
+        Page::Destinations(dest, selected) => {
+            if let Some(name) = &dest.name {
+                doc.push(&format!("HTTPS · {name}"), normal.bold());
+                doc.push(
+                    "The address domain receives the local name and can see your IP.",
+                    warning,
+                );
+            }
+            if let Some(key) = dest.account {
+                doc.push(&key.npub(), normal);
+            }
+            doc.push(
+                "Relay operators see your IP and the public key being searched. No posting or approval.",
+                warning,
+            );
+            for relay in &dest.configured {
+                doc.push(relay.as_str(), normal);
+            }
+            if !dest.hints.is_empty() {
+                doc.push(
+                    "Extra hints · press a number to allow once, including DNS",
+                    muted,
+                );
+                for (i, hint) in dest.hints.iter().enumerate() {
+                    let mark = if selected.contains(hint) { "x" } else { " " };
+                    doc.push(
+                        &format!("{} [{mark}] {}", i + 1, hint.relay().as_str()),
+                        normal,
+                    );
+                }
+                doc.push(&format!("Extra hints selected · {}", selected.len()), muted);
+            }
+            let count = dest.configured.len() + selected.len();
+            if count == 0 {
+                doc.push(
+                    "No relay selected. Enable search relays or choose a hint.",
+                    warning,
+                );
+                allowed = false;
+                "PgUp/Dn Read   Esc Cancel"
+            } else if count > MAX_RELAYS {
+                doc.push(
+                    &format!("Too many relays. Select up to {MAX_RELAYS}."),
+                    warning,
+                );
+                allowed = false;
+                "PgUp/Dn Read   Esc Cancel"
+            } else {
+                "Enter Search   PgUp/Dn   Esc Cancel"
+            }
+        }
+        Page::Searching(_) => {
+            doc.push(
+                "Searching… Return to chat with f and press f again for results.",
+                normal,
+            );
+            "f Chat   Esc Cancel"
+        }
+        Page::Review {
+            preview,
+            confirmation,
+            sources,
+        } => {
+            if let Some(name) = &preview.name {
+                doc.push(name, normal.bold());
+            }
+            doc.push(&preview.account.npub(), normal.bold());
+            doc.push(
+                &format!(
+                    "Revision {} · Expires {}",
+                    preview.revision,
+                    date(preview.expires_at)
+                ),
+                normal,
+            );
+            if let Some(row) = contact {
+                doc.push(
+                    &format!("Existing contact #{} · {}", row.id().get(), row.label()),
+                    normal,
+                );
+            } else if restoring {
+                doc.push(
+                    "This contact was removed. Approval restores local access.",
+                    warning,
+                );
+            }
+            for device in &preview.devices {
+                let role = if device.primary { "Primary" } else { "Linked" };
+                let (permission, style) = match device.permission {
+                    Permission::Keep => ("active · keep access", normal),
+                    Permission::Gain => ("active · gain access", normal),
+                    Permission::Restore => {
+                        ("WARNING · active · restore locally removed access", warning)
+                    }
+                    Permission::Convert => ("active · replace device-only access", warning),
+                    Permission::Lose => ("withdrawn · lose access", warning),
+                    Permission::Withdrawn => ("withdrawn · no access", muted),
+                };
+                doc.push(&format!("{role} {} · {permission}", device.label), style);
+            }
+            for source in sources {
+                doc.push(source, muted);
+            }
+            doc.push(
+                "Sources can omit newer records. Access is local and one-way. Current grants remain until you approve changes or remove access.",
+                warning,
+            );
+            let decision = match preview.action {
+                ApprovalAction::Add => "y Add friend   Esc Cancel",
+                ApprovalAction::Link(_) => "y Link contact   Esc Cancel",
+                ApprovalAction::Update(_) if restoring => "y Restore contact   Esc Cancel",
+                ApprovalAction::Update(_) => "y Update devices   Esc Cancel",
+                ApprovalAction::AlreadyAdded(_) => "y Bind address   Esc Cancel",
+            };
+            if confirmation.is_none() {
+                doc.push(
+                    "Compare the full npub with your friend through an independent channel. Only press v if it matches.",
+                    warning,
+                );
+                "v I compared the key   Esc Cancel"
+            } else {
+                decision
+            }
+        }
+        Page::Committing => "Waiting for confirmation",
+        Page::Result(message, sources) => {
+            doc.push(message, warning);
+            for source in sources {
+                doc.push(source, normal);
+            }
+            "PgUp/Dn Read   Esc Close"
+        }
+    };
+    let mut viewport = doc.viewport(
+        state.viewport,
+        state.scroll,
+        selection.is_none(),
+        selection,
+        false,
+    );
+    let hint = if !viewport.enabled
+        && matches!(state.page, Page::Review { .. } | Page::Destinations(..))
+    {
+        "PgDn Read more   Esc Cancel"
+    } else {
+        hint
+    };
+    viewport.enabled &= allowed;
+    doc.draw(frame, viewport, hint, theme)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        domain::{
+            contact::{ApprovalPreview, KeyConfirmation, ReviewedDevice},
+            friend::FriendId,
+        },
+        tui::{
+            config::UiConfig,
+            tests::{account_id, contact},
+        },
+    };
+    use ratatui::{Terminal, backend::TestBackend};
+
+    fn draw(state: &FriendState, row: &ContactView, width: u16, height: u16) -> (String, Viewport) {
+        let config = UiConfig::default();
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        let mut view = None;
+        terminal
+            .draw(|frame| {
+                view = Some(render_friend(
+                    frame,
+                    frame.area(),
+                    FriendProps {
+                        state,
+                        contact: Some(row),
+                    },
+                    &config.overlay,
+                    &config.theme,
+                ));
+            })
+            .unwrap();
+        let text = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>()
+            .replace(['│', ' '], "");
+        (text, view.unwrap())
+    }
+
+    #[test]
+    fn exact_permissions_and_full_key_are_readable_before_and_after_reflow() {
+        use Permission::*;
+        let row = contact(2);
+        let devices = [Keep, Gain, Restore, Convert, Lose, Withdrawn]
+            .into_iter()
+            .enumerate()
+            .map(|(index, permission)| ReviewedDevice {
+                label: format!("#{}", index + 1),
+                primary: index == 0,
+                permission,
+            })
+            .collect();
+        let mut state = FriendState::new(
+            FriendId(1),
+            Page::Review {
+                preview: ApprovalPreview {
+                    action: ApprovalAction::Link(row.id()),
+                    name: None,
+                    account: account_id(),
+                    revision: 123,
+                    expires_at: 2_000_000_000,
+                    devices,
+                },
+                sources: vec!["Partial coverage".into()],
+                confirmation: Some(KeyConfirmation::Pinned),
+            },
+        );
+        let (wide, view) = draw(&state, &row, 120, 32);
+        assert!(view.enabled && wide.contains("yLinkcontact"));
+        for label in [
+            &account_id().npub(),
+            "Revision123",
+            "Expires2033",
+            "Existingcontact#2",
+            "Primary#1·active·keepaccess",
+            "Linked#2·active·gainaccess",
+            "Linked#3·WARNING·active·restorelocallyremovedaccess",
+            "Linked#4·active·replacedevice-onlyaccess",
+            "Linked#5·withdrawn·loseaccess",
+            "Linked#6·withdrawn·noaccess",
+            "Partialcoverage",
+        ] {
+            assert!(wide.contains(label), "{label} absent in {wide}");
+        }
+        assert!(!wide.contains(row.devices[0].peer_id.as_str()));
+        state.viewport = Some(view);
+        let (top, first) = draw(&state, &row, 40, 12);
+        assert!(!first.enabled && top.contains(&account_id().npub()) && !top.contains("yLink"));
+        state.viewport = Some(first);
+        state.scroll = Some(first.advance(1, true));
+        let (_, middle) = draw(&state, &row, 40, 12);
+        state.viewport = Some(middle);
+        state.scroll = Some(middle.advance(1, true));
+        let (bottom, last) = draw(&state, &row, 40, 12);
+        assert!(last.enabled && bottom.contains("yLinkcontact"));
+        state.viewport = Some(last);
+        let (_, resized) = draw(&state, &row, 45, 13);
+        assert_eq!(resized.offset, 0);
+        assert!(!resized.enabled);
+    }
+}

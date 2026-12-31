@@ -1,0 +1,438 @@
+use super::*;
+use crate::{
+    domain::{
+        contact::{
+            ApprovalAction, ApprovalPreview, ContactKind, LocalContact, Permission, ReviewedDevice,
+        },
+        friend::{Address, Destinations},
+        nostr::{Relay, RelayHint},
+        profile::PublicProfile,
+    },
+    tui::{
+        ContactView, UiCommand,
+        app::form_tests::{frame, keys},
+        input::action_for_event,
+        tests::{account_id, contact},
+    },
+};
+use crossterm::event::{Event, KeyCode::*, KeyEvent, KeyModifiers};
+
+fn apply(app: &mut TuiApp, update: FriendUpdate) {
+    app.apply_command(UiCommand::Friend(update));
+}
+fn intent(app: &mut TuiApp) -> FriendIntent {
+    let Some(UiEffect::Friend(effect)) = app.take_effect() else {
+        panic!("expected a friend effect")
+    };
+    effect
+}
+fn prepare(app: &mut TuiApp, text: &str) -> FriendId {
+    keys(app, &[Char('f')]);
+    app.update(action_for_event(
+        Some(app.input_context()),
+        Event::Paste(text.into()),
+    ));
+    let rendered = frame(app, 40, 12);
+    assert!(!rendered.contains(text));
+    keys(app, &[Enter]);
+    let FriendIntent::Preview(id, input) = intent(app) else {
+        panic!("expected offline preview")
+    };
+    assert_eq!(input.as_str(), text);
+    assert!(!format!("{input:?}").contains(text));
+    id
+}
+fn destinations(name: Option<&str>) -> Destinations {
+    Destinations {
+        account: name.is_none().then(account_id),
+        name: name.map(String::from),
+        configured: vec![Relay::saved("wss://source.example.org").unwrap()],
+        hints: vec![],
+    }
+}
+fn preview(action: ApprovalAction, name: Option<&str>) -> ApprovalPreview {
+    ApprovalPreview {
+        action,
+        name: name.map(String::from),
+        account: account_id(),
+        revision: 3,
+        expires_at: 2_000_000_000,
+        devices: vec![ReviewedDevice {
+            label: "Device 1".into(),
+            primary: true,
+            permission: Permission::Gain,
+        }],
+    }
+}
+
+#[test]
+fn unsafe_entry_is_masked_and_discarded_until_reopened() {
+    for typed in [true, false] {
+        let mut app = TuiApp::demo();
+        keys(&mut app, &[Char('f')]);
+        for fragment in ["NSEC", "1", "trailing"] {
+            if typed {
+                for ch in fragment.chars() {
+                    keys(&mut app, &[Char(ch)]);
+                }
+            } else {
+                app.update(action_for_event(
+                    Some(app.input_context()),
+                    Event::Paste(fragment.into()),
+                ));
+            }
+            assert!(!frame(&mut app, 40, 12).contains(fragment));
+            assert!(!format!("{app:?}").contains(fragment) || fragment == "1");
+        }
+        keys(&mut app, &[Enter]);
+        assert!(app.take_effect().is_none());
+        assert!(frame(&mut app, 40, 12).contains("unsafe input discarded"));
+        keys(&mut app, &[Esc]);
+        let id = prepare(&mut app, "malformed");
+        apply(
+            &mut app,
+            FriendUpdate::Failed(id, "Cannot preview search".into(), vec![]),
+        );
+        assert!(frame(&mut app, 40, 12).contains("Cannot preview search"));
+        keys(&mut app, &[Enter]);
+        assert!(app.take_effect().is_none());
+    }
+}
+
+#[test]
+fn hints_start_unchecked_and_a_cancelled_search_cannot_replace_the_new_one() {
+    let mut app = TuiApp::demo();
+    let hint = RelayHint::parse("wss://extra.example.org/").unwrap();
+    let profile = PublicProfile::selected(account_id(), std::slice::from_ref(&hint))
+        .unwrap()
+        .encode()
+        .unwrap();
+    let id = prepare(&mut app, &profile);
+    let mut dest = destinations(None);
+    dest.hints.push(hint.clone());
+    dest.configured.clear();
+    apply(&mut app, FriendUpdate::Destinations(id, dest.clone()));
+    let initial = frame(&mut app, 120, 24);
+    assert!(initial.contains("1 [ ] wss://extra") && initial.contains("No relay selected"));
+    keys(&mut app, &[PageDown, Enter]);
+    assert!(app.take_effect().is_none());
+    keys(&mut app, &[Char('1'), PageDown, Enter]);
+    assert_eq!(intent(&mut app), FriendIntent::Search(id, vec![hint]));
+    keys(&mut app, &[Char('f')]);
+    let (effects, mut queued) = tokio::sync::mpsc::channel(2);
+    effects.try_send(UiEffect::CopyText("busy".into())).unwrap();
+    assert!(app.searching_friend());
+    app.pending_effect = Some(UiEffect::CopyText("deferred".into()));
+    crate::tui::dispatch_effect(&mut app, &effects);
+    assert_eq!(effects.capacity(), 1);
+    keys(&mut app, &[Char('f'), Esc]);
+    crate::tui::dispatch_effect(&mut app, &effects);
+    assert!(matches!(queued.try_recv(), Ok(UiEffect::CopyText(_))));
+    assert_eq!(
+        queued.try_recv().unwrap(),
+        UiEffect::Friend(FriendIntent::Cancel(id))
+    );
+    let next = prepare(&mut app, &profile);
+    assert!(next > id);
+    apply(&mut app, FriendUpdate::Destinations(next, dest));
+    apply(
+        &mut app,
+        FriendUpdate::Review(id, preview(ApprovalAction::Add, None), vec![]),
+    );
+    assert!(frame(&mut app, 120, 24).contains("1 [ ] wss://extra"));
+    keys(&mut app, &[Char('y')]);
+    assert!(app.take_effect().is_none());
+}
+
+#[test]
+fn background_search_preserves_chat_focus_and_draft_during_outage() {
+    let mut app = TuiApp::demo();
+    app.apply_command(UiCommand::ContactsReplaced(vec![contact(2)]));
+    keys(&mut app, &[Tab, Char('i'), Char('A'), Esc]);
+    let id = prepare(&mut app, &account_id().npub());
+    apply(&mut app, FriendUpdate::Destinations(id, destinations(None)));
+    keys(&mut app, &[PageDown, Enter, Char('f')]);
+    assert_eq!(intent(&mut app), FriendIntent::Search(id, vec![]));
+    keys(&mut app, &[Char('i'), Char('B')]);
+    apply(
+        &mut app,
+        FriendUpdate::Failed(
+            id,
+            "Search relays unavailable".into(),
+            vec!["source · invalid signature".into()],
+        ),
+    );
+    assert!(!app.overlay_open());
+    assert!(frame(&mut app, 80, 16).contains("Esc Normal"));
+    keys(&mut app, &[Char('C'), Esc, Char('f')]);
+    let text = frame(&mut app, 40, 12);
+    assert!(text.contains("Search relays unavailable") && text.contains("invalid signature"));
+    keys(&mut app, &[Esc]);
+    assert_eq!(app.focus, crate::tui::action::Panel::Chat);
+    assert_eq!(app.chat_props().draft, "ABC");
+}
+
+#[test]
+fn independent_name_check_is_explicit_and_never_reused_after_expiry() {
+    let mut app = TuiApp::demo();
+    let name = "amy@example.org";
+    for attempt in 0..2 {
+        let id = prepare(&mut app, name);
+        apply(
+            &mut app,
+            FriendUpdate::Destinations(id, destinations(Some(name))),
+        );
+        assert!(frame(&mut app, 40, 12).contains("HTTPS · amy@example.org"));
+        keys(&mut app, &[PageDown, Enter]);
+        assert_eq!(intent(&mut app), FriendIntent::Search(id, vec![]));
+        apply(
+            &mut app,
+            FriendUpdate::Review(id, preview(ApprovalAction::Add, Some(name)), vec![]),
+        );
+        keys(&mut app, &[Char('v'), PageDown, PageDown, Enter, Char('y')]);
+        assert!(app.take_effect().is_none());
+        assert!(frame(&mut app, 40, 12).contains("v I compared"));
+        app.update(action_for_event(
+            Some(app.input_context()),
+            Event::Key(KeyEvent::new(Char('v'), KeyModifiers::CONTROL)),
+        ));
+        keys(&mut app, &[Char('y')]);
+        assert!(app.take_effect().is_none());
+        if attempt == 1 {
+            break;
+        }
+        keys(&mut app, &[Char('v'), Char('y'), Esc]);
+        app.update(Action::Quit);
+        assert!(!app.should_quit);
+        assert_eq!(
+            intent(&mut app),
+            FriendIntent::Confirm(
+                id,
+                ApprovalAction::Add,
+                KeyConfirmation::Compared(account_id())
+            )
+        );
+        apply(
+            &mut app,
+            FriendUpdate::Failed(id, "Review expired".into(), vec![]),
+        );
+        assert!(frame(&mut app, 40, 12).contains("Review expired"));
+        keys(&mut app, &[Char('y'), Esc]);
+        assert!(app.take_effect().is_none());
+    }
+}
+
+fn approved(alias: Option<&str>, address: Option<Address>) -> ContactView {
+    let row = contact(2);
+    let primary = row.devices[0].peer_id.clone();
+    ContactView::new(
+        LocalContact {
+            id: row.id(),
+            kind: ContactKind::Verified(account_id()),
+            alias: alias.map(|name| Alias::new(name.into()).unwrap()),
+        },
+        row.devices,
+        false,
+        &primary,
+    )
+    .with_address(address)
+}
+
+#[test]
+fn public_key_review_binds_link_or_update_to_the_existing_row() {
+    let mut app = TuiApp::demo();
+    let hint = RelayHint::parse("wss://extra.example.org/").unwrap();
+    let profile = PublicProfile::selected(account_id(), std::slice::from_ref(&hint))
+        .unwrap()
+        .encode()
+        .unwrap();
+    for (row, input) in [
+        (contact(2), account_id().npub()),
+        (approved(None, None), profile),
+    ] {
+        let action = if row.account_id.is_some() {
+            ApprovalAction::Update(row.id())
+        } else {
+            ApprovalAction::Link(row.id())
+        };
+        app.apply_command(UiCommand::ContactsReplaced(vec![row]));
+        let id = prepare(&mut app, &input);
+        let mut dest = destinations(None);
+        dest.hints = PublicProfile::parse(&input).unwrap().hints().to_vec();
+        apply(&mut app, FriendUpdate::Destinations(id, dest));
+        keys(&mut app, &[PageDown, Enter]);
+        assert_eq!(intent(&mut app), FriendIntent::Search(id, vec![]));
+        apply(
+            &mut app,
+            FriendUpdate::Review(id, preview(action, None), vec![]),
+        );
+        assert!(frame(&mut app, 40, 12).contains("Existing contact #2"));
+        keys(&mut app, &[Char('y')]);
+        assert!(app.take_effect().is_none());
+        assert!(frame(&mut app, 39, 12).contains("Terminal too small"));
+        assert_eq!(
+            action_for_event(
+                None,
+                Event::Key(KeyEvent::new(Char('y'), KeyModifiers::NONE))
+            ),
+            Action::Noop
+        );
+        keys(&mut app, &[PageDown, PageDown, Char('y')]);
+        assert_eq!(
+            intent(&mut app),
+            FriendIntent::Confirm(id, action, KeyConfirmation::Pinned)
+        );
+        apply(
+            &mut app,
+            FriendUpdate::Finished(id, "Approved".into(), vec![]),
+        );
+        keys(&mut app, &[Esc]);
+    }
+}
+
+#[test]
+fn inactive_account_can_be_restored_but_a_missing_live_grant_blocks_review() {
+    let row = approved(None, None);
+    let action = ApprovalAction::Update(row.id());
+    for permission in [Permission::Restore, Permission::Keep, Permission::Lose] {
+        let mut app = TuiApp::demo();
+        if permission != Permission::Restore {
+            app.apply_command(UiCommand::ContactsReplaced(vec![row.clone()]));
+        }
+        let id = prepare(&mut app, &account_id().npub());
+        apply(&mut app, FriendUpdate::Destinations(id, destinations(None)));
+        keys(&mut app, &[PageDown, Enter]);
+        assert_eq!(intent(&mut app), FriendIntent::Search(id, vec![]));
+        let mut review = preview(action, None);
+        review.devices[0].permission = Permission::Restore;
+        review.devices.push(ReviewedDevice {
+            label: "Device 2".into(),
+            primary: false,
+            permission,
+        });
+        apply(&mut app, FriendUpdate::Review(id, review, vec![]));
+        if permission == Permission::Restore {
+            let text = frame(&mut app, 120, 24);
+            assert!(
+                text.contains("This contact was removed")
+                    && text.contains("restore locally removed")
+                    && text.contains("y Restore contact"),
+                "{text}"
+            );
+            keys(&mut app, &[Char('y')]);
+            assert!(app.take_effect().is_none());
+            keys(&mut app, &[PageDown, PageDown, Char('y')]);
+            assert_eq!(
+                intent(&mut app),
+                FriendIntent::Confirm(id, action, KeyConfirmation::Pinned)
+            );
+        } else {
+            assert!(frame(&mut app, 120, 24).contains("y Update devices"));
+            app.apply_command(UiCommand::ContactsReplaced(vec![]));
+            assert!(frame(&mut app, 120, 24).contains("Contact changed"));
+            keys(&mut app, &[PageDown, Char('y')]);
+            assert!(app.take_effect().is_none());
+        }
+    }
+}
+
+#[test]
+fn alias_and_address_status_do_not_change_unread_or_copy_target() {
+    let name = "amy@example.org";
+    let mut app = TuiApp::demo();
+    let verified = Some(Address::Verified(name.into()));
+    let row = approved(Some("Amy"), verified.clone());
+    let contact_id = row.id();
+    app.apply_command(UiCommand::ContactsReplaced(vec![contact(3), row]));
+    app.data.contacts[1].unread_count = 3;
+    assert_eq!(app.data.contacts[1].label(), "Amy");
+    for (row, expected) in [
+        (approved(None, verified.clone()), name.to_owned()),
+        (
+            approved(None, Some(Address::Unavailable(name.into()))),
+            account_id().npub(),
+        ),
+    ] {
+        app.apply_command(UiCommand::ContactsReplaced(vec![contact(3), row]));
+        assert_eq!(app.data.contacts[1].label(), expected);
+        assert_eq!(app.data.contacts[1].unread_count, 3);
+    }
+    keys(&mut app, &[Down, Char('d')]);
+    let text = frame(&mut app, 120, 24);
+    assert!(text.contains("Verification unavailable"));
+    assert!(!text.contains(contact(2).devices[0].peer_id.as_str()));
+    keys(&mut app, &[Tab, Enter]);
+    let FriendIntent::Copy(id, target, account) = intent(&mut app) else {
+        panic!()
+    };
+    assert_eq!((target, account), (contact_id, account_id()));
+    apply(
+        &mut app,
+        FriendUpdate::Failed(id, "Copy failed".into(), vec![]),
+    );
+    keys(&mut app, &[Esc, Char('d'), Tab, Tab, Enter]);
+    let FriendIntent::Refresh(id, target) = intent(&mut app) else {
+        panic!()
+    };
+    assert_eq!(target, contact_id);
+    keys(&mut app, &[Esc]);
+    assert_eq!(intent(&mut app), FriendIntent::Cancel(id));
+    keys(&mut app, &[Char('d'), Tab, Tab, Tab, Enter]);
+    let FriendIntent::Recheck(id, target) = intent(&mut app) else {
+        panic!()
+    };
+    assert_eq!(target, contact_id);
+    let mut dest = destinations(Some(name));
+    dest.account = Some(account_id());
+    apply(&mut app, FriendUpdate::Destinations(id, dest));
+    keys(&mut app, &[PageDown, Enter]);
+    assert_eq!(intent(&mut app), FriendIntent::Search(id, vec![]));
+    app.apply_command(UiCommand::ContactsReplaced(vec![
+        contact(3),
+        approved(None, None),
+    ]));
+    apply(
+        &mut app,
+        FriendUpdate::Finished(id, "Warning: address reassigned".into(), vec![]),
+    );
+    assert!(frame(&mut app, 40, 12).contains("address reassigned"));
+    assert_eq!(app.data.contacts[1].label(), account_id().npub());
+}
+
+#[test]
+fn device_alias_is_local_clearable_and_removal_can_be_cancelled() {
+    let mut app = TuiApp::demo();
+    let row = contact(2);
+    let id = row.id();
+    assert_eq!(row.label(), "Contact 2");
+    app.apply_command(UiCommand::ContactsReplaced(vec![row]));
+    keys(&mut app, &[Char('d'), Enter]);
+    app.update(Action::Paste("bad\x1b[2J".into()));
+    let text = frame(&mut app, 40, 12);
+    assert!(text.contains("Invalid") && !text.contains("bad"));
+    keys(&mut app, &[Enter]);
+    assert!(app.take_effect().is_none());
+    keys(&mut app, &[Char('A'), Enter]);
+    let FriendIntent::Rename(request, target, Some(alias)) = intent(&mut app) else {
+        panic!()
+    };
+    assert_eq!(target, id);
+    assert_eq!(alias.as_str(), "A");
+    apply(
+        &mut app,
+        FriendUpdate::Finished(request, "Updated".into(), vec![]),
+    );
+    app.apply_command(UiCommand::ContactsReplaced(vec![approved(Some("A"), None)]));
+    keys(&mut app, &[Esc, Char('d'), Enter, Backspace, Enter]);
+    let FriendIntent::Rename(request, target, None) = intent(&mut app) else {
+        panic!()
+    };
+    assert_eq!(target, id);
+    apply(
+        &mut app,
+        FriendUpdate::Finished(request, "Cleared".into(), vec![]),
+    );
+    keys(&mut app, &[Esc, Char('x'), Down, Down, Down, Enter, Esc]);
+    assert!(app.take_effect().is_none());
+    assert_eq!(app.data.contacts[0].id(), id);
+}

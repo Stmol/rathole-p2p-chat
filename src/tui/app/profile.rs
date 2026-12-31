@@ -8,8 +8,9 @@ use crate::{
         profile::contains_secret,
     },
     tui::components::{
+        form::Viewport,
         profile::ProfileProps,
-        state::profile::{Control, Page, ProfileState, Viewport},
+        state::profile::{Control, Page, ProfileState},
     },
 };
 
@@ -80,19 +81,7 @@ impl TuiApp {
             }
             Action::Page(delta) | Action::Navigate(delta) => {
                 if let Some(frame) = frame {
-                    let step = if matches!(action, Action::Page(_)) {
-                        frame.height
-                    } else {
-                        1
-                    };
-                    state.scroll = Some(
-                        frame
-                            .offset
-                            .saturating_add_signed(
-                                isize::from(delta.signum()) * isize::try_from(step).unwrap(),
-                            )
-                            .min(frame.max),
-                    );
+                    state.scroll = Some(frame.advance(delta, matches!(action, Action::Page(_))));
                     state.viewport = Some(frame);
                 }
                 return;
@@ -297,7 +286,7 @@ fn publication() -> ProfileState {
     })
 }
 
-fn toggle<T: PartialEq + Clone>(items: &mut Vec<T>, item: &T) {
+pub(super) fn toggle<T: PartialEq + Clone>(items: &mut Vec<T>, item: &T) {
     if let Some(index) = items.iter().position(|old| old == item) {
         items.remove(index);
     } else {
@@ -305,10 +294,23 @@ fn toggle<T: PartialEq + Clone>(items: &mut Vec<T>, item: &T) {
     }
 }
 
-struct SecretInput;
+pub(super) struct SecretInput;
 
-fn edit_name(editor: &mut TextEditor, action: Action) -> Result<Option<&'static str>, SecretInput> {
+pub(super) fn edit_name(
+    editor: &mut TextEditor,
+    action: Action,
+) -> Result<Option<&'static str>, SecretInput> {
     let mut candidate = editor.clone();
+    edit_text(&mut candidate, action)?;
+    let text = candidate.text();
+    if !text.is_empty() && Alias::new(text.into()).is_err() {
+        return Ok(Some("Invalid or unsafe name"));
+    }
+    *editor = candidate;
+    Ok(None)
+}
+
+pub(super) fn edit_text(candidate: &mut TextEditor, action: Action) -> Result<(), SecretInput> {
     match action {
         Action::Paste(text) => candidate.paste(&text),
         Action::InsertChar(ch) => candidate.insert(ch),
@@ -317,17 +319,13 @@ fn edit_name(editor: &mut TextEditor, action: Action) -> Result<Option<&'static 
         Action::MoveCursorToEnd => candidate.move_to_end(),
         Action::Backspace => candidate.backspace(),
         Action::Delete => candidate.delete(),
-        _ => return Ok(None),
+        _ => return Ok(()),
     }
     let text = candidate.text();
     if contains_secret(text) {
         return Err(SecretInput);
     }
-    if !text.is_empty() && Alias::new(text.into()).is_err() {
-        return Ok(Some("Invalid or unsafe name"));
-    }
-    *editor = candidate;
-    Ok(None)
+    Ok(())
 }
 
 #[cfg(test)]

@@ -90,7 +90,7 @@ fn render_contacts(
 ) {
     if props.contacts.is_empty() {
         frame.render_widget(
-            Paragraph::new("No contacts — x to add a peer")
+            Paragraph::new("No contacts — f to add a friend")
                 .style(Style::new().fg(theme.muted).bg(theme.panel))
                 .wrap(Wrap { trim: true }),
             area,
@@ -295,7 +295,7 @@ mod tests {
     };
 
     #[test]
-    fn empty_contacts_explain_how_to_add_a_peer() {
+    fn empty_contacts_explain_how_to_add_a_friend() {
         let text = render_sidebar_props(
             SidebarProps {
                 transport_mode: TransportMode::Saved(crate::network::chat::IrohPathMode::Auto),
@@ -312,7 +312,7 @@ mod tests {
             16,
         );
         assert!(text.contains("No contacts"));
-        assert!(text.contains("x to add a peer"));
+        assert!(text.contains("f to add a friend"));
         assert!(!text.contains("demo"));
     }
 
@@ -339,7 +339,7 @@ mod tests {
             "missing wrapped empty-state copy in:\n{text}"
         );
         assert!(
-            lines.iter().any(|line| line.contains("to add a peer")),
+            lines.iter().any(|line| line.contains("add a friend")),
             "missing wrapped empty-state hint in:\n{text}"
         );
     }

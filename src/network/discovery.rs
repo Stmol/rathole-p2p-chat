@@ -46,11 +46,13 @@ pub(crate) enum SubmissionError {
     Unavailable(String),
     #[error("invalid relay exchange: {0}")]
     Invalid(String),
+    #[error(transparent)]
+    InvalidSignature(evidence::InvalidSignature),
 }
 
 impl SubmissionError {
     pub(crate) fn retryable(&self) -> bool {
-        !matches!(self, Self::Invalid(_))
+        !matches!(self, Self::Invalid(_) | Self::InvalidSignature(_))
     }
 }
 
@@ -189,6 +191,7 @@ pub(crate) enum Profile {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SourceStatus {
+    InvalidSignature,
     Complete,
     Empty,
     Unavailable(String),
@@ -212,6 +215,7 @@ impl Subscription {
     fn require_complete(&self) -> Result<()> {
         match &self.source.status {
             SourceStatus::Complete | SourceStatus::Empty => Ok(()),
+            SourceStatus::InvalidSignature => bail!(evidence::InvalidSignature),
             SourceStatus::Unavailable(error)
             | SourceStatus::Incomplete(error)
             | SourceStatus::Invalid(error) => bail!("relay subscription failed: {error}"),
@@ -272,6 +276,7 @@ async fn subscribe(
     let status = match result {
         Ok(()) if events.is_empty() => SourceStatus::Empty,
         Ok(()) => SourceStatus::Complete,
+        Err(SubmissionError::InvalidSignature(_)) => SourceStatus::InvalidSignature,
         Err(e @ Invalid(_)) => SourceStatus::Invalid(e.to_string()),
         Err(e) if events.is_empty() => SourceStatus::Unavailable(e.to_string()),
         Err(e) => SourceStatus::Incomplete(e.to_string()),
@@ -340,7 +345,13 @@ async fn exchange(socket: &mut Socket, mut operation: Exchange<'_>) -> Result<()
                 },
             ) if subscription_id.as_str() == SUBSCRIPTION => {
                 let evidence = Evidence::authenticate(*account, *kind, event.into_owned())
-                    .map_err(|e| Invalid(e.to_string()))?;
+                    .map_err(|error| {
+                        if error.is::<evidence::InvalidSignature>() {
+                            SubmissionError::InvalidSignature(evidence::InvalidSignature)
+                        } else {
+                            Invalid(error.to_string())
+                        }
+                    })?;
                 if !events
                     .iter()
                     .any(|existing| existing.event().id == evidence.event().id)

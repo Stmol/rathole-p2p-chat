@@ -90,6 +90,67 @@ pub struct Grant {
     pub contact: ContactId,
 }
 
+/// Safe refusal categories. A storage error can contain endpoint IDs or paths.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub(crate) enum ApprovalRefusal {
+    #[error("cannot approve the local account or device")]
+    Local,
+    #[error("device ownership conflicts with existing contacts")]
+    Conflict,
+    #[error("review is stale; search again")]
+    Stale,
+    #[error("could not approve contact")]
+    Other,
+}
+
+impl ApprovalRefusal {
+    pub(crate) fn classify(error: &anyhow::Error) -> Self {
+        error.downcast_ref::<Self>().copied().unwrap_or(Self::Other)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ApprovalAction {
+    Add,
+    Link(ContactId),
+    Update(ContactId),
+    AlreadyAdded(ContactId),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum KeyConfirmation {
+    Pinned,
+    Compared(AccountId),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Permission {
+    Keep,
+    Gain,
+    Restore,
+    Convert,
+    Lose,
+    Withdrawn,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ReviewedDevice {
+    pub label: String,
+    pub primary: bool,
+    pub permission: Permission,
+}
+
+/// Presentation only. The session retains the proof and exact reviewed grants.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ApprovalPreview {
+    pub account: AccountId,
+    pub name: Option<String>,
+    pub revision: u64,
+    pub expires_at: u64,
+    pub action: ApprovalAction,
+    pub devices: Vec<ReviewedDevice>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ContactKind {
     Device(PeerId),

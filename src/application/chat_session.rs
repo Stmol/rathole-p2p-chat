@@ -7,6 +7,7 @@
 //! TUI as commands.
 
 pub(super) mod contacts;
+mod friend;
 mod profile;
 mod settings;
 use super::contacts::WriteFailure as PersistError;
@@ -142,6 +143,7 @@ impl<R: ContactRepository> ChatSessionStartup<R> {
             };
         logging::log_event("session", "chat_transport_started", LogFields::default());
         Ok(SessionRuntime {
+            friend: friend::FriendSession::default(),
             profile: profile::ProfileSession::new(repository.has_publication()?),
             completions: tokio::task::JoinSet::new(),
             secret_key,
@@ -200,6 +202,7 @@ enum AppliedTransport {
 /// in-memory contact and relay snapshots used for persistence decisions, and it
 /// is the single place where a transport rebuild is applied or refused.
 struct SessionRuntime<R> {
+    friend: friend::FriendSession,
     profile: profile::ProfileSession,
     completions: tokio::task::JoinSet<Settlement>,
     /// Device secret, retained so a transport rebuild keeps the same peer id.
@@ -239,6 +242,17 @@ struct Settlement {
     started: Instant,
 }
 
+enum Control {
+    Shutdown,
+    Effect(UiEffect),
+    Search(
+        (
+            crate::domain::friend::FriendId,
+            Result<super::discovery::lookup::Completion>,
+        ),
+    ),
+}
+
 impl<R: ContactRepository> SessionRuntime<R> {
     /// Selects over shutdown, transport input, connection events, and UI effects.
     ///
@@ -248,10 +262,26 @@ impl<R: ContactRepository> SessionRuntime<R> {
         logging::log_event("session", "session_runtime_started", LogFields::default());
         let outcome = loop {
             tokio::select! {
-                _ = &mut self.shutdown_rx => break match self.blocked.take() {
-                    Some(reason) => Err(anyhow::Error::msg(reason)),
-                    None => Ok(()),
-                },
+                // A queued cancellation wins over a simultaneously ready
+                // search result without prioritising UI work over chat.
+                control = async {
+                    tokio::select! {
+                        biased;
+                        _ = &mut self.shutdown_rx => Control::Shutdown,
+                        Some(effect) = self.effect_rx.recv() => Control::Effect(effect),
+                        event = self.friend.next() => Control::Search(event),
+                    }
+                } => {
+                    let result = match control {
+                        Control::Shutdown => break match self.blocked.take() {
+                            Some(reason) => Err(anyhow::Error::msg(reason)),
+                            None => Ok(()),
+                        },
+                        Control::Effect(effect) => self.handle_effect(effect).await,
+                        Control::Search(event) => self.complete_friend(event),
+                    };
+                    if let Err(error) = result { break Err(error); }
+                }
                 Some(incoming) = self.incoming_rx.recv() => self.publish_incoming(incoming),
                 event = self.profile.next() => {
                     if let Err(error) = self.handle_profile_event(event) {
@@ -265,14 +295,10 @@ impl<R: ContactRepository> SessionRuntime<R> {
                 Some(event) = self.connection_events_rx.recv() => {
                     self.handle_connection_event(event);
                 }
-                Some(effect) = self.effect_rx.recv() => {
-                    if let Err(error) = self.handle_effect(effect).await {
-                        break Err(error);
-                    }
-                }
             }
         };
         logging::log_event("session", "session_runtime_stopping", LogFields::default());
+        drop(self.friend);
         self.profile.shutdown().await;
         let result = match (outcome, self.transport.shutdown().await) {
             (outcome, Ok(())) => outcome,
@@ -320,6 +346,7 @@ impl<R: ContactRepository> SessionRuntime<R> {
     async fn handle_effect(&mut self, effect: UiEffect) -> Result<()> {
         log_ui_effect(&effect);
         match effect {
+            UiEffect::Friend(intent) => self.handle_friend(intent).await?,
             UiEffect::PersistContact(peer) => {
                 if let Some(grant) = self.contacts.owner(&peer) {
                     self.emit(UiCommand::ContactAlreadyExists(grant.contact));
@@ -566,11 +593,12 @@ impl<R: ContactRepository> SessionRuntime<R> {
             &self.transport,
             &mut self.repository,
             &mut self.contacts,
-            edit,
+            |repository| repository.apply(edit),
         )
         .await
         {
             Ok(applied) => {
+                self.invalidate_friend();
                 self.publish_contacts();
                 if let Some(peer) = added {
                     let grant = self
@@ -579,7 +607,18 @@ impl<R: ContactRepository> SessionRuntime<R> {
                         .expect("committed addition must have a grant");
                     self.emit(UiCommand::ContactAdded(grant.contact));
                 }
-                self.report_contact_cleanup(applied);
+                let warnings = applied.warnings(|error| {
+                    format!(
+                        "Verified saved change after write error: {}",
+                        contact_write_error(error)
+                    )
+                });
+                if !warnings.is_empty() {
+                    self.emit(UiCommand::ShowStatus(format!(
+                        "Contacts updated. {}",
+                        warnings.join(" ")
+                    )));
+                }
             }
             Err(PersistError::Unchanged(error)) => {
                 let action = if added.is_some() { "save" } else { "remove" };
@@ -597,34 +636,22 @@ impl<R: ContactRepository> SessionRuntime<R> {
         }
         Ok(())
     }
+}
 
-    fn report_contact_cleanup(&self, applied: ContactUpdate) {
+impl ContactUpdate {
+    fn warnings(self, describe_write: impl FnOnce(&anyhow::Error) -> String) -> Vec<String> {
         let mut warnings = Vec::new();
-        if let Some(error) = applied.write_warning {
-            logging::log_warn(
-                "session",
-                "contact_write_reconciled",
-                LogFields::default().error(&error),
+        if let Some(error) = self.write_warning {
+            logging::log_warn("session", "contact_write_reconciled", LogFields::default());
+            warnings.push(describe_write(&error));
+        }
+        if let AppliedTransport::PreviousShutdownFailed(_) = self.transport {
+            logging::log_warn("session", "contact_cleanup_failed", LogFields::default());
+            warnings.push(
+                "Previous session cleanup failed. Updated permissions remain in force".into(),
             );
-            warnings.push(format!(
-                "Verified saved change after write error: {}",
-                contact_write_error(&error)
-            ));
         }
-        if let AppliedTransport::PreviousShutdownFailed(error) = applied.transport {
-            logging::log_warn(
-                "session",
-                "contact_cleanup_failed",
-                LogFields::default().error(&error),
-            );
-            warnings.push(error.to_string());
-        }
-        if !warnings.is_empty() {
-            self.emit(UiCommand::ShowStatus(format!(
-                "Contacts updated. {}",
-                warnings.join(" ")
-            )));
-        }
+        warnings
     }
 }
 
@@ -683,6 +710,7 @@ fn send_error_message(error: &DeliveryError) -> &'static str {
 
 fn log_ui_effect(effect: &UiEffect) {
     let (event, fields) = match effect {
+        UiEffect::Friend(_) => ("ui_effect_friend", LogFields::default()),
         UiEffect::Profile(_) => ("ui_effect_profile", LogFields::default()),
         UiEffect::PersistContact(peer_id) => (
             "ui_effect_persist_contact",
@@ -715,6 +743,7 @@ fn log_ui_effect(effect: &UiEffect) {
 
 fn log_ui_command(command: &UiCommand) {
     let (event, fields) = match command {
+        UiCommand::Friend(_) => ("ui_command_friend", LogFields::default()),
         UiCommand::Profile(_) => ("ui_command_profile", LogFields::default()),
         UiCommand::ContactAdded(_) => ("ui_command_contact_added", LogFields::default()),
         UiCommand::ContactAlreadyExists(_) => {
@@ -808,11 +837,11 @@ async fn replace_contacts<R: ContactRepository>(
     transport: &ChatTransport,
     repository: &mut R,
     contacts: &mut Contacts,
-    edit: ContactEdit,
+    edit: impl FnOnce(&mut R) -> Result<(Contacts, Option<anyhow::Error>), PersistError>,
 ) -> Result<ContactUpdate, PersistError> {
     let (result, cleanup) = transport
         .edit_contacts(|| {
-            let result = repository.apply(edit);
+            let result = edit(repository);
             let peers = match &result {
                 Ok((committed, _)) => committed.peers(),
                 Err(PersistError::Unchanged(_)) => contacts.peers(),
@@ -1106,6 +1135,7 @@ mod tests {
             ..Default::default()
         };
         let runtime = SessionRuntime {
+            friend: friend::FriendSession::default(),
             profile: profile::ProfileSession::new(false),
             secret_key: alice_secret,
             transport: alice_transport,
@@ -1889,12 +1919,9 @@ mod tests {
         transport
             .abort_session_for_test(pair.bob.endpoint().id())
             .await;
-        let applied = replace_contacts(
-            transport,
-            &mut book,
-            &mut contacts,
-            ContactEdit::RemoveContact(id),
-        )
+        let applied = replace_contacts(transport, &mut book, &mut contacts, |book| {
+            book.apply(ContactEdit::RemoveContact(id))
+        })
         .await
         .unwrap();
         assert!(matches!(

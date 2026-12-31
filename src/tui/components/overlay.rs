@@ -38,6 +38,8 @@ pub(crate) enum MenuAction {
     CopyOwnId,
     ShowIdentity,
     Profile,
+    AddFriend,
+    FriendDetails,
     AddContact,
     /// Requests a fresh connection, including when a live path appears stuck.
     Reconnect(Grant),
@@ -253,6 +255,8 @@ fn render_context(
                     MenuAction::CopyOwnId
                     | MenuAction::ShowIdentity
                     | MenuAction::Profile
+                    | MenuAction::AddFriend
+                    | MenuAction::FriendDetails
                     | MenuAction::AddContact
                     | MenuAction::AddRelay
                     | MenuAction::InspectDevice(_)
@@ -508,6 +512,8 @@ fn render_confirm(
         MenuAction::CopyOwnId
         | MenuAction::ShowIdentity
         | MenuAction::Profile
+        | MenuAction::AddFriend
+        | MenuAction::FriendDetails
         | MenuAction::AddContact => "Confirm?",
     };
     let rect = modal_rect(area, config.confirmation_width, config.confirmation_height);

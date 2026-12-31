@@ -8,7 +8,8 @@ use crate::{
     domain::{
         connection::{ContactConnectionState, ContactRecovery, SelectedPath},
         contact::{ContactId, ContactKind, Grant, GrantId, LocalContact},
-        identity::PeerId,
+        friend::Address,
+        identity::{AccountId, PeerId},
     },
     network::chat::{ChatClient, PeerConnectionEvent},
     storage::sqlite::{Edit, Snapshot},
@@ -43,6 +44,7 @@ pub(crate) struct Contacts(BTreeMap<ContactId, Conversation>);
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Conversation {
     local: LocalContact,
+    address: Option<Address>,
     primary: PeerId,
     devices: Vec<DeviceView>,
     preferred: Option<GrantId>,
@@ -61,6 +63,26 @@ fn connecting(peer_id: PeerId, grant: Grant) -> DeviceView {
 }
 
 impl Contacts {
+    pub(super) fn account(&self, id: ContactId) -> Option<AccountId> {
+        match self.0.get(&id)?.local.kind {
+            ContactKind::Verified(account) => Some(account),
+            ContactKind::Device(_) => None,
+        }
+    }
+
+    pub(super) fn address(&mut self, id: ContactId, address: Option<Address>) {
+        self.0.get_mut(&id).expect("active address owner").address = address;
+    }
+
+    pub(super) fn verified_address(&mut self, account: AccountId, name: String) {
+        let row = self
+            .0
+            .values_mut()
+            .find(|row| row.local.kind == ContactKind::Verified(account))
+            .expect("committed address owner");
+        row.address = Some(Address::Verified(name));
+    }
+
     pub(crate) fn from_snapshot(snapshot: &Snapshot) -> Self {
         let mut contacts = Self::default();
         for (peer, grant) in snapshot.grants() {
@@ -80,6 +102,12 @@ impl Contacts {
                     };
                     Conversation {
                         local: local.clone(),
+                        address: snapshot
+                            .discovery
+                            .evidence
+                            .bindings
+                            .get(&grant.contact)
+                            .map(|binding| Address::Unavailable(binding.name.as_str().to_owned())),
                         primary: primary.clone(),
                         devices: Vec::new(),
                         preferred: None,
@@ -110,6 +138,7 @@ impl Contacts {
                     approval,
                     &row.primary,
                 )
+                .with_address(row.address.clone())
             })
             .collect()
     }
@@ -174,6 +203,13 @@ impl Contacts {
             let Some(old) = self.0.remove(id) else {
                 continue;
             };
+            if let (Some(Address::Verified(previous)), Some(Address::Unavailable(current))) =
+                (&old.address, &row.address)
+                && previous == current
+                && old.local.kind == row.local.kind
+            {
+                row.address = old.address;
+            }
             for device in &mut row.devices {
                 if let Some(prior) = old
                     .devices
@@ -368,6 +404,7 @@ pub(super) mod tests {
             local.id,
             Conversation {
                 local,
+                address: None,
                 primary: peer.clone(),
                 devices: vec![connecting(peer, grant)],
                 preferred: None,

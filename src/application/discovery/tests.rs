@@ -28,7 +28,7 @@ impl LocalRelay {
         (Self { listener, account }, relay)
     }
 
-    pub(super) async fn request(
+    pub(in crate::application) async fn request(
         &self,
     ) -> (
         tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
@@ -43,7 +43,7 @@ impl LocalRelay {
         )
     }
 
-    async fn read(&self, kind: Kind, event: Option<&Event>) {
+    pub(in crate::application) async fn read(&self, kind: Kind, event: Option<&Event>) {
         let (mut ws, message) = self.request().await;
         assert_eq!(message[0], "REQ");
         assert_eq!(message[2]["authors"], json!([self.account.hex()]));

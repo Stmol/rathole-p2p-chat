@@ -6,7 +6,7 @@ The first client is a Rust terminal application. Future compatible clients may b
 
 ## Current MVP
 
-- Each profile has a local Nostr account and an Iroh peer ID for this installation. Use the Iroh peer ID to add contacts and chat.
+- Each profile has a local Nostr account and an Iroh peer ID for this installation. Press `f` to add a friend by public account, or use **Add contact** for a single Iroh peer ID.
 - Contacts are local and one-way. Adding a contact stores an ID locally; it does not prove that the peer is online or reachable.
 - All approved devices of a verified contact share one conversation, draft and unread count on this installation. A connected marker means at least one device completed a local handshake. It does not imply reciprocal approval.
 - Each contact session reconnects on its own. A failed connection attempt or a lost connection schedules a bounded, jittered retry, and the session recovers without a restart once the peer becomes reachable again.
@@ -61,6 +61,43 @@ Read the full account key and ordered URLs, then press `y` to copy
 the `nprofile` once. The next share starts with no hints selected.
 Sharing never publishes a device list.
 
+### Find and approve a friend (unreleased)
+
+1. Press `f` in normal mode. Type or paste a trusted `npub`, `nprofile`
+   or NIP-05 address such as `amy@example.org`. Input stays hidden.
+   Press `Enter` to preview destinations offline.
+2. Read the configured search relays. Their operators can see your IP
+   and the public key you search for. An address lookup also sends the
+   local name to the address domain. Press a hint's number to permit that
+   extra relay, including DNS, for this request only. Use `PgUp` and
+   `PgDn` to review the list. At least one relay must be selected.
+3. Press `Enter` to search. Search grants no access and never publishes.
+   Press `f` to chat while waiting and `f` again to see the result.
+   Press `Esc` in the search or review screen to cancel. Check each
+   source's result. Even a successful relay can omit a newer record.
+4. Compare the full `npub` with your friend. For an address, verify it
+   through an independent channel, for example in person, then press
+   `v` only if it matches. Check the revision, expiry and every device.
+   **A newer roster can restore access you removed locally.** After
+   reading the whole review, press `y` for the displayed action.
+   **Add friend** grants access locally. **Link contact** replaces the
+   indicated device-only permission with the reviewed roster and keeps
+   the conversation. **Update devices** applies the changes shown.
+   **Restore contact** grants local access again after removal and
+   requires a newer signed roster.
+   For two-way chat, your friend must also approve you.
+
+Select a contact and press `d` for **Friend details**. Use `Tab` then
+`Enter` to choose an action. **Edit alias** sets a local label. Save
+an empty value to clear it. A verified address takes priority over a
+shortened public key when there is no alias. **Copy Nostr ID** copies
+the selected friend's bare `npub`. **Refresh devices** searches by that
+pinned key, even during an address outage. **Recheck address** verifies
+the binding separately. Verification is unavailable after restart or
+an unsuccessful check. Reassignment removes the binding and keeps the
+original account and permissions. To revoke all access, press `Esc`,
+open the Contacts menu with `x` and confirm **Remove contact**.
+
 ### Private invitations (unreleased)
 
 Close the TUI before creating or accepting invitations. On the sending
@@ -79,9 +116,9 @@ Invitations accept one compact JSON event up to 16 KiB plus an optional
 final newline. Import within seven days. Approved contacts stay authorised
 after the import window closes. View the verified npub in contact details.
 Remove the contact to withdraw access locally. Re-approval requires a newer
-invitation. A device already in the ordinary contact list cannot also be
-added as a verified contact. Remove the ordinary entry first if you intend
-to change how you authorise that device.
+invitation. CLI import cannot convert a device-only contact. Use **Link
+contact** during interactive discovery to approve a published roster
+without losing the existing conversation.
 
 **Check the whole list before accepting.** Acceptance approves every active
 device. A newer roster restores even locally removed devices that the owner
@@ -310,6 +347,7 @@ if discovery succeeds but the connection times out.
 
 - `Tab` / `Shift+Tab`: cycle List, Chat, and Details.
 - `1` / `2`: select the Contacts or Relays list tab.
+- `f` opens Add friend or resumes search. `d` opens Friend details.
 - `j` / `k` or arrow keys: select and scroll in the focused panel.
 - `i` or `Enter`: enter chat insert mode; `Esc` returns to normal mode.
 - In insert mode, `Enter` sends only the current draft. You can start typing the next one while admission is pending. If the first is refused, it returns to an empty editor. If you have already typed more, `Ctrl+R` switches between the two drafts. Neither is automatically resent.

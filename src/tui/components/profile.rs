@@ -1,51 +1,18 @@
 //! Profile replaces the whole frame so unrelated conversation, endpoint and
 //! clipboard data cannot show through. A review advances by visible rows only.
-use super::state::profile::{Control, Page, ProfileState, Viewport};
+use super::{
+    form::{Document, Viewport, date},
+    state::profile::{Control, Page, ProfileState},
+};
 use crate::{
     domain::account_profile::{ProfileRole, ProfileView, Renewal, Retry, Status},
-    tui::{
-        config::OverlayConfig,
-        theme::{UiTheme, panel_block_with_theme},
-    },
+    tui::{config::OverlayConfig, theme::UiTheme},
 };
-use ratatui::{
-    Frame,
-    layout::{Constraint, Layout, Rect},
-    style::Style,
-    text::{Line, Span},
-    widgets::Paragraph,
-};
+use ratatui::{Frame, layout::Rect, style::Style};
 
 pub(crate) struct ProfileProps<'a> {
     pub view: &'a ProfileView,
     pub state: &'a ProfileState,
-}
-
-struct Document {
-    width: usize,
-    lines: Vec<Line<'static>>,
-}
-impl Document {
-    // Use the rendered cell width for both scrolling and consent. Dropping
-    // whitespace or abbreviating a URL would change the reviewed value.
-    fn push(&mut self, text: &str, style: Style) {
-        for line in text.split('\n') {
-            let span = Span::raw(line);
-            let mut row = String::new();
-            let mut width = 0;
-            for glyph in span.styled_graphemes(style) {
-                let cells = Span::raw(glyph.symbol).width();
-                if width + cells > self.width {
-                    self.lines
-                        .push(Line::styled(std::mem::take(&mut row), style));
-                    width = 0;
-                }
-                width += cells;
-                row.push_str(glyph.symbol);
-            }
-            self.lines.push(Line::styled(row, style));
-        }
-    }
 }
 
 pub(crate) fn render_profile(
@@ -67,20 +34,7 @@ pub(crate) fn render_profile(
         Page::PublishReview(..) => " Review publication ",
         Page::Stop => " Stop publication ",
     };
-    let area = area.centered(
-        Constraint::Length(config.identity_width),
-        Constraint::Fill(1),
-    );
-    let block = panel_block_with_theme(theme, title, true);
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    let [body, help] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
-    let width = usize::from(body.width);
-    let height = usize::from(body.height);
-    let mut doc = Document {
-        width,
-        lines: Vec::new(),
-    };
+    let mut doc = Document::open(frame, area, title, config, theme);
     let normal = Style::new().fg(theme.text);
     let warning = Style::new().fg(theme.amber);
     let muted = Style::new().fg(theme.muted);
@@ -206,26 +160,15 @@ pub(crate) fn render_profile(
     } else if state.pending.is_some() {
         doc.push("Working… Esc to leave", muted);
     }
-    let max = doc.lines.len().saturating_sub(height);
-    let resized = state
-        .viewport
-        .is_some_and(|last| last.width != width || last.height != height);
-    let auto = if state.notice.is_some() || state.pending.is_some() {
-        max
-    } else {
-        selection.map_or(0, |(start, end)| start.min(end.saturating_sub(height)))
-    };
-    let offset = if resized && state.page.review() {
-        0
-    } else {
-        state.scroll.unwrap_or(auto).min(max)
-    };
-    let enabled = state.pending.is_none()
-        && if state.page.review() {
-            offset == max
-        } else {
-            selection.is_some_and(|(start, end)| start >= offset && end <= offset + height)
-        };
+    let mut view = doc.viewport(
+        state.viewport,
+        state.scroll,
+        state.page.review(),
+        selection,
+        state.notice.is_some() || state.pending.is_some(),
+    );
+    view.enabled &= state.pending.is_none();
+    let Viewport { max, enabled, .. } = view;
     let hint = if state.stopping() {
         "Waiting for confirmation"
     } else if matches!(state.page, Page::UnsafeName) {
@@ -249,22 +192,7 @@ pub(crate) fn render_profile(
     } else {
         "Tab Move  Enter Select  Esc Close"
     };
-    frame.render_widget(
-        Paragraph::new(doc.lines)
-            .scroll((u16::try_from(offset).expect("bounded profile document"), 0)),
-        body,
-    );
-    frame.render_widget(
-        Paragraph::new(hint).style(Style::new().fg(theme.green)),
-        help,
-    );
-    Viewport {
-        width,
-        height,
-        offset,
-        max,
-        enabled,
-    }
+    doc.draw(frame, view, hint, theme)
 }
 
 fn control_label(control: Control, state: &ProfileState, view: &ProfileView) -> String {
@@ -279,14 +207,11 @@ fn control_label(control: Control, state: &ProfileState, view: &ProfileView) -> 
         (Publish, _) => "Publish".into(),
         (Stop, _) => "Stop publication".into(),
         (Save, Page::Name { editor, .. }) => {
-            let mut value = editor.text().to_owned();
-            let cursor = value
-                .char_indices()
-                .nth(editor.cursor())
-                .map_or(value.len(), |(i, _)| i);
-            if state.editing() {
-                value.insert(cursor, '▏');
-            }
+            let value = if state.editing() {
+                editor.with_cursor()
+            } else {
+                editor.text().to_owned()
+            };
             format!("Save name · {value}")
         }
         (SaveAndPublish, _) => "Save and review discovery".into(),
@@ -322,22 +247,6 @@ fn renewal(value: Renewal) -> &'static str {
         Renewal::Due => "Renewal due",
         Renewal::Expired => "Expired",
     }
-}
-
-fn date(seconds: u64) -> String {
-    let Ok(value) = i64::try_from(seconds)
-        .map_err(|_| ())
-        .and_then(|seconds| time::OffsetDateTime::from_unix_timestamp(seconds).map_err(|_| ()))
-    else {
-        return format!("Unix {seconds}");
-    };
-    format!(
-        "{} {:02}:{:02}:{:02} UTC",
-        value.date(),
-        value.hour(),
-        value.minute(),
-        value.second()
-    )
 }
 
 fn status_rows(doc: &mut Document, status: &Status, normal: Style, muted: Style) {

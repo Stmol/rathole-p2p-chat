@@ -16,6 +16,10 @@ use serde::Deserialize;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
+#[derive(Debug, thiserror::Error)]
+#[error("invalid relay event signature or ID")]
+pub(crate) struct InvalidSignature;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Evidence(Arc<Event>);
 
@@ -33,9 +37,7 @@ impl Evidence {
                     })),
             "unrelated event address"
         );
-        event
-            .verify()
-            .context("invalid relay event signature or ID")?;
+        event.verify().context(InvalidSignature)?;
         Ok(Self(Arc::new(event)))
     }
 
@@ -64,6 +66,19 @@ impl Evidence {
         profile(std::slice::from_ref(self), name.as_str(), self.0.created_at)?;
         Ok(())
     }
+}
+
+/// Only fixed, public reasons may cross into the interactive report.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum SelectionFailure {
+    #[error("latest roster lacks matching EOSE")]
+    IncompleteRoster,
+    #[error("latest signed profile lacks matching EOSE")]
+    IncompleteProfile,
+    #[error("conflicting signed events at the same revision")]
+    Conflict,
+    #[error("no signed Rathole roster on selected relays")]
+    Missing,
 }
 
 pub(crate) struct Selection {
@@ -111,7 +126,7 @@ impl Observations {
         let roster = select_roster(&rosters, local, now, &mut barriers).and_then(|winner| {
             ensure!(
                 complete.contains(&winner.event().id),
-                "latest roster lacks matching EOSE"
+                SelectionFailure::IncompleteRoster
             );
             Ok(winner)
         });
@@ -129,7 +144,7 @@ impl Observations {
                 if let Some(last) = profiles.last() {
                     ensure!(
                         complete.contains(&last.0.id),
-                        "latest signed profile lacks matching EOSE"
+                        SelectionFailure::IncompleteProfile
                     );
                 }
                 Ok(result)
@@ -152,7 +167,7 @@ fn latest(events: &[Evidence]) -> Result<Option<&Evidence>> {
         !events
             .iter()
             .any(|e| e.0.created_at == last.0.created_at && e.0.id != last.0.id),
-        "conflicting signed events at the same revision"
+        SelectionFailure::Conflict
     );
     Ok(Some(last))
 }
@@ -194,7 +209,7 @@ fn select_roster(
     barriers: &mut Vec<Evidence>,
 ) -> Result<VerifiedInvitation> {
     let Some(timestamp) = events.iter().map(|e| e.0.created_at).max() else {
-        anyhow::bail!("no signed Rathole roster on selected relays")
+        anyhow::bail!(SelectionFailure::Missing)
     };
     let mut previous = Vec::<(&Evidence, VerifiedInvitation)>::new();
     let mut sorted = events.iter().collect::<Vec<_>>();

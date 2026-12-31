@@ -73,7 +73,11 @@ pub enum Action {
     /// Open the context menu for the current focus/selection.
     OpenContextMenu,
     OpenProfile,
+    AddFriend,
+    FriendDetails,
+    ToggleHint(usize),
     ConfirmReview,
+    ComparedKey,
     /// Close the active overlay.
     CloseOverlay,
     /// Activate the selected menu or modal action.

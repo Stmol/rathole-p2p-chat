@@ -26,6 +26,10 @@ const MAX_SECONDARIES: usize = 64;
 
 pub(crate) mod request;
 
+#[derive(Debug, thiserror::Error)]
+#[error("invitation has expired")]
+pub(crate) struct Expired;
+
 pub(crate) enum Change {
     Renew,
     Approve(request::Request),
@@ -287,7 +291,7 @@ impl VerifiedInvitation {
             self.event.created_at <= now,
             "invitation issued in the future"
         );
-        ensure!(now < self.expires_at, "invitation has expired");
+        ensure!(now < self.expires_at, Expired);
         Ok(())
     }
 

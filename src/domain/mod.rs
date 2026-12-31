@@ -8,6 +8,7 @@
 pub mod account_profile;
 pub mod connection;
 pub mod contact;
+pub mod friend;
 pub mod identity;
 pub mod nostr;
 pub mod profile;

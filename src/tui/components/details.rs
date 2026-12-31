@@ -111,9 +111,33 @@ fn contact_details(props: &DetailsProps<'_>, theme: &UiTheme) -> Text<'static> {
             Style::new().fg(theme.muted),
         )));
     };
+    let mut lines = Vec::new();
+    if let Some(account) = row.account_id {
+        lines.extend([
+            labeled("Friend (d)", row.compact_label(), theme.text, theme.muted),
+            labeled("Verified account", account.npub(), theme.text, theme.muted),
+            labeled("NIP-05", row.address_status(), theme.text, theme.muted),
+        ]);
+    }
     let Some(contact) = row.devices.get(props.device_index) else {
-        return Text::from("No approved devices");
+        lines.push(Line::from("No approved devices"));
+        return Text::from(lines);
     };
+    if row.account_id.is_some() {
+        lines.push(labeled(
+            "Device",
+            row.device_label(props.device_index),
+            theme.text,
+            theme.muted,
+        ));
+    } else {
+        lines.push(labeled(
+            "Peer ID",
+            contact.peer_id.as_str().to_owned(),
+            theme.text,
+            theme.muted,
+        ));
+    }
     let (status, color) = match contact.connection_state {
         ContactConnectionState::Connected => ("Connected", theme.green),
         ContactConnectionState::Connecting => ("Connecting", theme.amber),
@@ -126,13 +150,7 @@ fn contact_details(props: &DetailsProps<'_>, theme: &UiTheme) -> Text<'static> {
     );
     let recovery_lines = recovery_labels(contact, props.transport_mode.active(), theme);
 
-    let mut lines = vec![
-        labeled(
-            "Peer ID",
-            contact.peer_id.as_str().to_owned(),
-            theme.text,
-            theme.muted,
-        ),
+    lines.extend([
         labeled_colored("Connection", status.to_owned(), color, theme.muted),
         labeled("Path", path_label, theme.text, theme.muted),
         // The configured mode is shown next to the observed path so the two are
@@ -145,24 +163,7 @@ fn contact_details(props: &DetailsProps<'_>, theme: &UiTheme) -> Text<'static> {
         ),
         labeled("Address", address_label, theme.text, theme.muted),
         labeled("Connected for", duration_label, theme.text, theme.muted),
-    ];
-    if row.account_id.is_some() {
-        lines.insert(
-            0,
-            labeled(
-                "Device",
-                row.device_label(props.device_index),
-                theme.text,
-                theme.muted,
-            ),
-        );
-    }
-    if let Some(account) = row.account_id {
-        lines.insert(
-            0,
-            labeled("Verified account", account.npub(), theme.text, theme.muted),
-        );
-    }
+    ]);
     lines.extend(recovery_lines);
     Text::from(lines)
 }
@@ -435,7 +436,7 @@ mod tests {
     }
 
     #[test]
-    fn approved_contact_displays_full_account_and_endpoint_in_the_sidebar_width() {
+    fn approved_contact_displays_full_account_and_device_label_without_endpoint() {
         let mut contact = contact(9);
         let account = crate::tui::tests::account_id();
         contact.account_id = Some(account);
@@ -459,8 +460,9 @@ mod tests {
         let compact: String = text.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
         assert!(text.contains("Verified account"));
         assert!(compact.contains(&account.npub()), "{text}");
+        assert!(text.contains("Primary #9"));
         assert!(
-            compact.contains(contact.devices[0].peer_id.as_str()),
+            !compact.contains(contact.devices[0].peer_id.as_str()),
             "{text}"
         );
     }
