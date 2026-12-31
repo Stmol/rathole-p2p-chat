@@ -26,8 +26,8 @@ use crate::{
 };
 
 const VERSION: u8 = 2;
-const MAX_RECORDS: usize = 256;
-const MAX_ACTIVE_DEVICES: usize = 256;
+pub(super) const MAX_RECORDS: usize = 256;
+pub(super) const MAX_ACTIVE_DEVICES: usize = 256;
 const MAX_BYTES: u64 = 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]

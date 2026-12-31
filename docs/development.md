@@ -5,6 +5,11 @@ This guide covers local development, repository validation and the required Open
 ## Requirements
 
 - Stable Rust with `rust-version = 1.91` or newer.
+- A C compiler and archiver for the target platform. Cargo uses the
+  `cc` crate to compile SQLite from the source bundled with
+  `libsqlite3-sys` through the `rusqlite` bundled feature. On macOS,
+  install the Xcode Command Line Tools. The build needs neither a
+  system SQLite development package nor the `sqlite3` command.
 - `just` for the repository shortcuts; the equivalent `cargo` commands remain available.
 - Node.js 22.20.0 or newer for the npm distribution of OpenSpec 2.5.0.
 

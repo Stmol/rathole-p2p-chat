@@ -1,0 +1,195 @@
+//! A store lives in an existing private directory. Only creation reserves a
+//! new filename. SQLite itself never receives create or URI permission.
+
+use std::{fs, path::Path, time::Duration};
+
+use anyhow::{Context, Result, ensure};
+use rusqlite::{Connection, MAIN_DB, OpenFlags, limits::Limit, params};
+
+use super::{LocalIdentity, Role};
+use crate::invitation::MAX_EVENT_BYTES;
+
+const VERSION: i64 = 1;
+const SIDECARS: [&str; 3] = ["-journal", "-wal", "-shm"];
+
+// Compare the same definitions SQLite records in sqlite_schema. WITHOUT
+// ROWID avoids implicit extra index entries in the schema manifest.
+const TABLES: [(&str, &str); 3] = [
+    (
+        "approvals",
+        "CREATE TABLE approvals (
+        account TEXT PRIMARY KEY,
+        event TEXT NOT NULL
+    ) STRICT, WITHOUT ROWID",
+    ),
+    (
+        "grants",
+        "CREATE TABLE grants (
+        peer TEXT PRIMARY KEY,
+        account TEXT REFERENCES approvals(account)
+    ) STRICT, WITHOUT ROWID",
+    ),
+    (
+        "local",
+        "CREATE TABLE local (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        account TEXT NOT NULL,
+        peer TEXT NOT NULL,
+        role TEXT NOT NULL CHECK (role IN ('owner', 'pending', 'linked')),
+        proof TEXT CHECK (role = 'owner' OR proof IS NOT NULL)
+    ) STRICT, WITHOUT ROWID",
+    ),
+];
+
+pub(super) fn install(db: &Connection, local: &LocalIdentity) -> Result<()> {
+    for (_, definition) in TABLES {
+        db.execute(definition, [])?;
+    }
+    let (role, proof) = match &local.role {
+        Role::Owner(proof) => ("owner", proof.as_deref()),
+        Role::Pending(request) => ("pending", Some(request.as_str())),
+        Role::Linked(roster) => ("linked", Some(roster.as_str())),
+    };
+    db.execute(
+        "INSERT INTO local (id, account, peer, role, proof) VALUES (1, ?1, ?2, ?3, ?4)",
+        params![local.account.npub(), local.peer.as_str(), role, proof],
+    )?;
+    db.pragma_update(None, "user_version", VERSION)?;
+    Ok(())
+}
+
+pub(super) fn verify(db: &Connection) -> Result<()> {
+    let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    ensure!(
+        version == VERSION,
+        "unsupported SQLite schema version {version}"
+    );
+    let mut statement =
+        db.prepare("SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY name")?;
+    let mut rows = statement.query([])?;
+    for (name, definition) in TABLES {
+        let row = rows.next()?.context("incomplete SQLite schema")?;
+        ensure!(
+            row.get_ref(0)?.as_str()? == "table"
+                && row.get_ref(1)?.as_str()? == name
+                && row.get_ref(2)?.as_str()? == name
+                && row.get_ref(3)?.as_str()? == definition,
+            "unexpected SQLite schema at table {name}"
+        );
+    }
+    ensure!(
+        rows.next()?.is_none(),
+        "unexpected extra SQLite schema object"
+    );
+    ensure!(
+        db.query_row("PRAGMA integrity_check(1)", [], |row| row
+            .get::<_, String>(0))?
+            == "ok",
+        "SQLite integrity check failed"
+    );
+    ensure!(
+        !db.prepare("PRAGMA foreign_key_check")?.exists([])?,
+        "SQLite foreign key violation"
+    );
+    Ok(())
+}
+
+pub(super) enum Access {
+    Create,
+    Existing,
+}
+
+fn private_file(path: &Path, metadata: &fs::Metadata) -> Result<()> {
+    ensure!(metadata.is_file(), "expected a regular file at {path:?}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        ensure!(
+            metadata.nlink() == 1 && metadata.mode() & 0o077 == 0,
+            "expected a private, unshared SQLite file at {path:?}"
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn connect(path: &Path, access: Access) -> Result<Connection> {
+    let directory = path.parent().context("missing SQLite directory")?;
+    let name = path.file_name().context("missing SQLite file name")?;
+    let bytes = name.as_encoded_bytes();
+    ensure!(
+        !SIDECARS
+            .iter()
+            .any(|suffix| bytes[bytes.len().saturating_sub(suffix.len())..]
+                .eq_ignore_ascii_case(suffix.as_bytes())),
+        "reserved SQLite sidecar filename at {path:?}"
+    );
+    ensure!(
+        !name.as_encoded_bytes().starts_with(b"file:") && name != ":memory:",
+        "expected a filesystem SQLite database"
+    );
+    let metadata = directory.symlink_metadata()?;
+    ensure!(
+        metadata.is_dir(),
+        "expected a real directory at {directory:?}"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        ensure!(
+            metadata.mode() & 0o077 == 0,
+            "expected private SQLite directory at {directory:?}"
+        );
+    }
+    // System temporary directories can have symlinked ancestors on macOS.
+    let path = directory.canonicalize()?.join(name);
+    for suffix in SIDECARS {
+        let mut sidecar = path.as_os_str().to_owned();
+        sidecar.push(suffix);
+        match fs::symlink_metadata(&sidecar) {
+            Ok(metadata) if matches!(access, Access::Existing) && suffix == "-journal" => {
+                private_file(Path::new(&sidecar), &metadata)?
+            }
+            Ok(_) => anyhow::bail!("unexpected SQLite sidecar {sidecar:?}"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| format!("could not inspect {sidecar:?}"));
+            }
+        }
+    }
+    if matches!(access, Access::Create) {
+        let mut options = fs::File::options();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options.write(true).create_new(true).open(&path)?;
+    }
+    private_file(&path, &path.symlink_metadata()?)?;
+    let db = Connection::open_with_flags(
+        &path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    db.busy_timeout(Duration::ZERO)?;
+    // SQLite can silently fall back to read-only when READ_WRITE fails.
+    ensure!(
+        !db.is_readonly(MAIN_DB)?,
+        "SQLite database is read-only at {path:?}"
+    );
+    // Bound SQLite's own row and string allocations, allowing space for
+    // columns alongside the signed document and SQLite record headers.
+    db.set_limit(
+        Limit::SQLITE_LIMIT_LENGTH,
+        i32::try_from(MAX_EVENT_BYTES * 2)?,
+    )?;
+    db.execute_batch(
+        "PRAGMA trusted_schema = OFF; PRAGMA foreign_keys = ON; PRAGMA synchronous = EXTRA;",
+    )?;
+    ensure!(
+        db.query_row("PRAGMA foreign_keys", [], |row| row.get::<_, i64>(0))? == 1
+            && db.query_row("PRAGMA synchronous", [], |row| row.get::<_, i64>(0))? == 3
+            && db.query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0))? == "delete",
+        "SQLite requires enforced foreign keys, EXTRA synchronization and DELETE journal mode"
+    );
+    Ok(db)
+}

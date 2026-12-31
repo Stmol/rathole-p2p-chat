@@ -52,10 +52,15 @@ impl Request {
     }
 
     pub(super) fn for_owner(self, owner: AccountId) -> Result<Device> {
+        self.verify_owner(owner)?;
+        Ok(self.device)
+    }
+
+    pub(crate) fn verify_owner(&self, owner: AccountId) -> Result<()> {
         ensure!(
             self.owner == owner,
             "device request signed for another account"
         );
-        Ok(self.device)
+        Ok(())
     }
 }

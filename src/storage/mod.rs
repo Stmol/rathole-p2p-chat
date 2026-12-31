@@ -18,6 +18,7 @@ pub mod file;
 pub(crate) mod friends;
 pub mod keyring;
 pub(crate) mod settings;
+pub mod sqlite;
 
 pub use contacts_toml::{ContactRepository, TomlContactRepository};
 pub use file::FileDeviceKeyStore;
