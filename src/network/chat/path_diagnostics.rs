@@ -145,8 +145,8 @@ pub(super) fn path_counters(path: &Path<'_>) -> SelectedPathCounters {
 
 /// Reads the currently selected path from an Iroh connection snapshot.
 ///
-/// When no path is selected, returns [`SelectedPath::unknown`]. Relay URLs and
-/// IP socket addresses are preserved via [`TransportAddr`]'s display form.
+/// When no path is selected, returns [`SelectedPath::unknown`]. Relay
+/// diagnostics contain only the origin, never an operator's route.
 pub(super) fn selected_path_from_connection(connection: &Connection) -> SelectedPath {
     match connection.paths().iter().find(|path| path.is_selected()) {
         Some(path) => selected_path_from_transport_addr(path.remote_addr()),
@@ -163,9 +163,10 @@ pub(super) fn selected_path_from_transport_addr(addr: &TransportAddr) -> Selecte
         TransportAddr::Ip(_) => {
             SelectedPath::new(SelectedPathKind::DirectIp, Some(addr.to_string()))
         }
-        TransportAddr::Relay(_) => {
-            SelectedPath::new(SelectedPathKind::Relay, Some(addr.to_string()))
-        }
+        TransportAddr::Relay(url) => SelectedPath::new(
+            SelectedPathKind::Relay,
+            Some(format!("relay:{}", url.origin().ascii_serialization())),
+        ),
         TransportAddr::Custom(_) => {
             SelectedPath::new(SelectedPathKind::Custom, Some(addr.to_string()))
         }
@@ -194,12 +195,13 @@ mod tests {
 
     #[test]
     fn converts_relay_transport_addr_to_relay() {
-        let url: RelayUrl = "https://relay.example.test.".parse().expect("relay url");
+        let url: RelayUrl = "https://relay.example.test./private/route"
+            .parse()
+            .expect("relay url");
         let addr = TransportAddr::Relay(url);
         let path = selected_path_from_transport_addr(&addr);
         assert_eq!(path.kind, SelectedPathKind::Relay);
         let remote = path.remote_address.expect("relay address");
-        assert!(remote.starts_with("relay:"));
-        assert!(remote.contains("relay.example.test"));
+        assert_eq!(remote, "relay:https://relay.example.test.");
     }
 }

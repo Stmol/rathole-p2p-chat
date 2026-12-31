@@ -23,6 +23,7 @@ pub(super) enum RenderedFrame {
     Resize,
     Profile(super::components::form::Viewport),
     Friend(super::components::form::Viewport),
+    Settings(super::components::form::Viewport),
     Interactive { scroll: Option<u16> },
 }
 
@@ -33,6 +34,10 @@ impl RenderedFrame {
     ) -> Option<super::components::props::InputContext> {
         match self {
             Self::Resize => None,
+            Self::Settings(viewport) => {
+                app.settings_rendered(viewport);
+                Some(app.input_context())
+            }
             Self::Friend(viewport) => {
                 app.friend_rendered(viewport);
                 Some(app.input_context())
@@ -70,6 +75,15 @@ pub(super) fn render(frame: &mut Frame, app: &TuiApp) -> RenderedFrame {
             frame.area(),
         );
         return RenderedFrame::Resize;
+    }
+    if let Some(props) = app.settings_props() {
+        return RenderedFrame::Settings(super::components::settings::render_settings(
+            frame,
+            frame.area(),
+            props,
+            &config.overlay,
+            &config.theme,
+        ));
     }
     if let Some(props) = app.friend_props() {
         return RenderedFrame::Friend(super::components::friend::render_friend(
@@ -352,11 +366,15 @@ mod tests {
             send(40, key(KeyCode::Char(ch)));
         }
         assert_eq!(send(39, key(KeyCode::Enter)), (Action::Noop, None));
+        assert!(send(40, key(KeyCode::Enter)).1.is_none());
+        send(40, key(KeyCode::PageDown));
+        assert_eq!(send(39, key(KeyCode::Char('y'))), (Action::Noop, None));
         assert!(matches!(
-            send(40, key(KeyCode::Enter)).1,
-            Some(UiEffect::SetTransportMode(
-                crate::network::chat::IrohPathMode::DirectOnly
-            ))
+            send(40, key(KeyCode::Char('y'))).1,
+            Some(UiEffect::SetTransportMode {
+                mode: crate::network::chat::IrohPathMode::DirectOnly,
+                ..
+            })
         ));
         assert_eq!(send(39, key(KeyCode::Char('q'))).0, Action::Quit);
     }

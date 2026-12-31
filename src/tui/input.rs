@@ -63,6 +63,7 @@ fn action_for_key(context: InputContext, key: KeyEvent) -> Action {
         KeyCode::Char('1') => return Action::SelectSidebarTab(SidebarTab::Contacts),
         KeyCode::Char('2') => return Action::SelectSidebarTab(SidebarTab::Relays),
         KeyCode::Char('p') => return Action::OpenProfile,
+        KeyCode::Char('n') => return Action::OpenNostr,
         KeyCode::Char('f') => return Action::AddFriend,
         KeyCode::Char('d') => return Action::FriendDetails,
         _ => {}
@@ -73,6 +74,10 @@ fn action_for_key(context: InputContext, key: KeyEvent) -> Action {
 /// Maps navigation and activation keys while a non-text overlay is open.
 fn overlay_action(key: KeyEvent) -> Action {
     match key.code {
+        KeyCode::Char('a') if key.modifiers == KeyModifiers::NONE => Action::AddRelay,
+        KeyCode::Char('s') if key.modifiers == KeyModifiers::NONE => Action::ToggleSearch,
+        KeyCode::Char('p') if key.modifiers == KeyModifiers::NONE => Action::TogglePublish,
+        KeyCode::Char('r') if key.modifiers == KeyModifiers::NONE => Action::RemoveRelay,
         KeyCode::Char('y') if key.modifiers == KeyModifiers::NONE => Action::ConfirmReview,
         KeyCode::Char('v') if key.modifiers == KeyModifiers::NONE => Action::ComparedKey,
         KeyCode::Char('f') if key.modifiers == KeyModifiers::NONE => Action::AddFriend,

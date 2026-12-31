@@ -29,6 +29,26 @@ const LOG_FILE_ENV: &str = "RATHOLE_LOG_FILE";
 
 static GLOBAL_LOGGER: OnceLock<Arc<Logger>> = OnceLock::new();
 
+/// Opaque dependency messages may include a URL inside Debug output, even
+/// when the application never logged that URL directly. Keep only the first
+/// origin. No other substring in a URL-bearing field is trusted.
+pub(crate) fn safe_diagnostic(value: String) -> String {
+    let Some((prefix, _)) = value.split_once("://") else {
+        return value;
+    };
+    let scheme = prefix
+        .rsplit(|ch: char| !ch.is_ascii_alphabetic())
+        .next()
+        .expect("split yields the final segment");
+    let start = prefix.len() - scheme.len();
+    match url::Url::parse(&value[start..]) {
+        Ok(url) if matches!(url.scheme(), "http" | "https" | "ws" | "wss") => {
+            format!("relay:{}", url.origin().ascii_serialization())
+        }
+        _ => "[URL redacted]".to_owned(),
+    }
+}
+
 #[derive(Default, Serialize)]
 pub(crate) struct LogFields {
     /// Remote or related peer identifier, when the event has one.
@@ -144,19 +164,20 @@ impl LogFields {
 
     /// Adds a reason label to the event.
     pub(crate) fn reason(mut self, reason: impl Into<String>) -> Self {
-        self.reason = Some(reason.into());
+        self.reason = Some(safe_diagnostic(reason.into()));
         self
     }
 
     /// Adds a displayable error without retaining the error object itself.
     pub(crate) fn error(mut self, error: impl Display) -> Self {
-        self.error = Some(error.to_string());
+        self.error = Some(safe_diagnostic(error.to_string()));
         self
     }
 
     /// Adds an event-specific string field to the flattened detail map.
     pub(crate) fn detail(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
-        self.details.insert(key.into(), value.into());
+        self.details
+            .insert(key.into(), safe_diagnostic(value.into()));
         self
     }
 }
@@ -388,10 +409,14 @@ mod tests {
                 .peer_str("remote-peer")
                 .message(&message_id)
                 .status("timed_out")
+                .error("relay https://relay.test/route-marker failed")
+                .detail("path_remote", "relay:https://relay.test/route-marker")
                 .reason("deadline"),
         );
 
         let contents = fs::read_to_string(path).unwrap();
+        assert!(contents.contains("https://relay.test"));
+        assert!(!contents.contains("route-marker"));
         let records = contents
             .lines()
             .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())

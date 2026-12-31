@@ -12,6 +12,25 @@ use super::relay::RelaySource;
 
 pub const MAX_RELAYS: usize = 8;
 
+#[derive(Clone, Eq, PartialEq)]
+pub(crate) enum NostrEdit {
+    Add(String),
+    Search { index: usize, enabled: bool },
+    Publish { index: usize, enabled: bool },
+    Remove { index: usize },
+}
+
+impl fmt::Debug for NostrEdit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Add(_) => "NostrEdit::Add(..)",
+            Self::Search { .. } => "NostrEdit::Search(..)",
+            Self::Publish { .. } => "NostrEdit::Publish(..)",
+            Self::Remove { .. } => "NostrEdit::Remove(..)",
+        })
+    }
+}
+
 #[derive(Clone, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub struct Relay {
     url: Url,
@@ -221,9 +240,15 @@ impl NostrPolicy {
     }
 
     pub fn can_publish(&self, relay: &Relay) -> bool {
+        self.publication_relays()
+            .any(|candidate| candidate == relay)
+    }
+
+    pub(crate) fn publication_relays(&self) -> impl Iterator<Item = &Relay> {
         self.rows
             .iter()
-            .any(|row| row.publish && &row.relay == relay)
+            .filter(|row| row.publish)
+            .map(NostrRow::relay)
     }
 }
 

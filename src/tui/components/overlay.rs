@@ -49,12 +49,12 @@ pub(crate) enum MenuAction {
     RemoveContact(ContactId),
     /// Applies a transport mode by rebuilding the endpoint.
     SetTransportMode(IrohPathMode),
-    /// Enables or disables one configured relay, addressed by its URL.
-    ToggleRelay(String),
+    Nostr,
+    ToggleRelay(usize),
     /// Opens the relay URL input modal.
     AddRelay,
     /// Removes a user-configured relay.
-    RemoveRelay(String),
+    RemoveRelay(usize),
     /// Clears the in-memory transcript for one contact.
     ClearChat(ContactId),
 }
@@ -62,6 +62,7 @@ pub(crate) enum MenuAction {
 /// Context-menu entries and the highlighted entry.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ContextMenu {
+    pub revision: crate::domain::relay::SettingsRevision,
     /// `(action, label, enabled)` entries in render order.
     pub actions: Vec<(MenuAction, &'static str, bool)>,
     /// Index of the highlighted entry.
@@ -76,13 +77,6 @@ pub(crate) enum Overlay {
     /// Add-contact editor with an optional inline parse error.
     AddContact {
         /// Unicode-safe endpoint-ID editor.
-        editor: TextEditor,
-        /// Validation message shown below the draft.
-        error: Option<String>,
-    },
-    /// Relay URL entry, mirroring [`Overlay::AddContact`].
-    AddRelay {
-        /// Relay URL editor, validated before the change is applied.
         editor: TextEditor,
         /// Validation message shown below the draft.
         error: Option<String>,
@@ -109,6 +103,7 @@ impl Overlay {
             matches!(
                 action,
                 MenuAction::SetTransportMode(_)
+                    | MenuAction::Nostr
                     | MenuAction::AddRelay
                     | MenuAction::ToggleRelay(_)
                     | MenuAction::RemoveRelay(_)
@@ -117,7 +112,6 @@ impl Overlay {
         match self {
             Self::Context(menu) => menu.actions.iter().any(|(action, _, _)| edits(action)),
             Self::Confirm { action, .. } => edits(action),
-            Self::AddRelay { .. } => true,
             Self::Identity { .. } | Self::AddContact { .. } => false,
         }
     }
@@ -143,19 +137,6 @@ pub fn render_overlay(
             TextEntryModal {
                 title: " Add contact ",
                 hint: "Paste Iroh EndpointId",
-                action_hint: "Enter Add   Esc Cancel",
-            },
-            editor,
-            error.as_deref(),
-            config,
-            theme,
-        ),
-        Some(Overlay::AddRelay { editor, error }) => render_text_entry(
-            frame,
-            area,
-            TextEntryModal {
-                title: " Add relay ",
-                hint: "Paste relay URL (https://…)",
                 action_hint: "Enter Add   Esc Cancel",
             },
             editor,
@@ -220,7 +201,7 @@ fn render_context(
     let title = match props.focus {
         Panel::List | Panel::Details => match props.sidebar_tab {
             SidebarTab::Contacts => "Contact actions",
-            SidebarTab::Relays => "Relays",
+            SidebarTab::Relays => "Iroh chat",
         },
         Panel::Chat => "Chat actions",
     };
@@ -258,6 +239,7 @@ fn render_context(
                     | MenuAction::AddFriend
                     | MenuAction::FriendDetails
                     | MenuAction::AddContact
+                    | MenuAction::Nostr
                     | MenuAction::AddRelay
                     | MenuAction::InspectDevice(_)
                     | MenuAction::CopyDevice(_)
@@ -508,7 +490,7 @@ fn render_confirm(
         MenuAction::ClearChat(_) => "Clear this chat?",
         MenuAction::ToggleRelay(_) | MenuAction::SetTransportMode(_) => "Apply this change?",
         MenuAction::Reconnect(_) => "Reconnect now?",
-        MenuAction::AddRelay => "Add this relay?",
+        MenuAction::Nostr | MenuAction::AddRelay => "Add this relay?",
         MenuAction::CopyOwnId
         | MenuAction::ShowIdentity
         | MenuAction::Profile
@@ -620,6 +602,7 @@ mod tests {
         ] {
             for (width, height) in [(120, 30), (40, 12), (32, 10)] {
                 let overlay = Overlay::Context(ContextMenu {
+                    revision: Default::default(),
                     actions: vec![
                         (
                             MenuAction::SetTransportMode(IrohPathMode::Auto),
@@ -637,16 +620,8 @@ mod tests {
                             true,
                         ),
                         (MenuAction::AddRelay, "Add relay", true),
-                        (
-                            MenuAction::ToggleRelay(String::new()),
-                            "Disable relay",
-                            true,
-                        ),
-                        (
-                            MenuAction::RemoveRelay(String::new()),
-                            "Remove relay",
-                            false,
-                        ),
+                        (MenuAction::ToggleRelay(0), "Disable relay", true),
+                        (MenuAction::RemoveRelay(0), "Remove relay", false),
                     ],
                     selected: 2,
                 });
@@ -720,6 +695,7 @@ mod tests {
     #[test]
     fn context_menu_keeps_lan_discovery_and_current_mode_visible() {
         let overlay = Overlay::Context(ContextMenu {
+            revision: Default::default(),
             actions: vec![(
                 MenuAction::SetTransportMode(IrohPathMode::DirectOnly),
                 transport_menu_label(IrohPathMode::DirectOnly),

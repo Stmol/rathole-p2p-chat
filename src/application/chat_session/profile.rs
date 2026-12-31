@@ -13,8 +13,8 @@ use crate::{
     },
     domain::{
         account_profile::{
-            ProfileIntent, ProfileRole, ProfileUpdate, ProfileView, PublishId, Renewal, ShareId,
-            Status,
+            ProfileIntent, ProfileRole, ProfileUpdate, ProfileView, PublishId, Renewal,
+            SETTINGS_PAUSE, ShareId, Status,
         },
         nostr::{NostrPolicy, RelayHint},
     },
@@ -29,6 +29,14 @@ use tokio::{
     time::{Instant, sleep_until},
 };
 
+pub(super) fn hints(policy: &NostrPolicy) -> Vec<RelayHint> {
+    policy
+        .rows()
+        .iter()
+        .filter_map(|row| RelayHint::parse(row.relay().as_str()).ok())
+        .collect()
+}
+
 impl ContactBook {
     pub(in crate::application) fn profile_view(&self, policy: &NostrPolicy) -> Result<ProfileView> {
         let snapshot = self.current()?;
@@ -41,18 +49,14 @@ impl ContactBook {
             account: snapshot.local.account(),
             name: snapshot.display_name.clone(),
             role,
-            hints: policy
-                .rows()
-                .iter()
-                .filter_map(|row| RelayHint::parse(row.relay().as_str()).ok())
-                .collect(),
+            hints: hints(policy),
             targets: policy
-                .rows()
-                .iter()
-                .filter(|row| row.publish && role == ProfileRole::Primary)
-                .map(|row| row.relay().clone())
+                .publication_relays()
+                .filter(|_| role == ProfileRole::Primary)
+                .cloned()
                 .collect(),
             publication: self.status_at(Timestamp::now())?,
+            publication_pause: None,
         })
     }
 }
@@ -70,11 +74,22 @@ pub(super) enum Event {
 
 type ProfileCheck = Pin<Box<dyn Future<Output = Event> + Send + Sync>>;
 
+const RESERVATION_FAILED: &str =
+    "Could not reserve publication. Paused until restart. Check settings and storage.";
+const SETTINGS_CHANGED: &str = "Settings changed. Review destinations again.";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Check {
+    Share(ShareId),
+    Publish(PublishId),
+}
+
 pub(super) struct ProfileSession {
     preview: Option<Preview>,
-    checking: Option<ProfileCheck>,
+    checking: Option<(Check, ProfileCheck)>,
     sending: JoinSet<Result<Receipt>>,
     wake: Option<Instant>,
+    publication_pause: Option<&'static str>,
     #[cfg(not(test))]
     clipboard: Option<arboard::Clipboard>,
     #[cfg(test)]
@@ -90,6 +105,7 @@ impl ProfileSession {
             checking: None,
             sending: JoinSet::new(),
             wake: resume.then(Instant::now),
+            publication_pause: None,
             clipboard: Default::default(),
             #[cfg(test)]
             fail_copy: false,
@@ -118,9 +134,10 @@ impl ProfileSession {
 
     fn check_owner(&mut self, book: &ContactBook, id: PublishId, request: OwnerRequest) {
         let check = request.check(book);
-        self.checking = Some(Box::pin(async move {
-            Event::Owner(id, check.await.map(Box::new))
-        }));
+        self.checking = Some((
+            Check::Publish(id),
+            Box::pin(async move { Event::Owner(id, check.await.map(Box::new)) }),
+        ));
     }
 
     pub(super) async fn next(&mut self) -> Event {
@@ -133,7 +150,7 @@ impl ProfileSession {
             } => Event::Wake,
             event = async {
                 match &mut self.checking {
-                    Some(check) => check.await,
+                    Some((_, check)) => check.await,
                     None => pending().await,
                 }
             } => event,
@@ -150,6 +167,9 @@ impl ProfileSession {
     /// renewal and expiry can wake a round while any sockets are active.
     fn schedule(&mut self, status: Option<&Status>, now: Timestamp) {
         self.wake = status.and_then(|status| {
+            if self.publication_pause.is_some() {
+                return None;
+            }
             let boundary = match status.renewal {
                 Renewal::Current => status.expires_at - RENEWAL_WINDOW,
                 Renewal::Due => status.expires_at,
@@ -167,11 +187,49 @@ impl ProfileSession {
 }
 
 impl<R: ContactRepository> SessionRuntime<R> {
-    fn refresh_profile(&mut self) -> Result<()> {
-        let view = self
+    pub(super) fn invalidate_profile(&mut self, hints: bool, publish: bool) {
+        self.cancel_review(hints, publish, SETTINGS_CHANGED);
+    }
+
+    fn cancel_review(&mut self, hints: bool, publish: bool, reason: &'static str) {
+        let current = self
+            .profile
+            .checking
+            .as_ref()
+            .map(|(check, _)| *check)
+            .or_else(|| {
+                self.profile.preview.as_ref().map(|preview| match preview {
+                    Preview::Share(id, _) => Check::Share(*id),
+                    Preview::Publication(id, _) => Check::Publish(*id),
+                })
+            });
+        let id = match current {
+            Some(Check::Share(id)) if hints => id.0,
+            Some(Check::Publish(id)) if publish => id.0,
+            _ => return,
+        };
+        self.profile.checking = None;
+        self.profile.preview = None;
+        self.emit(UiCommand::Profile(ProfileUpdate::Failed(id, reason)));
+    }
+
+    pub(super) fn pause_profile(&mut self) {
+        self.invalidate_profile(true, true);
+        self.profile.publication_pause = Some(SETTINGS_PAUSE);
+        self.profile.wake = None;
+        if !self.profile.sending.is_empty() {
+            self.repository.book().cancel_publications();
+        }
+    }
+
+    pub(super) fn refresh_profile(&mut self) -> Result<()> {
+        let mut view = self
             .repository
             .book()
             .profile_view(self.settings.settings().nostr())?;
+        if view.role == ProfileRole::Primary {
+            view.publication_pause = self.profile.publication_pause;
+        }
         self.profile
             .schedule(view.publication.as_ref(), Timestamp::now());
         self.emit(UiCommand::Profile(ProfileUpdate::Snapshot(view)));
@@ -179,13 +237,17 @@ impl<R: ContactRepository> SessionRuntime<R> {
     }
 
     pub(super) fn handle_profile_event(&mut self, event: Event) -> Result<()> {
+        if !self.settings_available() {
+            return Ok(());
+        }
         match event {
             Event::Owner(id, result) => {
+                if !matches!(&self.profile.checking, Some((Check::Publish(current), _)) if *current == id)
+                {
+                    return Ok(());
+                }
                 self.profile.checking = None;
-                let result = result.and_then(|checked| {
-                    self.settings.verify_current()?;
-                    checked.commit(self.repository.book())
-                });
+                let result = result.and_then(|checked| checked.commit(self.repository.book()));
                 self.refresh_profile()?;
                 let update = match result {
                     Ok(Some(review)) => {
@@ -203,9 +265,13 @@ impl<R: ContactRepository> SessionRuntime<R> {
                 return Ok(());
             }
             Event::Checked(id, result) => {
+                if !matches!(&self.profile.checking, Some((Check::Share(current), _)) if *current == id)
+                {
+                    return Ok(());
+                }
                 self.profile.checking = None;
                 let update = match result {
-                    Ok(preview) if self.settings.verify_current().is_ok() => {
+                    Ok(preview) => {
                         let public = preview.profile().clone();
                         self.profile.preview = Some(Preview::Share(id, preview));
                         ProfileUpdate::ShareReady(id, public)
@@ -229,7 +295,7 @@ impl<R: ContactRepository> SessionRuntime<R> {
                 }
             }
             Event::Wake => {
-                if self.profile.sending.is_empty() {
+                if self.profile.publication_pause.is_none() && self.profile.sending.is_empty() {
                     match self.repository.book().reserve_publication() {
                         Ok(items) => {
                             for item in items {
@@ -237,9 +303,10 @@ impl<R: ContactRepository> SessionRuntime<R> {
                             }
                         }
                         Err(_) => {
+                            self.profile.publication_pause = Some(RESERVATION_FAILED);
+                            self.cancel_review(false, true, RESERVATION_FAILED);
                             self.refresh_profile()?;
-                            self.profile.wake = None;
-                            self.emit(UiCommand::ShowStatus("Publication paused. Verify settings and storage before restarting.".into()));
+                            self.emit(UiCommand::ShowStatus(RESERVATION_FAILED.into()));
                             return Ok(());
                         }
                     }
@@ -252,19 +319,31 @@ impl<R: ContactRepository> SessionRuntime<R> {
     pub(super) fn handle_profile(&mut self, intent: ProfileIntent) -> Result<()> {
         use ProfileIntent::*;
         use ProfileUpdate as Update;
+        if matches!(
+            intent,
+            ReviewShare(..) | ConfirmShare(..) | ReviewPublication(..) | ConfirmPublication(..)
+        ) && !self.settings_available()
+        {
+            self.emit(UiCommand::Profile(Update::Failed(
+                intent.request_id().expect("settings-dependent request"),
+                "Settings unavailable. Restart before reviewing again.",
+            )));
+            return Ok(());
+        }
         self.profile.checking = None;
         let prior = self.profile.preview.take();
         let Some(request) = intent.request_id() else {
             return Ok(());
         };
+        if matches!(intent, ReviewPublication(..) | ConfirmPublication(..))
+            && let Some(reason) = self.profile.publication_pause
+        {
+            self.emit(UiCommand::Profile(Update::Failed(request, reason)));
+            return Ok(());
+        }
         let settings = &self.settings;
         let book = self.repository.book();
         let view = book.profile_view(settings.settings().nostr())?;
-        let unchanged = || {
-            settings
-                .verify_current()
-                .map_err(|_| "Settings changed. Restart before reviewing again.")
-        };
         let primary = || {
             if view.role == ProfileRole::Primary {
                 Ok(())
@@ -287,21 +366,22 @@ impl<R: ContactRepository> SessionRuntime<R> {
                     Update::Copied(id)
                 }
                 ReviewShare(id, hints) => {
-                    unchanged()?;
                     if hints.is_empty() || !hints.iter().all(|hint| view.hints.contains(hint)) {
                         return Err("Select configured public hints.");
                     }
-                    self.profile.checking = Some(Box::pin(async move {
-                        #[cfg(not(test))]
-                        let check = SharePreview::prepare(view.account, &hints);
-                        #[cfg(test)]
-                        let check = SharePreview::fixture(view.account, &hints);
-                        Event::Checked(id, check.await)
-                    }));
+                    self.profile.checking = Some((
+                        Check::Share(id),
+                        Box::pin(async move {
+                            #[cfg(not(test))]
+                            let check = SharePreview::prepare(view.account, &hints);
+                            #[cfg(test)]
+                            let check = SharePreview::fixture(view.account, &hints);
+                            Event::Checked(id, check.await)
+                        }),
+                    ));
                     return Ok(None);
                 }
                 ConfirmShare(id, hints) => {
-                    unchanged()?;
                     let Some(Preview::Share(current, review)) = prior else {
                         return Err("Review the selected hints again.");
                     };
@@ -318,7 +398,6 @@ impl<R: ContactRepository> SessionRuntime<R> {
                 }
                 ReviewPublication(id, relays, retry) => {
                     primary()?;
-                    unchanged()?;
                     if relays.is_empty() || relays.iter().any(|relay| !view.targets.contains(relay))
                     {
                         return Err("Select eligible publication destinations.");
@@ -329,7 +408,6 @@ impl<R: ContactRepository> SessionRuntime<R> {
                 }
                 ConfirmPublication(id, relays, retry) => {
                     primary()?;
-                    unchanged()?;
                     let Some(Preview::Publication(current, review)) = prior else {
                         return Err("Review publication again.");
                     };

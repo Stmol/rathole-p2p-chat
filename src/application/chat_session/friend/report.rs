@@ -97,6 +97,9 @@ impl<R: ContactRepository> SessionRuntime<R> {
         &mut self,
         (id, result): (FriendId, Result<Completion>),
     ) -> Result<()> {
+        if !self.settings_available() {
+            return Ok(());
+        }
         let Some(Phase::Running(_, refresh)) = self.friend.take(id) else {
             return Ok(());
         };

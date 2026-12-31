@@ -52,6 +52,11 @@ pub use transport::relay_urls_from_servers;
 /// Relay configuration is public. Validate before conversion because Iroh
 /// can trace the URL while adding a trailing slash to the path.
 pub(crate) fn parse_public_relay_url(input: &str) -> Result<iroh::RelayUrl, String> {
+    validate_relay_url(input).map(iroh::RelayUrl::from)
+}
+
+/// Draft validation must not invoke transport tracing.
+pub(crate) fn validate_relay_url(input: &str) -> Result<url::Url, String> {
     if input
         .chars()
         .any(|ch| ch.is_control() || ch.is_whitespace())
@@ -74,7 +79,7 @@ pub(crate) fn parse_public_relay_url(input: &str) -> Result<iroh::RelayUrl, Stri
     if authority.contains('@') || url.query().is_some() || url.fragment().is_some() {
         return Err("public relay URLs cannot contain credentials, a query or a fragment".into());
     }
-    Ok(iroh::RelayUrl::from(url))
+    Ok(url)
 }
 
 /// ALPN identifier for the v1 chat protocol.

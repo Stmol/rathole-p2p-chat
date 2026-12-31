@@ -68,16 +68,20 @@ impl<R: ContactRepository> SessionRuntime<R> {
     fn refuse(&self, id: FriendId, reason: &str) {
         self.notify_friend(FriendUpdate::Failed(id, reason.into(), vec![]));
     }
-    pub(super) fn invalidate_friend(&mut self) {
+    pub(super) fn invalidate_friend(&mut self, reason: &str) {
         if let Some((id, _)) = self.friend.active.take() {
             self.repository.book().cancel_lookup();
-            self.refuse(id, "Contacts changed. Search again");
+            self.refuse(id, reason);
         }
     }
 
     pub(super) async fn handle_friend(&mut self, intent: FriendIntent) -> Result<()> {
         use FriendIntent::*;
         let id = intent.id();
+        if !matches!(intent, Cancel(_) | Copy(..) | Rename(..)) && !self.settings_available() {
+            self.refuse(id, "Settings unavailable. Search paused until restart");
+            return Ok(());
+        }
         match intent {
             Cancel(_) => {
                 if self.friend.take(id).is_some() {
@@ -99,7 +103,7 @@ impl<R: ContactRepository> SessionRuntime<R> {
             return Ok(());
         }
         self.friend.latest = Some(id);
-        self.invalidate_friend();
+        self.invalidate_friend("Request replaced. Search again");
         match intent {
             Preview(_, input) => {
                 let result = self.repository.book().preview_search(input.as_str());
@@ -208,7 +212,10 @@ impl<R: ContactRepository> SessionRuntime<R> {
             }
         }
         if search.destinations().is_empty() {
-            self.refuse(id, "No search relays selected");
+            self.refuse(
+                id,
+                "No search relays selected. Enable search in Relays > Nostr.",
+            );
             return;
         }
         let refresh = search.recheck().map(|(contact, name)| {

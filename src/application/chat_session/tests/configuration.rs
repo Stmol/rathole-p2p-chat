@@ -82,14 +82,19 @@ async fn temporary_mode_can_repair_legacy_but_cannot_break_saved_auto() {
     .await;
     let url = "https://x.example.org".to_owned();
     pair.alice
-        .edit_settings(Edit::Add(url.clone()))
+        .handle_effect(initial_iroh(IrohEdit::Add(url.clone())))
         .await
         .unwrap();
-    let UiCommand::RelaysReplaced(rows) = pair.commands.try_recv().unwrap() else {
+    let UiCommand::SettingsApplied {
+        revision,
+        relays: rows,
+        ..
+    } = pair.commands.try_recv().unwrap()
+    else {
         panic!("missing added row")
     };
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].url, url);
+    assert_eq!(rows[0].origin, url);
     let path = pair.alice.settings.config_path().to_owned();
     let bytes = fs::read(&path).unwrap();
     assert_eq!(
@@ -103,22 +108,31 @@ async fn temporary_mode_can_repair_legacy_but_cannot_break_saved_auto() {
     );
     let old = pair.alice.transport.endpoint().clone();
     pair.alice
-        .edit_settings(Edit::Remove(url.clone()))
+        .edit_settings(revision, Edit::Iroh(IrohEdit::Remove { index: 0 }))
         .await
         .unwrap();
     assert!(pair.settings_error().contains("save direct-only first"));
     assert!(!old.is_closed());
     pair.alice
-        .edit_settings(Edit::Mode(IrohPathMode::RelayOnly))
+        .edit_settings(revision, Edit::Mode(IrohPathMode::RelayOnly))
         .await
         .unwrap();
-    assert_eq!(
+    assert!(matches!(
         pair.commands.try_recv().unwrap(),
-        UiCommand::TransportModeChanged(IrohPathMode::RelayOnly)
-    );
+        UiCommand::SettingsApplied {
+            transport_mode: crate::tui::TransportMode::Temporary {
+                active: IrohPathMode::RelayOnly,
+                saved: IrohPathMode::Auto
+            },
+            ..
+        }
+    ));
     assert_eq!(fs::read(&path).unwrap(), bytes);
     pair.alice
-        .edit_settings(Edit::Add("https://y.example.org".into()))
+        .edit_settings(
+            revision.next(),
+            Edit::Iroh(IrohEdit::Add("https://y.example.org".into())),
+        )
         .await
         .unwrap();
     pair.shutdown().await;
@@ -137,7 +151,7 @@ async fn stale_bytes_block_persistent_and_temporary_edits_without_overwrite() {
     let external = format!("# edited\n{}", fs::read_to_string(&path).unwrap());
     fs::write(&path, &external).unwrap();
     pair.alice
-        .edit_settings(Edit::Mode(IrohPathMode::RelayOnly))
+        .handle_effect(initial_mode(IrohPathMode::RelayOnly))
         .await
         .unwrap();
     let error = pair.blocked_error();
@@ -146,7 +160,7 @@ async fn stale_bytes_block_persistent_and_temporary_edits_without_overwrite() {
         "{error}"
     );
     pair.alice
-        .edit_settings(Edit::Add("https://z.example.org".into()))
+        .handle_effect(initial_iroh(IrohEdit::Add("https://z.example.org".into())))
         .await
         .unwrap();
     assert_eq!(pair.blocked_error(), error);
@@ -172,7 +186,7 @@ async fn failed_save_or_bind_preserves_live_policy_and_exact_previous_bytes() {
         "Previous settings restored",
     ] {
         pair.alice
-            .edit_settings(Edit::Mode(IrohPathMode::DirectOnly))
+            .handle_effect(initial_mode(IrohPathMode::DirectOnly))
             .await
             .unwrap();
         let error = pair.settings_error();
@@ -185,24 +199,30 @@ async fn failed_save_or_bind_preserves_live_policy_and_exact_previous_bytes() {
     pair.alice.fail_bind = false;
     pair.alice.settings.fail_parent_sync(1);
     pair.alice
-        .edit_settings(Edit::Mode(IrohPathMode::DirectOnly))
+        .handle_effect(initial_mode(IrohPathMode::DirectOnly))
         .await
         .unwrap();
     assert!(old.is_closed());
-    assert_eq!(
+    assert!(matches!(
         pair.commands.try_recv().unwrap(),
-        UiCommand::TransportModeChanged(IrohPathMode::DirectOnly)
-    );
+        UiCommand::SettingsApplied {
+            transport_mode: crate::tui::TransportMode::Saved(IrohPathMode::DirectOnly),
+            ..
+        }
+    ));
     assert!(pair.settings_error().contains("synced on retry"));
     pair.alice
-        .edit_settings(Edit::Enable {
-            url: "https://x.example.org".into(),
-            enabled: false,
-        })
+        .edit_settings(
+            SettingsRevision::default().next(),
+            Edit::Iroh(IrohEdit::Enable {
+                index: 0,
+                enabled: false,
+            }),
+        )
         .await
         .unwrap();
     assert!(
-        matches!(pair.commands.try_recv(), Ok(UiCommand::RelaysReplaced(rows)) if !rows[0].enabled)
+        matches!(pair.commands.try_recv(), Ok(UiCommand::SettingsApplied{relays:rows,..}) if !rows[0].enabled)
     );
     pair.shutdown().await;
     let restart = settings_in(directory.path());
@@ -217,7 +237,7 @@ async fn failed_restore_reports_both_errors_and_blocks_further_edits() {
     pair.alice.settings.fail_write_after(1);
     pair.alice.fail_bind = true;
     pair.alice
-        .edit_settings(Edit::Mode(IrohPathMode::DirectOnly))
+        .handle_effect(initial_mode(IrohPathMode::DirectOnly))
         .await
         .unwrap();
     let error = pair.blocked_error();
@@ -233,7 +253,7 @@ async fn failed_restore_reports_both_errors_and_blocks_further_edits() {
     }
     pair.alice.fail_bind = false;
     pair.alice
-        .edit_settings(Edit::Mode(IrohPathMode::RelayOnly))
+        .handle_effect(initial_mode(IrohPathMode::RelayOnly))
         .await
         .unwrap();
     assert_eq!(pair.blocked_error(), error);
@@ -261,7 +281,7 @@ async fn closed_ui_cannot_hide_a_failed_rollback_during_shutdown() {
     pair.shutdown_tx.send(()).unwrap();
     // The effect is already in flight when the UI receiver goes away.
     pair.alice
-        .handle_effect(UiEffect::SetTransportMode(IrohPathMode::DirectOnly))
+        .handle_effect(initial_mode(IrohPathMode::DirectOnly))
         .await
         .unwrap();
     let error = format!("{:#}", pair.alice.run().await.unwrap_err());
@@ -282,7 +302,7 @@ async fn unresolved_parent_sync_stops_session_before_rebinding() {
     pair.alice.settings.fail_parent_sync(2);
     let old = pair.alice.transport.endpoint().clone();
     pair.effects
-        .send(UiEffect::SetTransportMode(IrohPathMode::DirectOnly))
+        .send(initial_mode(IrohPathMode::DirectOnly))
         .await
         .unwrap();
     let error = pair.alice.run().await.unwrap_err();
@@ -295,7 +315,7 @@ async fn unresolved_parent_sync_stops_session_before_rebinding() {
     assert!(
         pair.commands
             .try_iter()
-            .all(|command| !matches!(command, UiCommand::TransportModeChanged(_)))
+            .all(|command| !matches!(command, UiCommand::SettingsApplied { .. }))
     );
     assert!(old.is_closed());
     assert_eq!(

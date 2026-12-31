@@ -16,6 +16,7 @@ use anyhow::{Context, Result, anyhow, ensure};
 
 use super::{
     ParentSyncError, ProfileLock, StorageProfile, create_private_directory, project_dirs,
+    sqlite::{Repository, Snapshot},
     sync_public_parent, write_public,
 };
 pub(crate) use schema::Settings;
@@ -221,6 +222,14 @@ pub(crate) struct PreviousSettings {
     bytes: Vec<u8>,
 }
 
+/// A durable withdrawal survives even when replacing the TOML document fails.
+#[derive(Debug)]
+#[must_use]
+pub(crate) struct NostrSave {
+    pub(crate) withdrawn: bool,
+    pub(crate) file: Result<Option<String>>,
+}
+
 /// A pre-write conflict blocks edits without changing the running transport.
 #[derive(Debug, thiserror::Error)]
 #[error("settings recovery required: {0:#}")]
@@ -232,6 +241,14 @@ pub(crate) struct StaleSettings(anyhow::Error);
 pub(crate) struct UncertainSettings(anyhow::Error);
 
 impl SettingsStore {
+    pub(crate) fn verify_owner(&self, lock: &Arc<ProfileLock>) -> Result<()> {
+        ensure!(
+            Arc::ptr_eq(&self._lock, lock),
+            "settings belong to another profile guard"
+        );
+        self.verify_current()
+    }
+
     pub(crate) fn settings(&self) -> &Settings {
         &self.current.policy
     }
@@ -278,23 +295,29 @@ impl SettingsStore {
     /// but cannot leave a removed destination eligible after re-enabling it.
     pub(crate) fn save_nostr(
         &mut self,
+        db: &mut Repository,
+        expected: &Snapshot,
         next: crate::domain::nostr::NostrPolicy,
-    ) -> Result<Option<String>> {
+    ) -> Result<(Snapshot, NostrSave)> {
         self.verify_current()?;
         let mut policy = self.settings().clone();
         policy.nostr = next;
         let bytes = policy.encode()?;
-        super::account::reopen(&self._lock)?
-            .restrict_publication(self.settings().nostr(), policy.nostr())
-            .context(
-                "could not reconcile publication permissions, fresh consent may be required",
-            )?;
-        if self.settings().nostr() == policy.nostr() {
-            return Ok(None);
-        }
-        self.replace(PreviousSettings { policy, bytes })
-            .map(|(_, warning)| warning)
-            .context("could not save Nostr policy, fresh publication consent may be required")
+        #[cfg(test)]
+        ensure!(!self.faults.restriction, "injected restriction failure");
+        let committed = db
+            .restrict_publication(expected, self.settings().nostr(), policy.nostr())
+            .context("could not reconcile publication permissions")?;
+        // Restriction can only change enabled targets to disabled.
+        let withdrawn = committed.discovery.publication != expected.discovery.publication;
+        let file = if self.settings().nostr() == policy.nostr() {
+            Ok(None)
+        } else {
+            self.replace(PreviousSettings { policy, bytes })
+                .map(|(_, warning)| warning)
+                .context("could not save Nostr policy")
+        };
+        Ok((committed, NostrSave { withdrawn, file }))
     }
 
     pub(crate) fn restore(&mut self, previous: PreviousSettings) -> Result<Option<String>> {
@@ -337,6 +360,11 @@ impl SettingsStore {
     }
 
     #[cfg(test)]
+    pub(crate) fn fail_restriction(&mut self) {
+        self.faults.restriction = true;
+    }
+
+    #[cfg(test)]
     pub(crate) fn fail_parent_sync(&mut self, attempts: usize) {
         self.faults.failed_syncs = attempts;
     }
@@ -350,6 +378,7 @@ impl SettingsStore {
 #[cfg(test)]
 #[derive(Default)]
 struct Faults {
+    restriction: bool,
     failed_syncs: usize,
     writes_left: Option<usize>,
 }

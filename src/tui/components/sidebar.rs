@@ -189,6 +189,11 @@ fn render_relays(
     } else {
         area
     };
+    let [header, area] = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(area);
+    frame.render_widget(
+        Paragraph::new("x Iroh chat · n Nostr").style(Style::new().fg(theme.green)),
+        header,
+    );
     if props.relays.is_empty() {
         frame.render_widget(
             Paragraph::new("No relays configured")
@@ -212,8 +217,11 @@ fn render_relays(
                 RelaySource::User => "user",
             };
             ListItem::new(Line::from(vec![
-                Span::styled(format!("{dot} "), Style::new().fg(color)),
-                Span::styled(compact_relay_host(&relay.url), Style::new().fg(theme.text)),
+                Span::styled(format!("{dot} #{} ", relay.id + 1), Style::new().fg(color)),
+                Span::styled(
+                    compact_relay_host(&relay.origin),
+                    Style::new().fg(theme.text),
+                ),
                 Span::styled(format!(" {source}"), Style::new().fg(theme.muted)),
             ]))
         })
@@ -368,7 +376,7 @@ mod tests {
     fn relays_show_built_in_label_when_present() {
         let relays = [RelayView {
             id: 0,
-            url: "https://relay.example.test".into(),
+            origin: "https://relay.example.test".into(),
             source: RelaySource::BuiltIn,
             enabled: true,
         }];

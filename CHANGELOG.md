@@ -4,6 +4,9 @@
 
 ### Added
 
+- Open Relays with `2` and press `n` to manage Nostr search and publication preferences independently of Iroh chat. Review edits before saving. Removing a publication destination or turning off its eligibility withdraws consent for future submissions there.
+- Relay entry hides typed and pasted URLs. The Iroh chat editor shows numbered origins so rows with different paths remain distinguishable without revealing the paths.
+
 - Press `f` to find a friend by npub, nprofile or NIP-05 address. Review destinations and device permissions before adding a friend or linking an existing device-only conversation. Search can continue while you chat.
 - Press `d` to edit a local alias, copy a friend's Nostr ID, refresh devices or recheck an address. Review warns about restored permissions and address checks flag reassignment.
 

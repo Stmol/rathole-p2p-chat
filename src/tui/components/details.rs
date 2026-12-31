@@ -48,7 +48,7 @@ pub fn render_details(
 ) -> u16 {
     let title = match props.tab {
         SidebarTab::Contacts => " Contact details ",
-        SidebarTab::Relays => " Relay details ",
+        SidebarTab::Relays => " Iroh chat · n Nostr ",
     };
     let block = panel_block_with_theme(theme, title, props.focused);
     let inner = block.inner(area).inner(Margin::new(
@@ -270,7 +270,7 @@ fn relay_details(props: &DetailsProps<'_>, theme: &UiTheme) -> Text<'static> {
     )];
     if let TransportMode::Temporary { saved, .. } = props.transport_mode {
         lines.push(Line::styled(
-            format!("Temporary · saved {}", saved.as_str()),
+            format!("Temporary · saved {} · launch override", saved.as_str()),
             theme.amber,
         ));
     }
@@ -305,11 +305,16 @@ fn relay_details(props: &DetailsProps<'_>, theme: &UiTheme) -> Text<'static> {
     lines.extend([
         labeled(
             "Hostname",
-            compact_relay_host(&relay.url),
+            compact_relay_host(&relay.origin),
             theme.text,
             theme.muted,
         ),
-        labeled("URL", relay.url.clone(), theme.text, theme.muted),
+        labeled(
+            "Origin",
+            format!("#{} {}", relay.id + 1, relay.origin),
+            theme.text,
+            theme.muted,
+        ),
         labeled_colored("Source", source.to_owned(), theme.amber, theme.muted),
         labeled_colored("Enabled", enabled.to_owned(), enabled_color, theme.muted),
     ]);
@@ -658,7 +663,7 @@ mod tests {
     fn relay_details_report_configuration_without_claiming_a_connection() {
         let relay = RelayView {
             id: 0,
-            url: "https://relay.example.test".into(),
+            origin: "https://relay.example.test".into(),
             source: RelaySource::User,
             enabled: false,
         };
@@ -699,7 +704,7 @@ mod tests {
     fn relay_details_explain_disabled_relays_in_direct_only_mode() {
         let relay = RelayView {
             id: 0,
-            url: "https://relay.example.test".into(),
+            origin: "https://relay.example.test".into(),
             source: RelaySource::BuiltIn,
             enabled: true,
         };

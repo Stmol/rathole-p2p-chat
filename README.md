@@ -10,7 +10,7 @@ The first client is a Rust terminal application. Future compatible clients may b
 - Contacts are local and one-way. Adding a contact stores an ID locally; it does not prove that the peer is online or reachable.
 - All approved devices of a verified contact share one conversation, draft and unread count on this installation. A connected marker means at least one device completed a local handshake. It does not imply reciprocal approval.
 - Each contact session reconnects on its own. A failed connection attempt or a lost connection schedules a bounded, jittered retry, and the session recovers without a restart once the peer becomes reachable again.
-- The Relays tab saves your chat transport mode and relay list per profile. Changing either rebuilds the endpoint with the same peer ID and re-establishes contact sessions. A [launch override](#transport-modes) keeps mode changes temporary.
+- The Relays tab separates Iroh chat transport from Nostr discovery preferences. Changing chat transport rebuilds the endpoint with the same peer ID and re-establishes contact sessions. A [launch override](#transport-modes) keeps mode changes temporary. Discovery edits leave chat running.
 - `Delivered` means the remote Rathole runtime accepted the message. It is not a read receipt and does not make the message durable.
 - `Unconfirmed` means no valid receipt arrived. The other person may still see the text. Rathole never resends it automatically.
 - Messages, drafts, delivery states, unread counts, and connection state are in memory and disappear on restart. There is no offline delivery, re-delivery of messages with unknown outcomes, durable history, presence, multi-device sync, or file transfer yet.
@@ -192,7 +192,27 @@ The [multi-relay discovery service](docs/development.md#profile-backed-discovery
 can compare signed responses and track publication per relay. Its
 [Nostr preferences](docs/development.md#nostr-preferences) apply only
 to that service. Selecting a relay grants no permission to publish
-or share its URL. The Relays tab configures Iroh chat transport separately.
+or share its URL.
+
+In the Relays tab (`2`), press `n` for **Nostr discovery**. Select a row
+with `Tab` or the arrow keys. Press `a` to add a root `wss://` URL
+(`ws://` is allowed for a loopback IP). Both flags start off. Up to eight
+rows are allowed, including disabled rows. Press `r` to remove a user row.
+The editor hides typed and pasted URLs. Press `Enter` to review an addition.
+Read each change with `PgUp` and `PgDn`, then press `y` to confirm or
+`Esc` to discard. Press `n` again to see the saved preferences.
+
+- `s` toggles **Search**. Search operators can see your IP and the public
+  key you look up. If no rows are enabled for search, add or enable one
+  before looking up a friend, or approve a one-time profile hint.
+- `p` toggles **Publish** eligibility. The primary device must approve
+  publication separately. Removing a destination or disabling publication
+  withdraws consent there and stops retries before the preferences file
+  changes. Check warnings if saving fails. Withdrawn consent requires
+  fresh approval even after re-enabling a relay. Remote copies can remain.
+
+Saving Nostr preferences performs no lookup, reachability check or
+publication. Sharing a URL as a hint requires a separate choice in Profile.
 
 In **Profile**, choose **Publish** or **Refresh publication** and select
 the exact eligible destinations. Preparing a newer signed roster cancels
@@ -270,7 +290,7 @@ The domain mapping and the latest signed profile must agree.
 
 ### Transport modes
 
-Run `rathole relays` to preview the mode and relay list without opening credentials, writing files or starting the network. The output shows configuration only. To change it, focus the sidebar, press `2` for Relays and `x` for actions. Use `j`/`k` to select an action and `Enter` to apply it.
+Run `rathole relays` to preview the mode and relay list without opening credentials, writing files or starting the network. The output shows configuration only. To change it, focus the sidebar, press `2` for Relays and `x` for **Iroh chat**. Use `j`/`k` to select an action and `Enter` to open it. For a new relay, enter the URL and press `Enter`. The TUI shows the origin and uses row numbers to distinguish different paths on the same host. Review the change with `PgDn`, then press `y` to apply it or `Esc` to cancel.
 
 The TUI and `rathole relays` use the same order of precedence. Neither command has a mode or chat relay flag.
 

@@ -389,10 +389,15 @@ impl Repository {
 
     pub(crate) fn restrict_publication(
         &mut self,
+        expected: &Snapshot,
         previous: &NostrPolicy,
         next: &NostrPolicy,
     ) -> Result<Snapshot> {
         self.edit(|db, current| {
+            ensure!(
+                current == expected,
+                "profile changed before publication restriction"
+            );
             if let Some(publication) = &current.discovery.publication {
                 for target in &publication.targets {
                     if target.enabled

@@ -141,16 +141,12 @@ fn dispatch_effect(app: &mut TuiApp, effect_tx: &tokio::sync::mpsc::Sender<UiEff
             "ui_effect_retry_contact_dispatched",
             contact_log(grant.contact).detail("grant_id", grant.id.get().to_string()),
         ),
-        UiEffect::SetTransportMode(mode) => (
+        UiEffect::SetTransportMode { mode, .. } => (
             "ui_effect_set_transport_mode_dispatched",
             LogFields::default().detail("path_mode", mode.as_str()),
         ),
-        UiEffect::SetRelayEnabled { enabled, .. } => (
-            "ui_effect_set_relay_enabled_dispatched",
-            LogFields::default().detail("enabled", enabled.to_string()),
-        ),
-        UiEffect::AddRelay { .. } => ("ui_effect_add_relay_dispatched", LogFields::default()),
-        UiEffect::RemoveRelay { .. } => ("ui_effect_remove_relay_dispatched", LogFields::default()),
+        UiEffect::EditIroh { .. } => ("ui_effect_edit_iroh_dispatched", LogFields::default()),
+        UiEffect::EditNostr { .. } => ("ui_effect_edit_nostr_dispatched", LogFields::default()),
         UiEffect::CopyText(text) => (
             "ui_effect_copy_text_dispatched",
             LogFields::default().detail("text_bytes", text.len().to_string()),
@@ -177,6 +173,9 @@ fn dispatch_effect(app: &mut TuiApp, effect_tx: &tokio::sync::mpsc::Sender<UiEff
     };
     logging::log_warn("tui", "ui_effect_dropped", fields.reason(reason));
     app.apply_command(match effect {
+        UiEffect::SetTransportMode { .. }
+        | UiEffect::EditNostr { .. }
+        | UiEffect::EditIroh { .. } => UiCommand::SettingsError(message.into()),
         UiEffect::Friend(intent) => UiCommand::Friend(crate::domain::friend::FriendUpdate::Failed(
             intent.id(),
             message.into(),
@@ -224,6 +223,7 @@ mod tests {
             hints: vec![],
             targets: vec![],
             publication: None,
+            publication_pause: None,
         }
     }
 

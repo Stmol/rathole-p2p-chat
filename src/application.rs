@@ -138,7 +138,8 @@ pub async fn run(cli: Cli) -> Result<()> {
             // A stopped profile can be edited outside the application's settings
             // service. Disable removed targets before the next live edit.
             let policy = settings.settings().nostr();
-            let snapshot = database.restrict_publication(policy, policy)?;
+            let expected = database.load()?;
+            let snapshot = database.restrict_publication(&expected, policy, policy)?;
             drop(database);
             let contacts = chat_session::contacts::Contacts::from_snapshot(&snapshot);
             let repository = contacts::ContactBook::new(profile, lock, snapshot);
@@ -176,6 +177,7 @@ pub async fn run(cli: Cli) -> Result<()> {
                 contacts.views(),
                 relay_views(relays),
                 transport_mode,
+                policy.clone(),
             );
             let (effect_tx, effect_rx) = tokio::sync::mpsc::channel(64);
             let (command_tx, command_rx) = std::sync::mpsc::channel();
@@ -285,7 +287,7 @@ fn relay_views(relays: &[RelayServer]) -> Vec<RelayView> {
         .enumerate()
         .map(|(id, relay)| RelayView {
             id,
-            url: relay.url.clone(),
+            origin: relay.origin(),
             source: relay.source,
             enabled: relay.enabled,
         })

@@ -130,6 +130,42 @@ fn linked_profile_keeps_chat_focus_and_draft_without_owner_controls() {
 }
 
 #[test]
+fn background_revocation_dismisses_only_the_matching_ready_review() {
+    let id = RequestId(7);
+    let hint = RelayHint::parse("wss://public.example.org/").unwrap();
+    let share = PublicProfile::selected(account_id(), &[hint]).unwrap();
+    let publication = PublicationPreview {
+        npub: account_id().npub(),
+        active: 1,
+        withdrawn: 0,
+        revision: 1,
+        expires_at: 2_000_000_000,
+        relays: vec![Relay::saved("wss://relay.example.org").unwrap()],
+        retry: Retry::Once,
+        disclosure: "Public roster",
+    };
+    for (page, confirm) in [
+        (Page::ShareReview(ShareId(id), share), "y Copy nprofile"),
+        (Page::PublishReview(PublishId(id), publication), "y Publish"),
+    ] {
+        let mut app = TuiApp::demo();
+        app.overlay.profile = Some(ProfileState::new(page));
+        apply(&mut app, Failed(RequestId(6), "Obsolete failure"));
+        assert!(frame(&mut app, 80, 24).contains(confirm));
+        apply(&mut app, Failed(id, "Review invalidated"));
+        app.apply_command(UiCommand::SettingsBlocked("External change".into()));
+        keys(&mut app, &[Esc]);
+        let text = frame(&mut app, 80, 24);
+        assert!(
+            text.contains("Review invalidated") && !text.contains(confirm),
+            "{text}"
+        );
+        keys(&mut app, &[PageDown, Char('y')]);
+        assert!(app.take_effect().is_none());
+    }
+}
+
+#[test]
 fn optional_share_is_single_use_and_reopens_without_hints() {
     let mut app = TuiApp::demo();
     let hints = vec![RelayHint::parse("wss://public.example.org/").unwrap()];
@@ -240,6 +276,47 @@ fn no_targets_and_resize_prompt_cannot_prepare_or_confirm() {
         ),
         Action::Noop
     );
+}
+
+#[test]
+fn paused_publication_replaces_retry_schedule_and_keeps_stop_after_reopening() {
+    use crate::domain::account_profile::{Coverage, Outcome, RelayStatus, Renewal, Status};
+    let mut app = TuiApp::demo();
+    let relay = Relay::saved("wss://public.example.org").unwrap();
+    app.data.profile.targets = vec![relay.clone()];
+    app.data.profile.publication = Some(Status {
+        event_id: "existing".into(),
+        renewal: Renewal::Current,
+        coverage: Coverage::Unconfirmed,
+        expires_at: 2_000_000_000,
+        targets: vec![RelayStatus {
+            relay,
+            enabled: true,
+            attempts: 1,
+            outcome: Outcome::Interrupted,
+            due: Some(nostr::types::Timestamp::from_secs(1_999_999_000)),
+        }],
+    });
+    keys(&mut app, &[Char('p')]);
+    assert!(frame(&mut app, 90, 28).contains("Next retry"));
+    keys(&mut app, &[BackTab, BackTab, Enter]);
+    let mut paused = app.data.profile.clone();
+    paused.publication_pause = Some("Paused until restart.");
+    apply(&mut app, Snapshot(paused));
+    assert!(frame(&mut app, 90, 28).contains("Paused until restart."));
+    keys(&mut app, &[Esc, Char('p')]);
+    let text = frame(&mut app, 90, 28);
+    assert!(text.contains("Paused until restart.") && text.contains("Interrupted"));
+    assert!(!text.contains("Next retry") && !text.contains("Refresh publication"));
+    app.apply_command(UiCommand::SettingsBlocked("External change".into()));
+    assert!(frame(&mut app, 90, 28).contains("External change"));
+    keys(&mut app, &[Esc, Esc, Char('p')]);
+    let text = frame(&mut app, 90, 28);
+    assert!(text.contains("Settings blocked. Publication paused until restart."));
+    assert!(!text.contains("Next retry") && !text.contains("Refresh publication"));
+    assert!(text.contains("Stop publication"));
+    keys(&mut app, &[BackTab, Enter, Char('y')]);
+    assert!(matches!(intent(&mut app), ProfileIntent::Stop(_)));
 }
 
 #[test]

@@ -124,8 +124,11 @@ pub(crate) fn render_profile(
                 renewal(status.renewal)
             );
             doc.push(&summary, warning);
-        } else {
+        } else if view.publication_pause.is_none() {
             doc.push("Public discovery off", muted);
+        }
+        if let Some(reason) = view.publication_pause {
+            doc.push(reason, warning);
         }
     }
     let mut selection = None;
@@ -150,9 +153,17 @@ pub(crate) fn render_profile(
         && view.role == ProfileRole::Primary
         && let Some(status) = &view.publication
     {
-        status_rows(&mut doc, status, normal, muted);
+        status_rows(
+            &mut doc,
+            status,
+            view.publication_pause.is_some(),
+            normal,
+            muted,
+        );
     }
-    if let Some(message) = state.notice {
+    if let Some(message) = state.notice
+        && view.publication_pause != Some(message)
+    {
         doc.push(message, warning);
     }
     if state.stopping() {
@@ -249,7 +260,7 @@ fn renewal(value: Renewal) -> &'static str {
     }
 }
 
-fn status_rows(doc: &mut Document, status: &Status, normal: Style, muted: Style) {
+fn status_rows(doc: &mut Document, status: &Status, paused: bool, normal: Style, muted: Style) {
     doc.push(&format!("Expires {}", date(status.expires_at)), normal);
     doc.push(
         "Relay confirmations do not guarantee global visibility.",
@@ -266,7 +277,7 @@ fn status_rows(doc: &mut Document, status: &Status, normal: Style, muted: Style)
             ),
             normal,
         );
-        if let Some(due) = row.due {
+        if let Some(due) = row.due.filter(|_| !paused) {
             doc.push(
                 &format!(
                     "Next {} {}",

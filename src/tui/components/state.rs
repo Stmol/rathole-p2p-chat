@@ -13,6 +13,7 @@ use super::{editor::TextEditor, overlay::Overlay};
 
 pub(crate) mod friend;
 pub(crate) mod profile;
+pub(crate) mod settings;
 
 /// Number of glyphs used by the sidebar connecting animation.
 pub(crate) const CONNECTING_FRAME_COUNT: usize = 4;
@@ -159,6 +160,8 @@ pub(crate) struct DetailsState {
 /// Currently open overlay, if any.
 #[derive(Debug, Default)]
 pub(crate) struct OverlayState {
+    pub settings: Option<settings::SettingsState>,
+    pub applying_settings: bool,
     pub friend: Option<friend::FriendState>,
     pub profile: Option<profile::ProfileState>,
     pub last_request: u64,

@@ -249,6 +249,24 @@ loopback WS is allowed. Omit credentials, paths, query and fragment.
 Explicitly configured private destinations are allowed. Existing v2 lists
 are never supplemented with shipped defaults. Iroh edits preserve them.
 
+The Relays editor adds user Nostr rows with both flags off. Removing a
+destination or disabling publication eligibility cancels affected work
+and withdraws its approval in SQLite before replacing the settings file.
+If the restriction fails and the original decisions are verified, the
+file stays unchanged and existing approval can still permit retries.
+Check Profile and stop publication there if required.
+If the withdrawal commits but file replacement fails, the old row may
+still appear eligible. Fresh approval is required even after restarting,
+re-enabling or re-adding that relay. Do not restore an older database to
+undo a settings edit. Previously transmitted copies may remain remote.
+
+If parent sync fails after replacement, the writer verifies the visible
+bytes and retries sync once. A successful retry reports a warning.
+Unresolved durability or unverifiable permissions stop the session.
+Keep the profile offline, inspect the settings and follow the database
+recovery procedure above before resuming. After restart check Profile
+for the durable approvals separately from the flags in Relays.
+
 Initial search uses `wss://relay.primal.net/`, `wss://relay.snort.social/`
 and `wss://relay.nostr.net/`. Each completed one public-example query
 without a roster. Only Primal previously acknowledged publication and

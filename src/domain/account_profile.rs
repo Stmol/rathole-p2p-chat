@@ -57,6 +57,9 @@ pub(crate) enum ProfileRole {
     Linked,
 }
 
+pub(crate) const SETTINGS_PAUSE: &str =
+    "Settings blocked. Publication paused until restart. Check config.toml.";
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ProfileView {
     pub account: AccountId,
@@ -65,6 +68,7 @@ pub(crate) struct ProfileView {
     pub hints: Vec<RelayHint>,
     pub targets: Vec<Relay>,
     pub publication: Option<Status>,
+    pub publication_pause: Option<&'static str>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

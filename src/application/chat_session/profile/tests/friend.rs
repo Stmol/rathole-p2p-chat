@@ -310,6 +310,18 @@ async fn named_approval_loses_its_badge_on_restart_or_outage_and_never_follows_r
     let mut app = Fixture::start(open(&home)).await;
     assert_eq!(app.session.contacts.views()[0].address, unavailable);
     let id = grant.contact;
+    // A delayed HTTPS reassignment from the previous search policy cannot
+    // remove the binding after the same list is reinstated.
+    app.session.friend.resolver = Some(FixtureResolver::Mapping(app.view().account));
+    app.start_search(Intent::Recheck(FriendId(0), id)).await;
+    let late = timeout(LIMIT, app.session.friend.next()).await.unwrap();
+    for enabled in [false, true] {
+        app.nostr(crate::domain::nostr::NostrEdit::Search { index: 0, enabled })
+            .await;
+    }
+    app.session.complete_friend(late).unwrap();
+    assert_eq!(app.session.repository.bound_name(id).unwrap(), Some(name));
+    assert!(app.commands.try_recv().is_err());
     app.start_search(Intent::Refresh(FriendId(1), id)).await;
     app.answer(&server, &roster).await;
     assert!(matches!(app.result(), Update::Finished(_, text, _) if text.contains("Already added")));

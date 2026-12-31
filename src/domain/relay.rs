@@ -11,6 +11,33 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Scope for row indices across both editors, including temporary mode changes.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct SettingsRevision(u64);
+
+impl SettingsRevision {
+    pub(crate) fn next(self) -> Self {
+        Self(self.0.checked_add(1).expect("settings revision exhausted"))
+    }
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub(crate) enum IrohEdit {
+    Add(String),
+    Enable { index: usize, enabled: bool },
+    Remove { index: usize },
+}
+
+impl std::fmt::Debug for IrohEdit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Add(_) => "IrohEdit::Add(..)",
+            Self::Enable { .. } => "IrohEdit::Enable(..)",
+            Self::Remove { .. } => "IrohEdit::Remove(..)",
+        })
+    }
+}
+
 /// Distinguishes shipped bootstrap relay configuration from user additions.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -36,7 +63,7 @@ pub const BUILT_IN_RELAY_SET_VERSION: u8 = 1;
 /// internal surface with no compatibility promise, so a document that omits a
 /// field is rejected rather than completed with a default: a silently defaulted
 /// `enabled` would revive a relay the user deliberately switched off.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RelayServer {
     /// Relay URL in the textual form Iroh accepts.
@@ -47,7 +74,24 @@ pub struct RelayServer {
     pub enabled: bool,
 }
 
+impl std::fmt::Debug for RelayServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RelayServer")
+            .field("source", &self.source)
+            .field("enabled", &self.enabled)
+            .finish_non_exhaustive()
+    }
+}
+
 impl RelayServer {
+    /// Settings rows have already passed the public relay URL parser.
+    pub(crate) fn origin(&self) -> String {
+        url::Url::parse(&self.url)
+            .expect("validated relay URL")
+            .origin()
+            .ascii_serialization()
+    }
+
     /// Creates an enabled relay entry from its URL and origin.
     pub fn new(url: impl Into<String>, source: RelaySource) -> Self {
         Self {

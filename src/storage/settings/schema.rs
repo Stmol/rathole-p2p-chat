@@ -6,13 +6,13 @@
 
 use std::{collections::HashSet, path::Path};
 
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
     domain::{
-        nostr::{MAX_RELAYS, NostrPolicy, NostrRow},
-        relay::{BUILT_IN_RELAY_SET_VERSION, RelayServer, RelaySource, built_in_relays},
+        nostr::{MAX_RELAYS, NostrEdit, NostrPolicy, NostrRow},
+        relay::{BUILT_IN_RELAY_SET_VERSION, IrohEdit, RelayServer, RelaySource, built_in_relays},
     },
     network::chat::{IrohPathMode, parse_public_relay_url},
 };
@@ -111,6 +111,58 @@ impl Settings {
 
     pub(crate) fn relays(&self) -> &[RelayServer] {
         &self.iroh.relays
+    }
+
+    pub(crate) fn edit_iroh(&self, edit: IrohEdit) -> Result<Self> {
+        let mut rows = self.relays().to_vec();
+        match edit {
+            IrohEdit::Add(url) => rows.push(RelayServer::new(url, RelaySource::User)),
+            IrohEdit::Enable { index, enabled } => {
+                rows.get_mut(index)
+                    .context("Iroh row no longer configured")?
+                    .enabled = enabled;
+            }
+            IrohEdit::Remove { index } => {
+                let row = rows.get(index).context("Iroh row no longer configured")?;
+                ensure!(
+                    row.source == RelaySource::User,
+                    "Cannot remove a built-in Iroh relay"
+                );
+                rows.remove(index);
+            }
+        }
+        self.with_policy(self.mode, rows)
+            .map_err(|error| anyhow!("Iroh: {error}"))
+    }
+
+    pub(crate) fn edit_nostr(&self, edit: NostrEdit) -> Result<NostrPolicy> {
+        let mut rows = self.nostr.rows().to_vec();
+        match edit {
+            NostrEdit::Add(url) => rows.push(
+                NostrRow::new(&url, RelaySource::User, false, false)
+                    .map_err(|error| anyhow!("Nostr: {error}"))?,
+            ),
+            NostrEdit::Search { index, enabled } => {
+                rows.get_mut(index)
+                    .context("Nostr row no longer configured")?
+                    .search = enabled;
+            }
+            NostrEdit::Publish { index, enabled } => {
+                rows.get_mut(index)
+                    .context("Nostr row no longer configured")?
+                    .publish = enabled;
+            }
+            NostrEdit::Remove { index } => {
+                let row = rows.get(index).context("Nostr row no longer configured")?;
+                ensure!(
+                    row.source == RelaySource::User,
+                    "Cannot remove a built-in Nostr relay"
+                );
+                rows.remove(index);
+            }
+        }
+        NostrPolicy::new(self.nostr.built_in_version, rows)
+            .map_err(|error| anyhow!("Nostr: {error}"))
     }
 
     pub(crate) fn with_policy(&self, mode: IrohPathMode, relays: Vec<RelayServer>) -> Result<Self> {

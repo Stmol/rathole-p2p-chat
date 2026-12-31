@@ -13,7 +13,8 @@ use crate::domain::{
     contact::{Alias, ContactId, ContactKind, Grant, LocalContact},
     friend::Address,
     identity::{AccountId, PeerId},
-    relay::RelaySource,
+    nostr::NostrPolicy,
+    relay::{RelaySource, SettingsRevision},
 };
 use crate::network::chat::IrohPathMode;
 use crate::protocol::MessageId;
@@ -146,8 +147,8 @@ impl ContactView {
 pub struct RelayView {
     /// Position in the configuration list, used for sidebar selection.
     pub id: RelayId,
-    /// Relay URL in the textual form Iroh accepts.
-    pub url: String,
+    /// Origin only. Routed paths never enter the displayed configuration.
+    pub origin: String,
     /// Whether the relay came from the shipped set or from the local user.
     pub source: RelaySource,
     /// Eligibility as this device's home relay, independent of peers' choices.
@@ -245,6 +246,8 @@ pub struct TuiData {
     pub contacts: Vec<ContactView>,
     /// Relay rows in local configuration order.
     pub relays: Vec<RelayView>,
+    pub(crate) nostr: NostrPolicy,
+    pub(crate) settings_revision: SettingsRevision,
     /// Transport mode currently applied to the live endpoint.
     ///
     /// Displayed and used to build the transport menu. It is deliberately not a
@@ -266,12 +269,15 @@ impl TuiData {
         contacts: Vec<ContactView>,
         relays: Vec<RelayView>,
         transport_mode: TransportMode,
+        nostr: NostrPolicy,
     ) -> Self {
         Self {
             own_peer_id,
             profile,
             contacts,
             relays,
+            nostr,
+            settings_revision: SettingsRevision::default(),
             transport_mode,
             chats: BTreeMap::new(),
         }
@@ -338,6 +344,7 @@ mod tests {
             vec![contact.clone()],
             Vec::new(),
             TransportMode::Saved(IrohPathMode::Auto),
+            crate::domain::nostr::NostrPolicy::shipped(),
         );
 
         assert_eq!(data.own_peer_id, own);

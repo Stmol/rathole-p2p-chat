@@ -85,20 +85,22 @@ impl ProfileState {
     pub fn controls(&self, view: &ProfileView) -> Vec<Control> {
         use Control::*;
         let owner = view.role == ProfileRole::Primary;
+        let can_publish = owner && view.publication_pause.is_none();
         let mut controls = Vec::new();
         match &self.page {
             Page::Home => {
                 controls.extend([Edit, Copy, Share]);
-                if owner {
+                if can_publish {
                     controls.push(Publish);
-                    if view.publication.is_some() {
-                        controls.push(Stop);
-                    }
+                }
+                if owner && view.publication.is_some() {
+                    controls.push(Stop);
                 }
             }
             Page::Name { welcome, .. } => {
                 controls.push(Save);
-                if *welcome && owner && view.publication.is_none() && !view.targets.is_empty() {
+                if *welcome && can_publish && view.publication.is_none() && !view.targets.is_empty()
+                {
                     controls.push(SaveAndPublish);
                 }
             }
@@ -109,7 +111,7 @@ impl ProfileState {
                     controls.push(ReviewShare);
                 }
             }
-            Page::Publish { .. } if owner && !view.targets.is_empty() => {
+            Page::Publish { .. } if can_publish && !view.targets.is_empty() => {
                 controls.extend((0..view.targets.len()).map(Target));
                 controls.extend([ToggleRetry, ReviewPublication]);
             }

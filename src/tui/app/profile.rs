@@ -209,7 +209,11 @@ impl TuiApp {
                 if state.stopping() || matches!(state.page, Page::UnsafeName) {
                     return;
                 }
-                if changed {
+                if self.data.profile.publication_pause.is_some()
+                    && matches!(state.page, Page::Publish { .. } | Page::PublishReview(..))
+                {
+                    *state = ProfileState::new(Page::Home);
+                } else if changed {
                     *state = ProfileState::new(Page::Home);
                     state.notice = Some("Profile changed. Review again.");
                 } else if matches!(state.page, Page::Home | Page::Name { .. }) {
@@ -223,18 +227,28 @@ impl TuiApp {
         let Some(state) = self.overlay.profile.as_mut() else {
             return;
         };
-        let Some(pending) = state.pending.as_ref() else {
-            return;
-        };
-        let notice = match (update, pending) {
-            (Failed(id, message), _) if Some(id) == pending.request_id() => {
+        // A completed preview remains revocable while awaiting the user,
+        // before there is a pending confirmation.
+        if let Failed(id, message) = update {
+            let current = match state.page {
+                Page::ShareReview(ShareId(id), _) | Page::PublishReview(PublishId(id), _) => {
+                    Some(id)
+                }
+                _ => state.pending.as_ref().and_then(ProfileIntent::request_id),
+            };
+            if current == Some(id) {
                 if state.page.review() {
                     *state = ProfileState::new(Page::Home);
                 }
                 state.pending = None;
                 state.notice = Some(message);
-                return;
             }
+            return;
+        }
+        let Some(pending) = state.pending.as_ref() else {
+            return;
+        };
+        let notice = match (update, pending) {
             (Saved(id), ProfileIntent::Save(expected, _)) if id == *expected => {
                 if matches!(state.page, Page::Name { welcome: true, .. }) {
                     self.overlay.profile = (state.selected == 1).then(publication);

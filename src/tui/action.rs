@@ -54,7 +54,7 @@ pub enum SidebarTab {
 }
 
 /// Mutation request produced by the pure key/paste mapping layer.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub enum Action {
     /// Exit the application.
     Quit,
@@ -73,6 +73,11 @@ pub enum Action {
     /// Open the context menu for the current focus/selection.
     OpenContextMenu,
     OpenProfile,
+    OpenNostr,
+    AddRelay,
+    ToggleSearch,
+    TogglePublish,
+    RemoveRelay,
     AddFriend,
     FriendDetails,
     ToggleHint(usize),
@@ -106,4 +111,20 @@ pub enum Action {
     SwitchDraft,
     /// Ignore an event that has no application meaning.
     Noop,
+}
+
+// Only test assertions need Debug. Never include unvalidated input, even
+// one character at a time or when a new text-bearing action is added.
+#[cfg(test)]
+impl std::fmt::Debug for Action {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Paste(_) => f.write_str("Paste(..)"),
+            Self::InsertChar(_) => f.write_str("InsertChar(..)"),
+            _ => f
+                .debug_tuple("Action")
+                .field(&std::mem::discriminant(self))
+                .finish(),
+        }
+    }
 }

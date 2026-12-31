@@ -7,7 +7,10 @@
 mod tests;
 
 use crate::{
-    application::{contacts::ContactBook, invitations},
+    application::{
+        contacts::{ContactBook, WriteFailure},
+        invitations,
+    },
     domain::{
         account_profile::{
             Coverage, Outcome, PublicationPreview, RelayStatus, Renewal, Retry, Status,
@@ -19,6 +22,7 @@ use crate::{
     network::discovery::{DEADLINE, SubmissionError},
     storage::{
         ProfileLock, StorageProfile, account,
+        settings::{NostrSave, SettingsStore},
         sqlite::{LocalIdentity, Role, Snapshot, discovery::Reservation},
     },
 };
@@ -60,12 +64,32 @@ impl ContactBook {
     /// settings write because withdrawing consent precedes file replacement.
     pub fn save_nostr_policy(&mut self, next: NostrPolicy) -> Result<Option<String>> {
         let mut settings = self.lock.settings(self.profile)?.adopt(self.lock.clone())?;
+        let saved =
+            self.save_session_nostr(&mut settings, next)
+                .map_err(|failure| match failure {
+                    WriteFailure::Unchanged(error) | WriteFailure::Stop(error) => error,
+                })?;
+        if saved.withdrawn {
+            saved
+                .file
+                .context("Publication consent withdrawn; fresh approval required")
+        } else {
+            saved.file
+        }
+    }
+
+    /// Cancel obsolete work before withdrawal and keep verified decisions even
+    /// when the settings directory cannot be updated.
+    pub(in crate::application) fn save_session_nostr(
+        &mut self,
+        settings: &mut SettingsStore,
+        next: NostrPolicy,
+    ) -> Result<NostrSave, WriteFailure> {
+        settings
+            .verify_owner(&self.lock)
+            .map_err(WriteFailure::Unchanged)?;
         let current = settings.settings().nostr();
-        if current
-            .rows()
-            .iter()
-            .any(|row| row.publish && !next.can_publish(row.relay()))
-        {
+        if current.publication_relays().ne(next.publication_relays()) {
             self.publications.send_replace(());
         }
         self.submissions.retain(|relay, sender| {
@@ -79,18 +103,25 @@ impl ContactBook {
             self.cancel_lookup();
         }
         let mut result = None;
-        self.offline(|db, expected| {
-            ensure!(
-                &db.load()? == expected,
-                "profile changed before policy edit"
-            );
-            result = Some(settings.save_nostr(next));
-            db.load()
+        let warning = self.write(|db, expected| {
+            let (committed, saved) = settings.save_nostr(db, expected, next)?;
+            result = Some(saved);
+            Ok(committed)
         })?;
-        result.expect("policy save executed")
+        if let Some(error) = warning {
+            // A changed snapshot matching the uncertain proposal can only
+            // mean a committed restriction. No file write was attempted.
+            return Ok(NostrSave {
+                withdrawn: true,
+                file: Err(
+                    error.context("Withdrawal verified after commit failure; settings unchanged")
+                ),
+            });
+        }
+        Ok(result.expect("policy save executed"))
     }
 
-    fn cancel_publications(&mut self) {
+    pub(in crate::application) fn cancel_publications(&mut self) {
         self.publications.send_replace(());
         for (_, sender) in std::mem::take(&mut self.submissions) {
             sender.send_replace(());
@@ -100,13 +131,7 @@ impl ContactBook {
     fn reconcile_publication(&mut self) -> Result<NostrPolicy> {
         let settings = policy(&self.lock, self.profile)?;
         if self.current()?.discovery.publication.is_some() {
-            self.offline(|db, expected| {
-                ensure!(
-                    &db.load()? == expected,
-                    "profile changed before publication"
-                );
-                db.restrict_publication(&settings, &settings)
-            })?;
+            self.offline(|db, expected| db.restrict_publication(expected, &settings, &settings))?;
         }
         Ok(settings)
     }

@@ -1,7 +1,10 @@
 use super::*;
 use crate::{
     application::discovery::tests::LocalRelay,
-    domain::{nostr::NostrRow, relay::RelaySource},
+    domain::{
+        nostr::{MAX_RELAYS, NostrEdit, NostrRow},
+        relay::{IrohEdit, RelaySource},
+    },
     invitation::{KIND, request::Request, test_roster},
     network::identity::{peer_id_from_secret, restore_secret},
     storage::sqlite::Repository,
@@ -28,6 +31,207 @@ fn configure(book: &mut ContactBook, relays: &[Relay]) {
         .collect();
     book.save_nostr_policy(NostrPolicy::new(1, rows).unwrap())
         .unwrap();
+}
+
+fn settings(book: &ContactBook) -> SettingsStore {
+    book.lock
+        .settings(book.profile)
+        .unwrap()
+        .adopt(book.lock.clone())
+        .unwrap()
+}
+
+#[test]
+fn mixed_settings_edits_preserve_revisions_order_and_disabled_state() {
+    let home = tempfile::tempdir().unwrap();
+    let mut book = open(&home);
+    let directory = home.path().join("dev");
+    std::fs::create_dir(&directory).unwrap();
+    std::fs::write(
+        directory.join("config.toml"),
+        r#"version = 2
+[network]
+mode = "direct-only"
+[network.iroh]
+built_in_version = 43
+relays = []
+[network.nostr]
+built_in_version = 27
+relays = []
+"#,
+    )
+    .unwrap();
+    let mut store = settings(&book);
+    let change = |book: &mut ContactBook, store: &mut SettingsStore, edit| {
+        let next = store.settings().edit_nostr(edit).unwrap();
+        let saved = book.save_session_nostr(store, next).unwrap();
+        assert!(!saved.withdrawn);
+        assert!(saved.file.unwrap().is_none());
+    };
+    change(&mut book, &mut store, NostrEdit::Add("wss://a.test".into()));
+    assert!(
+        store
+            .settings()
+            .edit_nostr(NostrEdit::Add("wss://A.test/".into()))
+            .is_err()
+    );
+    for path in ["first", "second"] {
+        let candidate = store
+            .settings()
+            .edit_iroh(IrohEdit::Add(format!("https://a.test/{path}")))
+            .unwrap();
+        store.save(candidate).unwrap();
+    }
+    assert!(
+        store
+            .settings()
+            .edit_iroh(IrohEdit::Add("https://a.test/first".into()))
+            .is_err()
+    );
+    let disabled = store
+        .settings()
+        .edit_iroh(IrohEdit::Enable {
+            index: 1,
+            enabled: false,
+        })
+        .unwrap();
+    store.save(disabled).unwrap();
+    for index in 1..MAX_RELAYS {
+        change(
+            &mut book,
+            &mut store,
+            NostrEdit::Add(format!("wss://relay{index}.test")),
+        );
+    }
+    assert!(
+        store
+            .settings()
+            .edit_nostr(NostrEdit::Add("wss://extra.test".into()))
+            .is_err()
+    );
+    change(
+        &mut book,
+        &mut store,
+        NostrEdit::Search {
+            index: 1,
+            enabled: true,
+        },
+    );
+    change(
+        &mut book,
+        &mut store,
+        NostrEdit::Publish {
+            index: 2,
+            enabled: true,
+        },
+    );
+    let expected = store.settings().clone();
+    drop((store, book));
+    let book = open(&home);
+    let store = settings(&book);
+    let actual = store.settings();
+    assert_eq!(actual, &expected);
+    let rows = actual.nostr().rows();
+    assert_eq!(actual.nostr().built_in_version, 27);
+    assert!(
+        rows.iter()
+            .enumerate()
+            .all(|(i, row)| row.source == RelaySource::User
+                && row.search == (i == 1)
+                && row.publish == (i == 2))
+    );
+    assert_eq!(rows[0].relay().as_str(), "wss://a.test/");
+    assert_eq!(actual.relays()[0].url, "https://a.test/first");
+    assert_eq!(actual.relays()[1].url, "https://a.test/second");
+    assert!(!actual.relays()[1].enabled);
+    assert!(
+        actual
+            .relays()
+            .iter()
+            .all(|row| row.source == RelaySource::User)
+    );
+    let doc: toml::Value =
+        toml::from_str(&std::fs::read_to_string(store.config_path()).unwrap()).unwrap();
+    assert_eq!(
+        doc["network"]["iroh"]["built_in_version"].as_integer(),
+        Some(43)
+    );
+    assert_eq!(doc["network"]["mode"].as_str(), Some("direct-only"));
+}
+
+#[test]
+fn withdrawal_and_file_outcomes_match_reopened_decisions() {
+    use crate::storage::settings::UncertainSettings;
+    #[derive(Clone, Copy)]
+    enum Fault {
+        Restriction,
+        Write,
+        Retry,
+        Uncertain,
+    }
+    for fault in [
+        Fault::Restriction,
+        Fault::Write,
+        Fault::Retry,
+        Fault::Uncertain,
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let mut book = open(&home);
+        let relay = Relay::saved("wss://a.test").unwrap();
+        approve(
+            &mut book,
+            std::slice::from_ref(&relay),
+            Retry::RetryTransient,
+        );
+        let mut store = settings(&book);
+        let next = store
+            .settings()
+            .edit_nostr(NostrEdit::Remove { index: 0 })
+            .unwrap();
+        match fault {
+            Fault::Restriction => store.fail_restriction(),
+            Fault::Write => store.fail_write_after(0),
+            Fault::Retry => store.fail_parent_sync(1),
+            Fault::Uncertain => store.fail_parent_sync(2),
+        }
+        let result = book.save_session_nostr(&mut store, next);
+        if matches!(fault, Fault::Restriction) {
+            assert!(matches!(result, Err(WriteFailure::Unchanged(_))));
+        } else {
+            let saved = result.unwrap();
+            assert!(saved.withdrawn);
+            match fault {
+                Fault::Write => assert!(
+                    saved
+                        .file
+                        .unwrap_err()
+                        .root_cause()
+                        .to_string()
+                        .contains("injected")
+                ),
+                Fault::Retry => assert!(saved.file.unwrap().is_some()),
+                Fault::Uncertain => assert!(saved.file.unwrap_err().is::<UncertainSettings>()),
+                Fault::Restriction => unreachable!(),
+            }
+        }
+        drop((store, book));
+        let book = open(&home);
+        let publication = book
+            .current()
+            .unwrap()
+            .discovery
+            .publication
+            .as_ref()
+            .unwrap();
+        assert_eq!(
+            publication.targets[0].enabled,
+            matches!(fault, Fault::Restriction)
+        );
+        assert_eq!(
+            settings(&book).settings().nostr().can_publish(&relay),
+            matches!(fault, Fault::Restriction | Fault::Write)
+        );
+    }
 }
 
 fn approve(book: &mut ContactBook, relays: &[Relay], retry: Retry) -> String {

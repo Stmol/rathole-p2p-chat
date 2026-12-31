@@ -28,7 +28,7 @@ use crate::{
     domain::{
         contact::{ContactId, Grant},
         identity::PeerId,
-        relay::{RelayServer, RelaySource},
+        relay::SettingsRevision,
     },
     logging::{self, LogFields},
     network::chat::{
@@ -143,6 +143,7 @@ impl<R: ContactRepository> ChatSessionStartup<R> {
             };
         logging::log_event("session", "chat_transport_started", LogFields::default());
         Ok(SessionRuntime {
+            settings_revision: SettingsRevision::default(),
             friend: friend::FriendSession::default(),
             profile: profile::ProfileSession::new(repository.has_publication()?),
             completions: tokio::task::JoinSet::new(),
@@ -202,6 +203,7 @@ enum AppliedTransport {
 /// in-memory contact and relay snapshots used for persistence decisions, and it
 /// is the single place where a transport rebuild is applied or refused.
 struct SessionRuntime<R> {
+    settings_revision: SettingsRevision,
     friend: friend::FriendSession,
     profile: profile::ProfileSession,
     completions: tokio::task::JoinSet<Settlement>,
@@ -245,6 +247,7 @@ struct Settlement {
 enum Control {
     Shutdown,
     Effect(UiEffect),
+    Profile(profile::Event),
     Search(
         (
             crate::domain::friend::FriendId,
@@ -263,13 +266,14 @@ impl<R: ContactRepository> SessionRuntime<R> {
         let outcome = loop {
             tokio::select! {
                 // A queued cancellation wins over a simultaneously ready
-                // search result without prioritising UI work over chat.
+                // search or Profile result without prioritising UI over chat.
                 control = async {
                     tokio::select! {
                         biased;
                         _ = &mut self.shutdown_rx => Control::Shutdown,
                         Some(effect) = self.effect_rx.recv() => Control::Effect(effect),
                         event = self.friend.next() => Control::Search(event),
+                        event = self.profile.next() => Control::Profile(event),
                     }
                 } => {
                     let result = match control {
@@ -279,15 +283,11 @@ impl<R: ContactRepository> SessionRuntime<R> {
                         },
                         Control::Effect(effect) => self.handle_effect(effect).await,
                         Control::Search(event) => self.complete_friend(event),
+                        Control::Profile(event) => self.handle_profile_event(event),
                     };
                     if let Err(error) = result { break Err(error); }
                 }
                 Some(incoming) = self.incoming_rx.recv() => self.publish_incoming(incoming),
-                event = self.profile.next() => {
-                    if let Err(error) = self.handle_profile_event(event) {
-                        break Err(error);
-                    }
-                }
                 Some(result) = self.completions.join_next() => match result {
                     Ok(outcome) => self.settle(outcome),
                     Err(error) => break Err(error.into()),
@@ -368,12 +368,15 @@ impl<R: ContactRepository> SessionRuntime<R> {
                 }
             }
             UiEffect::RetryContact(grant) => self.retry_contact(grant).await,
-            UiEffect::SetTransportMode(mode) => self.edit_settings(Edit::Mode(mode)).await?,
-            UiEffect::SetRelayEnabled { url, enabled } => {
-                self.edit_settings(Edit::Enable { url, enabled }).await?
+            UiEffect::SetTransportMode { revision, mode } => {
+                self.edit_settings(revision, Edit::Mode(mode)).await?
             }
-            UiEffect::AddRelay { url } => self.edit_settings(Edit::Add(url)).await?,
-            UiEffect::RemoveRelay { url } => self.edit_settings(Edit::Remove(url)).await?,
+            UiEffect::EditIroh { revision, edit } => {
+                self.edit_settings(revision, Edit::Iroh(edit)).await?
+            }
+            UiEffect::EditNostr { revision, edit } => {
+                self.edit_settings(revision, Edit::Nostr(edit)).await?
+            }
             UiEffect::Profile(intent) => self.handle_profile(intent)?,
             UiEffect::CopyText(text) => {
                 let command = match self.profile.copy(text) {
@@ -598,7 +601,7 @@ impl<R: ContactRepository> SessionRuntime<R> {
         .await
         {
             Ok(applied) => {
-                self.invalidate_friend();
+                self.invalidate_friend("Contacts changed. Search again");
                 self.publish_contacts();
                 if let Some(peer) = added {
                     let grant = self
@@ -719,16 +722,12 @@ fn log_ui_effect(effect: &UiEffect) {
         UiEffect::RemoveContact(_) => ("ui_effect_remove_contact", LogFields::default()),
         UiEffect::RemoveDevice(_) => ("ui_effect_remove_device", LogFields::default()),
         UiEffect::RetryContact(_) => ("ui_effect_retry_contact", LogFields::default()),
-        UiEffect::SetTransportMode(mode) => (
+        UiEffect::SetTransportMode { mode, .. } => (
             "ui_effect_set_transport_mode",
             LogFields::default().detail("path_mode", mode.as_str()),
         ),
-        UiEffect::SetRelayEnabled { enabled, .. } => (
-            "ui_effect_set_relay_enabled",
-            LogFields::default().detail("enabled", enabled.to_string()),
-        ),
-        UiEffect::AddRelay { .. } => ("ui_effect_add_relay", LogFields::default()),
-        UiEffect::RemoveRelay { .. } => ("ui_effect_remove_relay", LogFields::default()),
+        UiEffect::EditIroh { .. } => ("ui_effect_edit_iroh", LogFields::default()),
+        UiEffect::EditNostr { .. } => ("ui_effect_edit_nostr", LogFields::default()),
         UiEffect::CopyText(text) => (
             "ui_effect_copy_text",
             LogFields::default().detail("text_bytes", text.len().to_string()),
@@ -803,13 +802,9 @@ fn log_ui_command(command: &UiCommand) {
             "ui_command_show_status",
             LogFields::default().detail("message_bytes", message.len().to_string()),
         ),
-        UiCommand::RelaysReplaced(relays) => (
-            "ui_command_relays_replaced",
+        UiCommand::SettingsApplied { relays, .. } => (
+            "ui_command_settings_applied",
             LogFields::default().detail("relay_count", relays.len().to_string()),
-        ),
-        UiCommand::TransportModeChanged(mode) => (
-            "ui_command_transport_mode_changed",
-            LogFields::default().detail("path_mode", mode.as_str()),
         ),
         UiCommand::ClearChat(_) => ("ui_command_clear_chat", LogFields::default()),
     };
@@ -892,10 +887,25 @@ mod tests {
         domain::{
             connection::ContactConnectionState,
             contact::{Contact, GrantId},
+            relay::{IrohEdit, RelayServer, RelaySource},
         },
         network::identity::peer_id_from_secret,
         storage::{ProfileLock, StorageProfile, settings::SettingsPaths},
     };
+
+    fn initial_mode(mode: IrohPathMode) -> UiEffect {
+        UiEffect::SetTransportMode {
+            revision: SettingsRevision::default(),
+            mode,
+        }
+    }
+
+    fn initial_iroh(edit: IrohEdit) -> UiEffect {
+        UiEffect::EditIroh {
+            revision: SettingsRevision::default(),
+            edit,
+        }
+    }
 
     fn grant() -> Grant {
         Grant {
@@ -1135,6 +1145,7 @@ mod tests {
             ..Default::default()
         };
         let runtime = SessionRuntime {
+            settings_revision: SettingsRevision::default(),
             friend: friend::FriendSession::default(),
             profile: profile::ProfileSession::new(false),
             secret_key: alice_secret,
@@ -1243,14 +1254,17 @@ mod tests {
 
         fixture
             .effects
-            .send(UiEffect::SetTransportMode(IrohPathMode::RelayOnly))
+            .send(initial_mode(IrohPathMode::RelayOnly))
             .await
             .unwrap();
 
-        assert_eq!(
+        assert!(matches!(
             recv_non_connection_command(&fixture.commands).await,
-            UiCommand::TransportModeChanged(IrohPathMode::RelayOnly)
-        );
+            UiCommand::SettingsApplied {
+                transport_mode: crate::tui::TransportMode::Saved(IrohPathMode::RelayOnly),
+                ..
+            }
+        ));
 
         fixture.session.shutdown().await.unwrap();
     }
@@ -1261,10 +1275,14 @@ mod tests {
         let fixture = session_with_contact().await;
         fixture
             .effects
-            .send(UiEffect::SetTransportMode(IrohPathMode::Auto))
+            .send(initial_mode(IrohPathMode::Auto))
             .await
             .unwrap();
 
+        assert!(matches!(
+            recv_non_connection_command(&fixture.commands).await,
+            UiCommand::SettingsApplied { .. }
+        ));
         let command = recv_non_connection_command(&fixture.commands).await;
         match command {
             UiCommand::ShowStatus(message) => assert!(message.contains("already"), "{message}"),
@@ -1281,25 +1299,19 @@ mod tests {
         let added = "https://relay.example.test.".to_owned();
         fixture
             .effects
-            .send(UiEffect::AddRelay {
-                url: "https://relay.example.test.".to_owned(),
-            })
+            .send(initial_iroh(IrohEdit::Add(added.clone())))
             .await
             .unwrap();
 
-        let mut published = None;
-        for _ in 0..8 {
-            if let UiCommand::RelaysReplaced(relays) =
-                recv_non_connection_command(&fixture.commands).await
-            {
-                published = Some(relays);
-                break;
-            }
-        }
-        let relays = published.expect("relay rows must be republished");
+        let UiCommand::SettingsApplied {
+            revision, relays, ..
+        } = recv_non_connection_command(&fixture.commands).await
+        else {
+            panic!("relay rows must be republished")
+        };
         let row = relays
             .iter()
-            .find(|relay| relay.url == added)
+            .find(|relay| relay.origin == added)
             .expect("the added relay must be published");
         assert!(row.enabled);
         assert_eq!(row.source, RelaySource::User);
@@ -1307,15 +1319,18 @@ mod tests {
         // Disabling one of several enabled relays must publish it as disabled.
         fixture
             .effects
-            .send(UiEffect::SetRelayEnabled {
-                url: added.clone(),
-                enabled: false,
+            .send(UiEffect::EditIroh {
+                revision,
+                edit: IrohEdit::Enable {
+                    index: row.id,
+                    enabled: false,
+                },
             })
             .await
             .unwrap();
         let mut disabled = None;
         for _ in 0..8 {
-            if let UiCommand::RelaysReplaced(relays) =
+            if let UiCommand::SettingsApplied { relays, .. } =
                 recv_non_connection_command(&fixture.commands).await
             {
                 disabled = Some(relays);
@@ -1325,7 +1340,7 @@ mod tests {
         let relays = disabled.expect("relay rows must be republished");
         let row = relays
             .iter()
-            .find(|relay| relay.url == added)
+            .find(|relay| relay.origin == added)
             .expect("the relay must stay listed while disabled");
         assert!(!row.enabled);
 
@@ -1354,17 +1369,15 @@ mod tests {
         .unwrap();
 
         effects
-            .send(UiEffect::RemoveRelay {
-                url: user_relay.url.clone(),
-            })
+            .send(initial_iroh(IrohEdit::Remove { index: 1 }))
             .await
             .unwrap();
 
         let command = recv_command(&commands).await;
         match command {
-            UiCommand::RelaysReplaced(relays) => {
+            UiCommand::SettingsApplied { relays, .. } => {
                 assert_eq!(relays.len(), 1);
-                assert_eq!(relays[0].url, built_in.url);
+                assert_eq!(relays[0].origin, built_in.origin());
                 assert_eq!(relays[0].source, RelaySource::BuiltIn);
             }
             other => panic!("expected republished relay rows, got {other:?}"),
@@ -1375,7 +1388,7 @@ mod tests {
 
     /// The shipped set must survive a removal request.
     #[tokio::test]
-    async fn removing_a_built_in_relay_is_ignored() {
+    async fn removing_a_built_in_relay_is_rejected() {
         let secret = SecretKey::from_bytes(&[76; 32]);
         let built_in = RelayServer::new("https://built-in.example.test.", RelaySource::BuiltIn);
         let other = RelayServer::new("https://other.example.test.", RelaySource::User);
@@ -1395,13 +1408,13 @@ mod tests {
         .unwrap();
 
         effects
-            .send(UiEffect::RemoveRelay {
-                url: built_in.url.clone(),
-            })
+            .send(initial_iroh(IrohEdit::Remove { index: 0 }))
             .await
             .unwrap();
 
-        // Only user relays are removable, so nothing changes and nothing is published.
+        assert!(
+            matches!(recv_command(&commands).await, UiCommand::SettingsError(message) if message.contains("built-in"))
+        );
         assert!(
             tokio::time::timeout(Duration::from_millis(200), recv_command(&commands))
                 .await
@@ -1433,10 +1446,10 @@ mod tests {
         .unwrap();
 
         effects
-            .send(UiEffect::SetRelayEnabled {
-                url: relay.url.clone(),
+            .send(initial_iroh(IrohEdit::Enable {
+                index: 0,
                 enabled: false,
-            })
+            }))
             .await
             .unwrap();
 
@@ -1472,16 +1485,16 @@ mod tests {
         .unwrap();
 
         effects
-            .send(UiEffect::SetRelayEnabled {
-                url: relay.url.clone(),
+            .send(initial_iroh(IrohEdit::Enable {
+                index: 0,
                 enabled: false,
-            })
+            }))
             .await
             .unwrap();
 
         let command = recv_command(&commands).await;
         match command {
-            UiCommand::RelaysReplaced(relays) => {
+            UiCommand::SettingsApplied { relays, .. } => {
                 assert_eq!(relays.len(), 1);
                 assert!(!relays[0].enabled);
             }
@@ -1515,7 +1528,7 @@ mod tests {
         .unwrap();
 
         effects
-            .send(UiEffect::SetTransportMode(IrohPathMode::Auto))
+            .send(initial_mode(IrohPathMode::Auto))
             .await
             .unwrap();
 
@@ -1545,7 +1558,7 @@ mod tests {
         ] {
             fixture
                 .effects
-                .send(UiEffect::AddRelay { url: url.into() })
+                .send(initial_iroh(IrohEdit::Add(url.into())))
                 .await
                 .unwrap();
             let UiCommand::SettingsError(message) =
@@ -1654,7 +1667,7 @@ mod tests {
             .abort_session_for_test(pair.bob.endpoint().id())
             .await;
         pair.alice
-            .edit_settings(Edit::Mode(IrohPathMode::DirectOnly))
+            .handle_effect(initial_mode(IrohPathMode::DirectOnly))
             .await
             .unwrap();
         assert!(old.is_closed());
@@ -1662,10 +1675,13 @@ mod tests {
             pair.commands.try_recv(),
             Ok(UiCommand::ContactsReplaced(_))
         ));
-        assert_eq!(
+        assert!(matches!(
             pair.commands.try_recv().unwrap(),
-            UiCommand::TransportModeChanged(IrohPathMode::DirectOnly)
-        );
+            UiCommand::SettingsApplied {
+                transport_mode: crate::tui::TransportMode::Saved(IrohPathMode::DirectOnly),
+                ..
+            }
+        ));
         let UiCommand::SettingsError(message) = pair.commands.try_recv().unwrap() else {
             panic!("expected a transport warning");
         };
@@ -1706,13 +1722,16 @@ mod tests {
             .await
             .unwrap();
         pair.alice
-            .edit_settings(Edit::Mode(IrohPathMode::DirectOnly))
+            .handle_effect(initial_mode(IrohPathMode::DirectOnly))
             .await
             .unwrap();
         let commands = pair.commands.try_iter().collect::<Vec<_>>();
         assert!(commands.iter().any(|command| matches!(
             command,
-            UiCommand::TransportModeChanged(IrohPathMode::DirectOnly)
+            UiCommand::SettingsApplied {
+                transport_mode: crate::tui::TransportMode::Saved(IrohPathMode::DirectOnly),
+                ..
+            }
         )));
         assert!(commands.iter().any(|command|matches!(command,UiCommand::ContactsReplaced(rows) if rows[0].devices[0].connection_state==ContactConnectionState::Connecting)));
         assert!(!commands.iter().any(|command|matches!(command,UiCommand::ContactsReplaced(rows) if rows[0].devices[0].connection_state.is_connected())));

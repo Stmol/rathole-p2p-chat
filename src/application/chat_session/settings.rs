@@ -1,13 +1,14 @@
-//! One serialized settings transaction per UI edit. The store owns saved bytes,
-//! the running transport owns active mode, and only a successful swap changes
-//! the UI. A launch override remains temporary across all subsequent edits.
+//! Both networks use one byte-checked settings writer and revision. Iroh edits
+//! own endpoint replacement and rollback. A Nostr withdrawal may commit even
+//! when its file edit fails. No discovery edit replaces the chat endpoint.
 
 use super::{
-    AppliedTransport, ContactRepository, IrohPathMode, RelayServer, RelaySource, SessionRuntime,
-    UiCommand,
+    AppliedTransport, ContactRepository, IrohPathMode, PersistError, SessionRuntime,
+    SettingsRevision, UiCommand,
 };
 use crate::{
-    application::relay_views,
+    application::{launch_mode, relay_views},
+    domain::{nostr::NostrEdit, relay::IrohEdit},
     logging::{self, LogFields},
     network::chat::PATH_MODE_ENV,
     storage::settings::{StaleSettings, UncertainSettings},
@@ -22,23 +23,76 @@ struct RestoreFailed(String);
 
 pub(super) enum Edit {
     Mode(IrohPathMode),
-    Enable { url: String, enabled: bool },
-    Add(String),
-    Remove(String),
+    Iroh(IrohEdit),
+    Nostr(NostrEdit),
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("Could not verify publication permissions. Stop and reopen the profile before retrying.")]
+struct UnsafeConsent;
+
+const WITHDRAWN: &str = "Publication consent withdrawn for removed targets. Fresh approval required. Copies already sent may remain.";
+
 impl<R: ContactRepository> SessionRuntime<R> {
+    fn block_settings(&mut self, message: String) {
+        self.blocked = Some(message.clone());
+        self.invalidate_friend("Settings unavailable. Search paused until restart");
+        self.pause_profile();
+        self.emit(UiCommand::SettingsBlocked(message));
+    }
+
+    pub(super) fn settings_available(&mut self) -> bool {
+        if self.blocked.is_some() {
+            return false;
+        }
+        if let Err(error) = self.settings.verify_current() {
+            self.block_settings(format!(
+                "{error:#}. Settings edits blocked. Quit. {RECOVERY}"
+            ));
+            return false;
+        }
+        true
+    }
+
+    fn publish_settings(&mut self) {
+        self.settings_revision = self.settings_revision.next();
+        let saved = self.settings.settings();
+        self.emit(UiCommand::SettingsApplied {
+            revision: self.settings_revision,
+            relays: relay_views(saved.relays()),
+            nostr: saved.nostr().clone(),
+            transport_mode: launch_mode(
+                self.temporary_mode
+                    .then_some(self.transport_config.path_mode),
+                saved.mode(),
+            ),
+        });
+    }
+
     /// An unresolved durability error stops the event loop and propagates through
     /// session shutdown after terminal restoration. Other errors stay visible in
     /// the running UI, including the reason further edits may be blocked.
-    pub(super) async fn edit_settings(&mut self, edit: Edit) -> Result<()> {
+    pub(super) async fn edit_settings(
+        &mut self,
+        revision: SettingsRevision,
+        edit: Edit,
+    ) -> Result<()> {
         if let Some(reason) = &self.blocked {
             self.emit(UiCommand::SettingsBlocked(reason.clone()));
             return Ok(());
         }
+        if !self.settings_available() {
+            return Ok(());
+        }
+        if revision != self.settings_revision {
+            self.emit(UiCommand::SettingsError(
+                "Settings changed. Review the current rows and try again.".into(),
+            ));
+            return Ok(());
+        }
         if let Err(error) = self.apply_settings(edit).await {
             let fields = self.settings_fields();
-            if error.is::<UncertainSettings>() {
+            if error.is::<UncertainSettings>() || error.is::<UnsafeConsent>() {
                 logging::log_warn(
                     "session",
                     "settings_edit_failed",
@@ -54,8 +108,7 @@ impl<R: ContactRepository> SessionRuntime<R> {
                 };
                 logging::log_warn("session", "settings_edit_failed", fields.reason(reason));
                 let message = format!("{error:#}. Settings edits blocked. Quit. {RECOVERY}");
-                self.blocked = Some(message.clone());
-                self.emit(UiCommand::SettingsBlocked(message));
+                self.block_settings(message);
             } else {
                 logging::log_warn(
                     "session",
@@ -74,41 +127,80 @@ impl<R: ContactRepository> SessionRuntime<R> {
             .detail("temporary_mode", self.temporary_mode.to_string())
     }
 
+    fn apply_nostr(&mut self, edit: NostrEdit) -> Result<()> {
+        let saved = self.settings.settings();
+        let next = saved.edit_nostr(edit)?;
+        let previous = saved.nostr();
+        let search = previous.search() != next.search();
+        let publish = previous.publication_relays().ne(next.publication_relays());
+        let hints = super::profile::hints(previous) != super::profile::hints(&next);
+        if search {
+            self.invalidate_friend("Search destinations changed. Review destinations again");
+        }
+        self.invalidate_profile(hints, publish);
+        let result = self
+            .repository
+            .book()
+            .save_session_nostr(&mut self.settings, next);
+        let saved = match result {
+            Err(PersistError::Stop(_)) => return Err(UnsafeConsent.into()),
+            Err(PersistError::Unchanged(error)) => {
+                self.refresh_profile().map_err(|_| UnsafeConsent)?;
+                if error.is::<StaleSettings>() {
+                    return Err(error);
+                }
+                anyhow::bail!(
+                    "Nostr settings unchanged. Could not update publication permissions. Check Profile."
+                );
+            }
+            Ok(saved) => saved,
+        };
+        self.refresh_profile().map_err(|_| UnsafeConsent)?;
+        let warning = if saved.withdrawn {
+            saved.file.context(WITHDRAWN)?
+        } else {
+            saved.file?
+        };
+        self.publish_settings();
+        if saved.withdrawn || warning.is_some() {
+            let messages = saved
+                .withdrawn
+                .then_some(WITHDRAWN)
+                .into_iter()
+                .chain(warning.as_deref())
+                .collect::<Vec<_>>();
+            self.emit(UiCommand::SettingsError(messages.join(" ")));
+        }
+        Ok(())
+    }
+
     async fn apply_settings(&mut self, edit: Edit) -> Result<()> {
         let saved = self.settings.settings();
         let active = self.transport_config.path_mode;
-        let mut mode = active;
-        let mut relays = saved.relays().to_vec();
-        match edit {
+        let (mode, candidate) = match edit {
             Edit::Mode(requested) if requested == active => {
+                self.publish_settings();
                 self.emit(UiCommand::ShowStatus(format!(
                     "Transport already {}",
                     active.as_str()
                 )));
                 return Ok(());
             }
-            Edit::Mode(requested) => mode = requested,
-            Edit::Enable { url, enabled } => {
-                let row = relays
-                    .iter_mut()
-                    .find(|row| row.url == url)
-                    .context("Relay no longer configured")?;
-                row.enabled = enabled;
+            Edit::Mode(requested) => {
+                let saved_mode = if self.temporary_mode {
+                    saved.mode()
+                } else {
+                    requested
+                };
+                (
+                    requested,
+                    saved.with_policy(saved_mode, saved.relays().to_vec())?,
+                )
             }
-            Edit::Add(url) => relays.push(RelayServer::new(url, RelaySource::User)),
-            Edit::Remove(url) => {
-                relays.retain(|row| row.url != url || row.source != RelaySource::User)
-            }
-        }
-        if active == mode && relays == saved.relays() {
-            return Ok(());
-        }
-        let saved_mode = if self.temporary_mode {
-            saved.mode()
-        } else {
-            mode
+            Edit::Iroh(edit) => (active, saved.edit_iroh(edit)?),
+            Edit::Nostr(edit) => return self.apply_nostr(edit),
         };
-        let candidate = saved.with_policy(saved_mode, relays)?;
+        let saved_mode = candidate.mode();
         if !candidate.relays().iter().any(|row| row.enabled) {
             ensure!(
                 !mode.uses_relay(),
@@ -135,7 +227,11 @@ impl<R: ContactRepository> SessionRuntime<R> {
         let applied = match self.rebuild_transport(mode).await {
             Ok(applied) => applied,
             Err(bind) => {
-                let mut message = format!("{bind}. {} remains active.", active.as_str());
+                let mut message = format!(
+                    "Iroh: {}. {} remains active.",
+                    logging::safe_diagnostic(bind.to_string()),
+                    active.as_str()
+                );
                 if let Some(previous) = rollback {
                     match self.settings.restore(previous) {
                         Ok(warning) => {
@@ -152,13 +248,10 @@ impl<R: ContactRepository> SessionRuntime<R> {
                 anyhow::bail!("{}", warnings.join(" "));
             }
         };
+        self.publish_settings();
         let event = if active != mode {
-            self.emit(UiCommand::TransportModeChanged(mode));
             "transport_mode_applied"
         } else {
-            self.emit(UiCommand::RelaysReplaced(relay_views(
-                self.settings.settings().relays(),
-            )));
             "relay_configuration_applied"
         };
         let fields = self.settings_fields().detail(
@@ -166,7 +259,10 @@ impl<R: ContactRepository> SessionRuntime<R> {
             self.settings.settings().relays().len().to_string(),
         );
         if let AppliedTransport::PreviousShutdownFailed(error) = applied {
-            warnings.push(format!("Previous transport: {error}"));
+            warnings.push(format!(
+                "Previous Iroh transport: {}",
+                logging::safe_diagnostic(error.to_string())
+            ));
         }
         if warnings.is_empty() {
             logging::log_event("session", event, fields.status("ok"));

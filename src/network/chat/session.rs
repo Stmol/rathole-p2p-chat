@@ -722,7 +722,8 @@ impl SessionActor {
                         if self.primary.is_some() {
                             return;
                         }
-                        self.dial.record_failure(error.to_string());
+                        self.dial
+                            .record_failure(logging::safe_diagnostic(error.to_string()));
                         // Schedule before publishing so the state-change update
                         // already carries the retry deadline, and so an
                         // unchanged state needs only the explicit refresh below.

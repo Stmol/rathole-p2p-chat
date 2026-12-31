@@ -1,4 +1,5 @@
 mod friend;
+mod settings;
 use super::super::{
     ChatSession, ChatSessionStartup, Contacts, UiEffect,
     tests::{connect_routes, recv_command},
@@ -43,11 +44,14 @@ impl Fixture {
         self.session.transport.shutdown().await.unwrap();
     }
     async fn start(book: ContactBook) -> Self {
+        Self::direct(book, crate::network::chat::IrohPathMode::DirectOnly).await
+    }
+    async fn direct(book: ContactBook, saved: crate::network::chat::IrohPathMode) -> Self {
         let lock = book.lock.clone();
         let mut settings = lock.settings(PROFILE).unwrap().adopt(lock.clone()).unwrap();
         let mode = crate::network::chat::IrohPathMode::DirectOnly;
         settings
-            .save(settings.settings().with_policy(mode, vec![]).unwrap())
+            .save(settings.settings().with_policy(saved, vec![]).unwrap())
             .unwrap();
         let (identity, _) = account::bootstrap(PROFILE, &lock).unwrap();
         let startup = ChatSessionStartup {
@@ -55,7 +59,7 @@ impl Fixture {
             contacts: Contacts::from_snapshot(book.current().unwrap()),
             repository: book,
             settings,
-            temporary_mode: false,
+            temporary_mode: saved != mode,
             transport: ChatTransportConfig {
                 path_mode: mode,
                 ..Default::default()
@@ -201,6 +205,17 @@ async fn pending_cannot_open_and_linked_cannot_control_publication() {
     let mut app = Fixture::start(open(&home)).await;
     assert_eq!(app.view().role, ProfileRole::Linked);
     assert!(app.view().targets.is_empty());
+    app.nostr(crate::domain::nostr::NostrEdit::Add(
+        "ws://127.0.0.1:7777".into(),
+    ))
+    .await;
+    let index = app.session.settings.settings().nostr().rows().len() - 1;
+    app.nostr(crate::domain::nostr::NostrEdit::Publish {
+        index,
+        enabled: true,
+    })
+    .await;
+    assert!(app.view().targets.is_empty());
     let id = RequestId(7);
     app.action(Copy(id));
     assert_eq!(app.session.profile.clipboard, [owner.npub()]);
@@ -252,6 +267,9 @@ async fn approved_exact_bytes_resume_after_restart_without_profile_and_only_once
     assert!(matches!(app.updates().last(), Some(Failed(..))));
     assert!(app.view().publication.is_none());
     std::fs::write(app.session.settings.config_path(), original).unwrap();
+    assert!(app.session.blocked.is_some());
+    app.close().await;
+    let mut app = Fixture::start(open(&home)).await;
     app.action(review);
     app.advance().await;
     let Some(Preview::Publication(_, review)) = &app.session.profile.preview else {
@@ -461,6 +479,19 @@ async fn stalled_publication_and_search_do_not_block_chat_shutdown_or_repeat_sen
         .unwrap();
     let (mut search, request) = timeout(LIMIT, server.request()).await.unwrap();
     assert_eq!(request[0], "REQ");
+    // Independent discovery edits do not interrupt either live chat or
+    // an already authorised submission to another destination.
+    app.effects
+        .send(UiEffect::EditNostr {
+            revision: Default::default(),
+            edit: crate::domain::nostr::NostrEdit::Add("ws://127.0.0.1:7777".into()),
+        })
+        .await
+        .unwrap();
+    while !matches!(
+        recv_command(&app.commands).await,
+        UiCommand::SettingsApplied { .. }
+    ) {}
     app.effects
         .send(UiEffect::SendText {
             contact_id: grant.contact,
