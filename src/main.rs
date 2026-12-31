@@ -17,7 +17,7 @@ fn main() -> anyhow::Result<()> {
 }
 
 fn run(cli: Cli, runtime: Runtime) -> anyhow::Result<()> {
-    let discovery = matches!(cli.command, Some(Command::Discover(_)));
+    let discovery = uses_discovery(&cli);
     let result = runtime.block_on(application::run(cli));
     if discovery {
         // A timed-out DNS future can leave getaddrinfo running in the blocking
@@ -27,11 +27,21 @@ fn run(cli: Cli, runtime: Runtime) -> anyhow::Result<()> {
     result
 }
 
+fn uses_discovery(cli: &Cli) -> bool {
+    matches!(cli.command, None | Some(Command::Discover(_)))
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::mpsc;
 
     use super::*;
+
+    #[test]
+    fn tui_uses_the_bounded_dns_shutdown_path() {
+        assert!(uses_discovery(&Cli::parse_from(["rathole"])));
+        assert!(!uses_discovery(&Cli::parse_from(["rathole", "account"])));
+    }
 
     #[test]
     fn discovery_error_returns_while_blocking_work_is_still_pending() {

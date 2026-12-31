@@ -74,13 +74,25 @@ pub(in crate::storage) struct Session {
 
 impl Session {
     pub(in crate::storage) fn active(self) -> Result<(Identity, Repository)> {
-        let authority = match self.local.role() {
+        let identity = Identity::verified(&self.local, self.device, self.created, self.keys)?;
+        Ok((identity, self.repository))
+    }
+}
+
+impl Identity {
+    pub(in crate::storage) fn verified(
+        local: &LocalIdentity,
+        device: Secret,
+        created: bool,
+        keys: Option<Keys>,
+    ) -> Result<Self> {
+        let authority = match local.role() {
             Role::Pending(_) => anyhow::bail!(
                 "device link pending; repeat devices request for the same owner or complete devices link. If declined, use a fresh device identity"
             ),
             Role::Linked(json) => Authority::Linked(Box::new(VerifiedInvitation::parse(json)?)),
             Role::Owner(proof) => Authority::Owner {
-                keys: self.keys.expect("verified owner signer"),
+                keys: keys.expect("verified owner signer"),
                 roster: proof
                     .as_deref()
                     .map(VerifiedInvitation::parse)
@@ -88,15 +100,12 @@ impl Session {
                     .map(Box::new),
             },
         };
-        Ok((
-            Identity {
-                device: self.device,
-                created: self.created,
-                account_id: self.local.account(),
-                authority,
-            },
-            self.repository,
-        ))
+        Ok(Self {
+            device,
+            created,
+            account_id: local.account(),
+            authority,
+        })
     }
 }
 
@@ -124,7 +133,10 @@ impl Credentials {
         })
     }
 
-    pub(super) fn verify(&self, local: &LocalIdentity) -> Result<(Secret, Option<Keys>)> {
+    pub(in crate::storage) fn verify(
+        &self,
+        local: &LocalIdentity,
+    ) -> Result<(Secret, Option<Keys>)> {
         let device = self
             .device
             .load()?

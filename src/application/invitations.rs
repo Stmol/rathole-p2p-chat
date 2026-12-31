@@ -179,8 +179,27 @@ pub(super) fn issue(
     mut repository: Repository,
     identity: Identity,
     change: Change,
-    mut now: Timestamp,
+    now: Timestamp,
 ) -> Result<VerifiedInvitation> {
+    let (expected, invitation) = prepare(identity, change, now)?;
+    if matches!(expected.role(), Role::Owner(Some(json)) if *json == invitation.json()) {
+        ensure!(
+            repository.load()?.local == expected,
+            "owner roster changed since bootstrap"
+        );
+    } else {
+        repository.save_roster(&expected, &invitation)?;
+    }
+    Ok(invitation)
+}
+
+/// Return only the public precondition and signed result. Persisting the
+/// result still requires the live writer to match the precondition.
+pub(super) fn prepare(
+    identity: Identity,
+    change: Change,
+    mut now: Timestamp,
+) -> Result<(LocalIdentity, VerifiedInvitation)> {
     let Identity {
         authority,
         account_id,
@@ -203,11 +222,7 @@ pub(super) fn issue(
         );
         if previous.revision() == now.as_secs() {
             if matches!(change, Change::Renew) {
-                ensure!(
-                    repository.load()?.local == expected,
-                    "owner roster changed since bootstrap"
-                );
-                return Ok(previous.clone());
+                return Ok((expected, previous.clone()));
             }
             // Nostr orders addressable events by whole seconds. A mutation
             // must strictly advance the timestamp without signing future events.
@@ -220,8 +235,7 @@ pub(super) fn issue(
         }
     }
     let invitation = VerifiedInvitation::update(signer, &device, previous, change, now)?;
-    repository.save_roster(&expected, &invitation)?;
-    Ok(invitation)
+    Ok((expected, invitation))
 }
 
 #[cfg(test)]

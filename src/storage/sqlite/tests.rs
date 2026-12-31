@@ -1,4 +1,5 @@
 mod ownership;
+mod profile;
 
 use std::{fs, path::Path};
 
@@ -139,7 +140,7 @@ fn private_creation_and_reopen_enforce_sqlite_policy() {
         };
         let db = repo.connection.as_ref().unwrap();
         let integer = |sql| db.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
-        assert_eq!(integer("PRAGMA user_version"), 3);
+        assert_eq!(integer("PRAGMA user_version"), 4);
         assert_eq!(integer("PRAGMA foreign_keys"), 1);
         assert_eq!(integer("PRAGMA synchronous"), 3);
         assert_eq!(integer("PRAGMA busy_timeout"), 0);

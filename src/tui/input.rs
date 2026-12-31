@@ -37,6 +37,15 @@ pub(super) fn action_for_event(context: Option<InputContext>, event: Event) -> A
 /// panel's normal command map.
 fn action_for_key(context: InputContext, key: KeyEvent) -> Action {
     if context.overlay_open {
+        if context.profile_open {
+            match key.code {
+                KeyCode::Tab | KeyCode::Down => return Action::Navigate(1),
+                KeyCode::BackTab | KeyCode::Up => return Action::Navigate(-1),
+                KeyCode::PageUp => return Action::Page(-1),
+                KeyCode::PageDown => return Action::Page(1),
+                _ => {}
+            }
+        }
         if context.overlay_text_entry {
             return overlay_text_action(key);
         }
@@ -53,6 +62,7 @@ fn action_for_key(context: InputContext, key: KeyEvent) -> Action {
     match key.code {
         KeyCode::Char('1') => return Action::SelectSidebarTab(SidebarTab::Contacts),
         KeyCode::Char('2') => return Action::SelectSidebarTab(SidebarTab::Relays),
+        KeyCode::Char('p') => return Action::OpenProfile,
         _ => {}
     }
     normal_action(context, key)
@@ -61,6 +71,7 @@ fn action_for_key(context: InputContext, key: KeyEvent) -> Action {
 /// Maps navigation and activation keys while a non-text overlay is open.
 fn overlay_action(key: KeyEvent) -> Action {
     match key.code {
+        KeyCode::Char('y') if key.modifiers == KeyModifiers::NONE => Action::ConfirmReview,
         KeyCode::Char('j') | KeyCode::Down => Action::Navigate(1),
         KeyCode::Char('k') | KeyCode::Up => Action::Navigate(-1),
         KeyCode::Char('h') | KeyCode::Left => Action::Navigate(-1),
@@ -172,6 +183,7 @@ mod tests {
             focus,
             chat_mode,
             overlay_open,
+            profile_open: false,
             overlay_text_entry,
         }
     }

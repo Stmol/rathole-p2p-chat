@@ -78,9 +78,19 @@ fn open_lock(directory: &Path, name: &str) -> Result<File> {
 pub(crate) struct ProfileLock {
     _file: File,
     directory: PathBuf,
+    database: std::sync::Mutex<()>,
 }
 
 impl ProfileLock {
+    /// SQLite uses a rollback journal and zero busy timeout. Background
+    /// readers of a live book must not overlap a writer's commit or recovery.
+    /// Never wait for identity, credentials or network while holding this guard.
+    pub(crate) fn database_access(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.database
+            .lock()
+            .expect("profile database access poisoned")
+    }
+
     pub(crate) fn settings(&self, profile: StorageProfile) -> Result<settings::SettingsPaths> {
         settings::SettingsPaths::new(profile, &self.directory)
     }
@@ -93,6 +103,7 @@ impl ProfileLock {
         Ok(Self {
             _file: file,
             directory: directory.to_owned(),
+            database: std::sync::Mutex::new(()),
         })
     }
 }

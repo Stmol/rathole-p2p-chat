@@ -22,6 +22,13 @@ pub fn has_secret_prefix(text: &str) -> bool {
     })
 }
 
+/// Local display names and pasted fragments can embed a secret after
+/// arbitrary Unicode text, including punctuation without whitespace.
+pub fn contains_secret(text: &str) -> bool {
+    text.char_indices()
+        .any(|(index, _)| has_secret_prefix(&text[index..]))
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PublicProfile {
     account: AccountId,

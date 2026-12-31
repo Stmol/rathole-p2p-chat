@@ -4,6 +4,9 @@
 
 ### Added
 
+- Press `p` to edit a local display name, copy your Nostr ID or review optional public hints before sharing an `nprofile`. Skip setup with `Esc` to start chatting without publishing.
+- Primary devices can review, publish, refresh and stop a signed device list in Profile. Check confirmations and renewal status per account, with results for each relay and optional retries across restarts. Stopping cannot erase remote copies.
+
 - Opt into public discovery with `rathole discover publish` on a selected Nostr relay. Publication exposes active and withdrawn device IDs. Find friends by npub or a hosted NIP-05 name with `discover lookup`, then confirm their full npub with `discover add` to grant access.
 
 - Link additional devices without sharing the owner's account key. Use `rathole devices` for offline requests, approval, linking, listing and withdrawal. Friends must accept the updated roster for a withdrawal to take effect.
@@ -14,7 +17,9 @@
 
 ### Changed
 
-- **Profile compatibility.** Chat startup upgrades `config.toml` to v2 with [separate Nostr preferences](docs/development.md#nostr-preferences). Existing databases upgrade to SQLite schema v3 for discovery evidence and per-relay publication decisions. Earlier readers cannot open the upgraded files. Publication stays off until explicitly approved. The multi-relay service has no TUI controls yet. CLI discovery still uses only the specified relay and never schedules retries.
+- **One-way upgrade to SQLite v4.** Local display names stay on this installation. Clients limited to v3 or earlier cannot reopen the upgraded database.
+
+- **Profile compatibility.** Chat startup upgrades `config.toml` to v2 with [separate Nostr preferences](docs/development.md#nostr-preferences). SQLite retains discovery evidence and per-relay publication decisions. Earlier readers cannot open the upgraded files. Publication stays off until explicitly approved. CLI discovery still uses only the specified relay and never schedules retries.
 
 - Each verified contact now has one conversation, draft and unread count across approved devices. Each manual send targets one connected device. A missing approval is shown separately from uncertain delivery. Use **Next device** to inspect, reconnect or remove one device, or **Remove contact** to revoke all its devices.
 

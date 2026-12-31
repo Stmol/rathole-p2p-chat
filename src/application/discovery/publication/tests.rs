@@ -374,6 +374,26 @@ async fn matching_ok_requires_a_committed_write_and_owner_authority() {
 }
 
 #[tokio::test]
+async fn expired_or_superseded_review_does_not_authorise_a_send() {
+    let home = tempfile::tempdir().unwrap();
+    let mut book = open(&home);
+    let (_server, relay) = LocalRelay::start(book.current().unwrap().local.account()).await;
+    configure(&mut book, std::slice::from_ref(&relay));
+    let review = book
+        .review_at(vec![relay.clone()], Retry::Once, start())
+        .unwrap();
+    let expiry = review.preview().expires_at;
+    assert!(review.approve_at(&mut book, at(expiry)).is_err());
+    let old = book
+        .review_at(vec![relay.clone()], Retry::Once, start())
+        .unwrap();
+    let newer = book.review_at(vec![relay], Retry::Once, at(101)).unwrap();
+    assert_ne!(old.signed_event(), newer.signed_event());
+    assert!(old.approve_at(&mut book, at(101)).is_err());
+    assert!(book.status_at(at(101)).unwrap().is_none());
+}
+
+#[tokio::test]
 async fn stale_review_cannot_replace_newer_consent_and_retry_can_finish_after_restart() {
     let home = tempfile::tempdir().unwrap();
     let mut book = open(&home);

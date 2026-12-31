@@ -22,9 +22,9 @@ The first client is a Rust terminal application. Future compatible clients may b
 that opens your identity moves public account data and contacts into
 `rathole.db`. Rathole verifies existing permissions and saves the original
 public files in `legacy-backup/`. Older clients cannot open the migrated
-account. Existing SQLite profiles upgrade to schema v3. Chat startup
+account. Existing SQLite profiles upgrade to schema v4. Chat startup
 also upgrades `config.toml` to version 2. Clients limited to SQLite
-schema v2 or TOML v1 cannot read the corresponding upgraded file.
+schema v3 or earlier, or TOML v1, cannot read the corresponding upgraded file.
 Keep using the current client and see
 [profile migration and recovery](docs/development.md#profile-migration-and-recovery)
 if startup fails.
@@ -39,6 +39,27 @@ identifier alone cannot restore a lost account.
 In the Contacts list, press `x` and choose **My identity** to see both IDs.
 Press `Enter` to copy the Iroh peer ID or `Esc` to close without copying.
 Creating an account does not publish it to Nostr or change existing contacts.
+
+### Profile and sharing (unreleased)
+
+An unnamed profile opens **Welcome to Rathole**. Type a display name and
+press `Enter` to save it offline, or press `Esc` to skip this session.
+The name stays on this installation. It never appears in messages, exports
+or public events and does not create a searchable or verified address.
+When publication is available, **Save and review discovery** saves the name
+before opening a separate review. It grants no permission to publish.
+
+Press `p` in normal mode or choose **Profile** from the Contacts menu.
+Use `Tab` and `Shift+Tab` or the up and down arrows to select controls,
+`Enter` to activate them and `PgUp` and `PgDn` to read long text.
+`Esc` closes Profile and preserves your draft.
+
+**Copy Nostr ID** and the default **Share profile** action copy only
+the bare `npub` offline. To include public relay hints, select each URL
+and choose **Review sharing**. This checks DNS for the selected names.
+Read the full account key and ordered URLs, then press `y` to copy
+the `nprofile` once. The next share starts with no hints selected.
+Sharing never publishes a device list.
 
 ### Private invitations (unreleased)
 
@@ -127,14 +148,31 @@ invitation can still reveal those links. Publication starts off.
 Set `relay` to a trusted Nostr relay's `wss://` URL. Each CLI command
 uses only the Nostr relay you specify. Publishing from the CLI is a
 one-time request with no scheduled retries.
-Close the TUI to publish or add a friend. Only the primary can publish.
+Close the TUI before using the CLI to publish or add a friend.
+Only the primary can publish.
 
 The [multi-relay discovery service](docs/development.md#profile-backed-discovery)
 can compare signed responses and track publication per relay. Its
 [Nostr preferences](docs/development.md#nostr-preferences) apply only
 to that service. Selecting a relay grants no permission to publish
-or share its URL. The TUI has no discovery controls yet. Its Relays tab
-configures Iroh chat transport.
+or share its URL. The Relays tab configures Iroh chat transport separately.
+
+In **Profile**, choose **Publish** or **Refresh publication** and select
+the exact eligible destinations. Preparing a newer signed roster cancels
+retries for the previous one even if you dismiss review. Read the device
+counts, expiry, revision, full account key, destinations and retry choice.
+Press `y` at the end of the review to authorise this roster. By default
+each relay gets one attempt. Opting into transient retries allows two more
+attempts after 5 and 30 seconds, including across restart.
+
+Closing Profile leaves approved work running. Check each relay's result,
+attempts and next scheduled time. **Complete** means all selected relays
+confirmed, **Partial** means some did and **Unconfirmed** means none did.
+No response guarantees global visibility. Renewal is due in the final
+24 hours. Expiry does not withdraw existing chat permissions.
+**Stop publication** and `y` cancel remaining work without deleting remote
+copies or changing search permission. Linked devices can share the account
+key but cannot control or observe the primary's publication.
 
 ```sh
 rathole discover publish --relay "$relay"

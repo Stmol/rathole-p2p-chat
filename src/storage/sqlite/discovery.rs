@@ -4,6 +4,7 @@
 
 use super::{Repository, Role, Snapshot, evidence};
 use crate::{
+    domain::account_profile::Outcome,
     domain::nostr::{MAX_RELAYS, NostrPolicy, Relay},
     invitation::VerifiedInvitation,
 };
@@ -73,15 +74,6 @@ pub(crate) struct Target {
     pub(crate) attempt: u8,
     started: Option<Timestamp>,
     failed: Option<Timestamp>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Outcome {
-    Queued,
-    Interrupted,
-    Unconfirmed,
-    Failed,
-    Accepted,
 }
 
 impl Outcome {

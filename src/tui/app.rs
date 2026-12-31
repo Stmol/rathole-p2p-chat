@@ -7,7 +7,10 @@
 
 use std::time::Instant;
 
+mod profile;
+
 use crate::domain::{
+    account_profile::{ProfileIntent, ProfileUpdate},
     connection::ContactConnectionState,
     contact::{ContactId, Grant},
     identity::PeerId,
@@ -45,6 +48,7 @@ use super::{
 /// event loop, so rendering itself stays free of side effects.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum UiEffect {
+    Profile(ProfileIntent),
     /// Persists a validated new contact before it appears in the list.
     PersistContact(PeerId),
     /// Removes a contact from storage and the live allowlist.
@@ -79,6 +83,7 @@ pub(crate) enum UiEffect {
 /// cannot observe a partially applied session update.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum UiCommand {
+    Profile(ProfileUpdate),
     /// Reconcile visible rows without transferring conversation ownership.
     ContactsReplaced(Vec<ContactView>),
     ContactAdded(ContactId),
@@ -169,7 +174,7 @@ impl TuiApp {
         Self::new(
             TuiData {
                 own_peer_id: peer_id_from_secret(&iroh::SecretKey::from_bytes(&[1; 32])),
-                own_account_id: crate::tui::tests::account_id(),
+                profile: crate::tui::tests::profile(),
                 contacts: Vec::new(),
                 relays: Vec::new(),
                 transport_mode: TransportMode::Saved(IrohPathMode::Auto),
@@ -202,7 +207,7 @@ impl TuiApp {
     pub(crate) fn show_identity(&mut self) {
         self.overlay.overlay = Some(Overlay::Identity {
             peer_id: self.data.own_peer_id.clone(),
-            account_id: self.data.own_account_id,
+            account_id: self.data.profile.account,
         });
     }
 
@@ -218,11 +223,17 @@ impl TuiApp {
             focus: self.focus,
             chat_mode: self.chat.mode,
             overlay_open: self.overlay_open(),
+            profile_open: self.overlay.profile.is_some() && self.overlay.settings_error.is_none(),
             overlay_text_entry: self.overlay.settings_error.is_none()
-                && matches!(
-                    self.overlay.overlay,
-                    Some(Overlay::AddContact { .. }) | Some(Overlay::AddRelay { .. })
-                ),
+                && (self
+                    .overlay
+                    .profile
+                    .as_ref()
+                    .is_some_and(|state| state.editing())
+                    || matches!(
+                        self.overlay.overlay,
+                        Some(Overlay::AddContact { .. }) | Some(Overlay::AddRelay { .. })
+                    )),
         }
     }
 
@@ -335,7 +346,9 @@ impl TuiApp {
     }
 
     pub(crate) fn overlay_open(&self) -> bool {
-        self.overlay.overlay.is_some() || self.overlay.settings_error.is_some()
+        self.overlay.profile.is_some()
+            || self.overlay.overlay.is_some()
+            || self.overlay.settings_error.is_some()
     }
 
     pub(crate) fn settings_error(&self) -> Option<&SettingsError> {
@@ -347,6 +360,16 @@ impl TuiApp {
             self.status = None;
         }
         if action == Action::Quit {
+            // Shutdown can win the session's select before it receives Stop.
+            // Require a fresh quit after the user can see the outcome.
+            if self
+                .overlay
+                .profile
+                .as_ref()
+                .is_some_and(|state| state.stopping())
+            {
+                return;
+            }
             self.should_quit = true;
             return;
         }
@@ -358,12 +381,15 @@ impl TuiApp {
             }
             return;
         }
+        if self.overlay.profile.is_some() {
+            self.update_profile(action);
+            return;
+        }
         if self.overlay.overlay.is_some() {
             self.update_overlay(action);
             return;
         }
         match action {
-            Action::Quit => self.should_quit = true,
             Action::FocusNext => self.set_focus(self.focus.next()),
             Action::FocusPrevious => self.set_focus(self.focus.previous()),
             Action::FocusList => self.set_focus(Panel::List),
@@ -374,6 +400,7 @@ impl TuiApp {
             Action::Navigate(delta) => self.navigate(delta),
             Action::Page(delta) => self.page(delta),
             Action::OpenContextMenu => self.open_context_menu(),
+            Action::OpenProfile => self.open_profile(),
             Action::EnterInsert if self.active_contact().is_some() => {
                 self.chat.mode = ChatMode::Insert;
                 self.edit_active_chat(TextEditor::move_to_end);
@@ -601,6 +628,7 @@ impl TuiApp {
                             }
                         }
                     }
+                    actions.push((MenuAction::Profile, "Profile (p)", true));
                     actions.push((MenuAction::ShowIdentity, "My identity", true));
                     Some(actions)
                 }
@@ -672,6 +700,7 @@ impl TuiApp {
     fn menu_action_enabled(data: &TuiData, action: &MenuAction) -> bool {
         match action {
             MenuAction::CopyOwnId
+            | MenuAction::Profile
             | MenuAction::ShowIdentity
             | MenuAction::AddContact
             | MenuAction::AddRelay => true,
@@ -748,6 +777,7 @@ impl TuiApp {
                         match action {
                             MenuAction::CopyOwnId => self.copy_own_peer_id(),
                             MenuAction::ShowIdentity => self.show_identity(),
+                            MenuAction::Profile => self.open_profile(),
                             MenuAction::AddContact => {
                                 self.open_add_contact();
                             }
@@ -972,6 +1002,7 @@ impl TuiApp {
             }
             MenuAction::ClearChat(id) => self.apply_command(UiCommand::ClearChat(id)),
             MenuAction::CopyOwnId
+            | MenuAction::Profile
             | MenuAction::ShowIdentity
             | MenuAction::AddContact
             | MenuAction::AddRelay => {}
@@ -981,6 +1012,7 @@ impl TuiApp {
     pub(crate) fn apply_command(&mut self, command: UiCommand) {
         log_ui_command_applied(&command);
         match command {
+            UiCommand::Profile(update) => self.apply_profile(update),
             UiCommand::ShowStatus(message) => self.status = Some(message),
             UiCommand::SettingsBlocked(message) => {
                 self.data.transport_mode =
@@ -1294,6 +1326,7 @@ impl TuiApp {
 
 fn log_ui_command_applied(command: &UiCommand) {
     let (event, fields) = match command {
+        UiCommand::Profile(_) => ("ui_command_profile_applied", LogFields::default()),
         UiCommand::ContactAdded(id) => ("ui_command_contact_added_applied", contact_log(*id)),
         UiCommand::ContactAlreadyExists(id) => (
             "ui_command_contact_already_exists_applied",
@@ -1439,7 +1472,7 @@ mod tests {
                 .iter()
                 .map(|(_, label, _)| *label)
                 .collect::<Vec<_>>(),
-            vec!["Copy my ID", "Add contact", "My identity"]
+            vec!["Copy my ID", "Add contact", "Profile (p)", "My identity"]
         );
     }
 
@@ -1514,7 +1547,7 @@ mod tests {
         app.show_identity();
         let identity = Overlay::Identity {
             peer_id: own.clone(),
-            account_id: app.data.own_account_id,
+            account_id: app.data.profile.account,
         };
         assert_eq!(app.overlay_props().overlay, Some(&identity));
         app.update(Action::Activate);

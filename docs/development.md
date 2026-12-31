@@ -142,16 +142,26 @@ use mode `0600`.
    `profile-migration.json` as a completion record. Keep it and the marker
    with the database. Relay settings and `config.initialized` stay separate.
 
-**Existing SQLite profiles** upgrade to schema v3. Fresh profiles
-start at v3. The `sqlite-v1` marker still records the original switch to
+**Existing SQLite profiles** upgrade to schema v4. Fresh profiles
+start at v4. The `sqlite-v1` marker still records the original switch to
 SQLite and stays unchanged. Rathole finishes any interrupted adoption
 before upgrading the installed database. Under both locks it verifies the
 old schema, decisions and credentials. It assigns local contact and grant
-IDs for v1 or preserves every existing v2 ID, counter and alias. The same
-transaction creates empty discovery tables with no bindings or consent.
+IDs for v1 or preserves every existing ID, counter and alias. Upgrading
+v1 or v2 creates empty discovery tables. Upgrading v3 preserves signed
+evidence, address bindings, consent, publication attempts and acknowledgements.
+The same transaction adds an unset local name to the account record.
 Rathole reopens the database and compares the complete result before use.
 Independent devices stay independent, including those in an old signed
 roster. The settings file upgrades independently.
+
+The display name is local to this profile. It is not a verified address and
+never enters a roster, shared identifier or chat frame. Owner and linked
+devices can save a nonblank name of up to 128 UTF-8 bytes. The client
+rejects control characters, line separators, bidirectional controls and
+recognisable Nostr secret prefixes. A successful `devices request` that
+switches a clean owner to a pending role clears the former account's name
+atomically. Pending devices stay unnamed until linked and renamed locally.
 
 **After interruption**, stop other instances and restart the same current
 client with the same profile. For pending devices, repeat the original
@@ -160,11 +170,11 @@ verification. If Rathole reports changed sources, conflicting artifacts or
 an incomplete database, leave the files in place. Never promote staging
 files manually, delete journals or clear markers to force a new import.
 
-If an upgrade error reports an intact v1 or v2 database, restarting retries
-the upgrade. If the error reports a verified complete v3 database after
+If an upgrade error reports an intact v1, v2 or v3 database, restarting retries
+the upgrade. If the error reports a verified complete v4 database after
 an uncertain commit, restarting continues with that database. If neither
 state can be verified, keep the profile offline and follow the recovery
-instructions below. Older clients cannot open v3.
+instructions below. Older clients cannot open v4.
 
 **After adoption**, a missing database, inconsistent evidence or lost
 credentials stops startup. With all clients stopped, restore only a verified
@@ -347,13 +357,15 @@ is complete for all confirmations, partial for some and unconfirmed for
 none. On a write error the book reopens and verifies the result. A crash
 can consume an attempt without recording a confirmation.
 
-With explicit retry consent, the next service call can retry an interrupted
-or transiently failed submission after five seconds, then once more after
+The TUI resumes eligible work at startup even when Profile stays closed.
+With explicit retry consent, the session can retry an interrupted or
+transiently failed submission after five seconds, then once more after
 30 seconds. A refusal or invalid reply stops retries. Restart preserves
 the budget and schedule. Removing a destination withdraws permission before
 the settings write, so even a failed edit can require fresh consent.
-Re-enabling a destination never restores that permission. The service has
-no automatic startup worker or TUI controls yet.
+Re-enabling a destination never restores that permission. Use Profile to
+review and approve publication, check each result, refresh or stop.
+Closing Profile cancels pending reviews and leaves authorised work running.
 
 `rathole discover publish --relay <url>` is a separate one-shot operation.
 It sends only to the specified URL and stores neither that route nor a

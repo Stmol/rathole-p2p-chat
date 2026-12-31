@@ -16,13 +16,13 @@ async fn mapping(account: AccountId) -> Mapping {
     Mapping { name, account }
 }
 
-pub(super) struct LocalRelay {
-    pub(super) listener: TcpListener,
+pub(in crate::application) struct LocalRelay {
+    pub(in crate::application) listener: TcpListener,
     account: AccountId,
 }
 
 impl LocalRelay {
-    pub(super) async fn start(account: AccountId) -> (Self, Relay) {
+    pub(in crate::application) async fn start(account: AccountId) -> (Self, Relay) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let relay = Relay::parse(&format!("ws://{}", listener.local_addr().unwrap())).unwrap();
         (Self { listener, account }, relay)
@@ -62,7 +62,7 @@ impl LocalRelay {
             .unwrap();
     }
 
-    pub(super) async fn write(&self, kind: Kind, accept: bool) -> Event {
+    pub(in crate::application) async fn write(&self, kind: Kind, accept: bool) -> Event {
         let (mut ws, message) = self.request().await;
         assert_eq!(message[0], "EVENT");
         let event: Event = serde_json::from_value(message[1].clone()).unwrap();

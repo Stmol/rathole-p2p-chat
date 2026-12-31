@@ -103,6 +103,7 @@ pub(crate) struct InputContext {
     pub chat_mode: ChatMode,
     /// Whether an open overlay traps normal navigation.
     pub overlay_open: bool,
+    pub profile_open: bool,
     /// Whether the active overlay accepts text entry.
     pub overlay_text_entry: bool,
 }

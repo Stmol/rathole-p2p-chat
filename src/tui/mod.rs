@@ -31,8 +31,7 @@ pub(crate) use model::{ContactView, DeliveryState, DeviceView, RelayView, Transp
 
 /// Runs the terminal UI until the application requests quit.
 ///
-/// `created` selects the first-run identity
-/// modal; the session bridge remains responsible for interpreting effects.
+/// An unnamed profile always gets offline setup, including after CLI creation.
 ///
 /// # Errors
 /// Reports setup, event loop and restoration failures together.
@@ -66,9 +65,7 @@ fn run_loop(
     })?;
 
     let mut app = TuiApp::new(data, config::UiConfig::default());
-    if created {
-        app.show_identity();
-    }
+    app.offer_setup(created);
 
     let blink_interval = Duration::from_millis(500);
     let mut next_blink = Instant::now() + blink_interval;
@@ -129,6 +126,7 @@ fn dispatch_effect(app: &mut TuiApp, effect_tx: &tokio::sync::mpsc::Sender<UiEff
         return;
     };
     let (event, fields) = match &effect {
+        UiEffect::Profile(_) => ("ui_effect_profile_dispatched", LogFields::default()),
         UiEffect::PersistContact(peer_id) => (
             "ui_effect_persist_contact_dispatched",
             LogFields::default().peer(peer_id),
@@ -171,6 +169,12 @@ fn dispatch_effect(app: &mut TuiApp, effect_tx: &tokio::sync::mpsc::Sender<UiEff
     };
     logging::log_warn("tui", "ui_effect_dropped", fields.reason(reason));
     app.apply_command(match effect {
+        UiEffect::Profile(intent) => match intent.request_id() {
+            Some(id) => UiCommand::Profile(crate::domain::account_profile::ProfileUpdate::Failed(
+                id, message,
+            )),
+            None => UiCommand::ShowStatus(message.into()),
+        },
         UiEffect::SendText { contact_id, .. } => UiCommand::SendRejected {
             contact_id,
             message: message.to_owned(),
@@ -196,6 +200,18 @@ mod tests {
             "npub1uy8jwk0rr09dmnx3p5fnx7ggkq0ks59kh83j0nl4zlgzkq7uz8fs08laer",
         )
         .expect("valid demo account")
+    }
+
+    pub(super) fn profile() -> crate::domain::account_profile::ProfileView {
+        use crate::domain::account_profile::{ProfileRole, ProfileView};
+        ProfileView {
+            account: account_id(),
+            name: None,
+            role: ProfileRole::Primary,
+            hints: vec![],
+            targets: vec![],
+            publication: None,
+        }
     }
 
     pub(super) fn contact(index: u8) -> ContactView {

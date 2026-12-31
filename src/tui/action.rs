@@ -72,6 +72,8 @@ pub enum Action {
     Page(i16),
     /// Open the context menu for the current focus/selection.
     OpenContextMenu,
+    OpenProfile,
+    ConfirmReview,
     /// Close the active overlay.
     CloseOverlay,
     /// Activate the selected menu or modal action.

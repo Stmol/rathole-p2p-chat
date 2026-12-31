@@ -63,9 +63,14 @@ pub(super) struct IdentityLock {
 
 impl IdentityLock {
     pub(super) fn acquire(directory: &Path) -> Result<Self> {
+        Self::acquire_while(directory, || true)
+    }
+
+    fn acquire_while(directory: &Path, active: impl Fn() -> bool) -> Result<Self> {
         let start = Instant::now();
         let file = super::open_lock(directory, "identity.lock")?;
         loop {
+            ensure!(active(), "identity check cancelled");
             match file.try_lock() {
                 Ok(()) => return Ok(Self { _file: file }),
                 Err(std::fs::TryLockError::WouldBlock) if start.elapsed() < WAIT => {
@@ -133,6 +138,34 @@ pub(crate) fn reopen(lock: &ProfileLock) -> Result<Repository> {
         "profile adoption is incomplete"
     );
     migration::repository(&lock.directory)
+}
+
+/// A detached check can neither initialise nor upgrade storage. Classify
+/// the current role before reading the keychain. Check the same local proof
+/// again after credential access, without holding SQLite across that wait.
+pub(crate) fn publication_state(
+    profile: StorageProfile,
+    lock: &ProfileLock,
+    active: impl Fn() -> bool,
+) -> Result<(Identity, super::sqlite::Snapshot)> {
+    let read = || {
+        let _access = lock.database_access();
+        ensure!(active(), "publication check cancelled");
+        reopen(lock)?.load()
+    };
+    let _identity = IdentityLock::acquire_while(&lock.directory, &active)?;
+    let local = read()?.local;
+    let Role::Owner(_) = local.role() else {
+        anyhow::bail!("publication requires a primary")
+    };
+    let credentials = Credentials::new(profile, &lock.directory)?;
+    let (device, keys) = credentials.verify(&local)?;
+    let snapshot = read()?;
+    ensure!(
+        snapshot.local == local,
+        "owner changed while checking publication"
+    );
+    Ok((Identity::verified(&local, device, false, keys)?, snapshot))
 }
 
 pub(crate) fn request(

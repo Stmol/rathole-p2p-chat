@@ -37,6 +37,7 @@ pub(crate) enum MenuAction {
     /// Copies the local peer identity to the clipboard.
     CopyOwnId,
     ShowIdentity,
+    Profile,
     AddContact,
     /// Requests a fresh connection, including when a live path appears stuck.
     Reconnect(Grant),
@@ -251,6 +252,7 @@ fn render_context(
                     MenuAction::SetTransportMode(_) => "current mode",
                     MenuAction::CopyOwnId
                     | MenuAction::ShowIdentity
+                    | MenuAction::Profile
                     | MenuAction::AddContact
                     | MenuAction::AddRelay
                     | MenuAction::InspectDevice(_)
@@ -503,7 +505,10 @@ fn render_confirm(
         MenuAction::ToggleRelay(_) | MenuAction::SetTransportMode(_) => "Apply this change?",
         MenuAction::Reconnect(_) => "Reconnect now?",
         MenuAction::AddRelay => "Add this relay?",
-        MenuAction::CopyOwnId | MenuAction::ShowIdentity | MenuAction::AddContact => "Confirm?",
+        MenuAction::CopyOwnId
+        | MenuAction::ShowIdentity
+        | MenuAction::Profile
+        | MenuAction::AddContact => "Confirm?",
     };
     let rect = modal_rect(area, config.confirmation_width, config.confirmation_height);
     frame.render_widget(Clear, rect);

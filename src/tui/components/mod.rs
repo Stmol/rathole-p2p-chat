@@ -9,6 +9,7 @@ mod details;
 pub(crate) mod editor;
 mod footer;
 pub(crate) mod overlay;
+pub(crate) mod profile;
 pub(crate) mod props;
 mod relay_policy;
 mod sidebar;

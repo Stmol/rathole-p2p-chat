@@ -46,7 +46,7 @@ pub(crate) fn footer_hint(
 ) -> Line<'static> {
     let hint = if width >= config.full_hint_min_width {
         match props.focus {
-            Panel::List => " j/k Select  1/2 Tabs  x Menu  Ctrl+C Quit",
+            Panel::List => " j/k Select  1/2 Tabs  p Profile  x Menu  Ctrl+C Quit",
             Panel::Chat if props.chat_mode == ChatMode::Insert => {
                 " Enter Send  Esc Normal  Ctrl+C Quit"
             }

@@ -9,17 +9,17 @@ mod tests;
 use crate::{
     application::{contacts::ContactBook, invitations},
     domain::{
+        account_profile::{
+            Coverage, Outcome, PublicationPreview, RelayStatus, Renewal, Retry, Status,
+        },
         identity::PeerId,
         nostr::{MAX_RELAYS, NostrPolicy, Relay},
     },
     invitation::{Change, VerifiedInvitation},
-    network::discovery::SubmissionError,
+    network::discovery::{DEADLINE, SubmissionError},
     storage::{
         ProfileLock, StorageProfile, account,
-        sqlite::{
-            Role,
-            discovery::{Outcome, Reservation},
-        },
+        sqlite::{LocalIdentity, Role, Snapshot, discovery::Reservation},
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -27,42 +27,7 @@ use nostr::types::Timestamp;
 use std::{future::poll_fn, sync::Arc, task::Poll};
 use tokio::sync::watch;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Retry {
-    Once,
-    RetryTransient,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Coverage {
-    Complete,
-    Partial,
-    Unconfirmed,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Renewal {
-    Current,
-    Due,
-    Expired,
-}
-
-#[derive(Debug)]
-pub struct Status {
-    pub event_id: String,
-    pub renewal: Renewal,
-    pub coverage: Coverage,
-    pub targets: Vec<RelayStatus>,
-}
-
-#[derive(Debug)]
-pub struct RelayStatus {
-    pub relay: Relay,
-    pub enabled: bool,
-    pub attempts: u8,
-    pub outcome: Outcome,
-    pub due: Option<Timestamp>,
-}
+pub(in crate::application) const RENEWAL_WINDOW: u64 = 86_400;
 
 #[must_use = "discarding this review does not grant consent"]
 pub struct Review {
@@ -154,36 +119,43 @@ impl ContactBook {
 
     fn review_at(&mut self, relays: Vec<Relay>, retry: Retry, now: Timestamp) -> Result<Review> {
         selected(&self.reconcile_publication()?, &relays)?;
-        let (identity, repository) = account::bootstrap(self.profile, &self.lock)?;
-        identity.authority.signer()?;
-        // A same-second renewal reuses the already signed bytes. Only a
-        // newer issuance can supersede pending work before approval.
-        if identity
-            .authority
-            .roster()
-            .is_some_and(|prior| prior.revision() < now.as_secs())
-        {
+        let (identity, _) = account::bootstrap(self.profile, &self.lock)?;
+        let (prior, event) = invitations::prepare(identity, Change::Renew, now)?;
+        self.commit_review(prior, event, relays, retry, now)
+    }
+
+    fn commit_review(
+        &mut self,
+        prior: LocalIdentity,
+        event: VerifiedInvitation,
+        relays: Vec<Relay>,
+        retry: Retry,
+        now: Timestamp,
+    ) -> Result<Review> {
+        ensure!(
+            self.current()?.local == prior,
+            "profile changed during publication review"
+        );
+        event.check_window(now)?;
+        let unchanged = matches!(prior.role(), Role::Owner(Some(json)) if *json == event.json());
+        if !unchanged {
             self.cancel_publications();
         } else {
             self.publications.send_replace(());
         }
-        let mut issued = None;
         self.offline(|db, expected| {
             ensure!(
                 &db.load()? == expected,
                 "profile changed before publication review"
             );
-            issued = Some(invitations::issue(
-                repository,
-                identity,
-                Change::Renew,
-                now,
-            )?);
+            if !unchanged {
+                db.save_roster(&prior, &event)?;
+            }
             db.load()
         })?;
         Ok(Review {
             cancelled: self.publications.subscribe(),
-            event: issued.expect("successful issuance"),
+            event,
             relays,
             retry,
         })
@@ -202,7 +174,7 @@ impl ContactBook {
         self.status_at(Timestamp::now())
     }
 
-    fn status_at(&self, now: Timestamp) -> Result<Option<Status>> {
+    pub(in crate::application) fn status_at(&self, now: Timestamp) -> Result<Option<Status>> {
         let snapshot = self.current()?;
         let Some(job) = &snapshot.discovery.publication else {
             return Ok(None);
@@ -217,7 +189,7 @@ impl ContactBook {
         );
         let renewal = match event.expires_at().saturating_sub(now.as_secs()) {
             0 => Renewal::Expired,
-            1..=86_400 => Renewal::Due,
+            1..=RENEWAL_WINDOW => Renewal::Due,
             _ => Renewal::Current,
         };
         let accepted = job
@@ -248,6 +220,7 @@ impl ContactBook {
             .collect();
         Ok(Some(Status {
             event_id: event.event_id(),
+            expires_at: event.expires_at(),
             renewal,
             coverage,
             targets,
@@ -322,6 +295,18 @@ impl ContactBook {
 }
 
 impl Review {
+    pub(in crate::application) fn preview(&self) -> PublicationPreview {
+        PublicationPreview {
+            npub: self.npub(),
+            active: self.active().len(),
+            withdrawn: self.withdrawn().len(),
+            revision: self.event.revision(),
+            expires_at: self.event.expires_at(),
+            relays: self.relays.clone(),
+            retry: self.retry,
+            disclosure: self.disclosure(),
+        }
+    }
     pub fn disclosure(&self) -> &'static str {
         "Publication links your account to all active and withdrawn device IDs. Others may retain copies even after you stop publishing."
     }
@@ -347,14 +332,17 @@ impl Review {
         self.approve_at(book, Timestamp::now())
     }
     fn approve_at(self, book: &mut ContactBook, now: Timestamp) -> Result<()> {
+        let (identity, _) = account::bootstrap(book.profile, &book.lock)?;
+        identity.authority.signer()?;
+        drop(identity);
+        self.commit_approval(book, now)
+    }
+    fn commit_approval(self, book: &mut ContactBook, now: Timestamp) -> Result<()> {
         ensure!(
             self.cancelled.same_channel(&book.publications.subscribe())
                 && !self.cancelled.has_changed()?,
             "obsolete publication review"
         );
-        let (identity, _) = account::bootstrap(book.profile, &book.lock)?;
-        identity.authority.signer()?;
-        drop(identity);
         selected(&policy(&book.lock, book.profile)?, &self.relays)?;
         book.cancel_publications();
         book.offline(|db, expected| {
@@ -367,6 +355,98 @@ impl Review {
             )
         })
     }
+}
+
+/// Credential access and signing happen on a blocking thread. Only the
+/// session may apply the public result, after rechecking policy and history.
+pub(in crate::application) enum OwnerRequest {
+    Prepare(Vec<Relay>, Retry),
+    Approve(Box<Review>),
+}
+
+pub(in crate::application) struct CheckedRequest {
+    prior: LocalIdentity,
+    decision: Decision,
+}
+
+enum Decision {
+    Prepared(Box<VerifiedInvitation>, Vec<Relay>, Retry),
+    Approved(Box<Review>),
+}
+
+impl OwnerRequest {
+    pub(in crate::application) fn check(
+        self,
+        book: &ContactBook,
+    ) -> impl Future<Output = Result<CheckedRequest>> + use<> {
+        check_owner(
+            book.lock.clone(),
+            book.profile,
+            move |identity, snapshot| {
+                let decision = match self {
+                    Self::Prepare(relays, retry) => {
+                        let (_, event) =
+                            invitations::prepare(identity, Change::Renew, Timestamp::now())?;
+                        Decision::Prepared(Box::new(event), relays, retry)
+                    }
+                    Self::Approve(review) => {
+                        ensure!(
+                            identity
+                                .authority
+                                .roster()
+                                .is_some_and(|current| current.json() == review.event.json()),
+                            "owner roster changed"
+                        );
+                        Decision::Approved(review)
+                    }
+                };
+                Ok(CheckedRequest {
+                    prior: snapshot.local,
+                    decision,
+                })
+            },
+        )
+    }
+}
+
+impl CheckedRequest {
+    pub(in crate::application) fn commit(self, book: &mut ContactBook) -> Result<Option<Review>> {
+        ensure!(
+            self.prior == book.current()?.local,
+            "owner changed during credential check"
+        );
+        match self.decision {
+            Decision::Prepared(event, relays, retry) => {
+                selected(&book.reconcile_publication()?, &relays)?;
+                book.commit_review(self.prior, *event, relays, retry, Timestamp::now())
+                    .map(Some)
+            }
+            Decision::Approved(review) => {
+                review.commit_approval(book, Timestamp::now())?;
+                Ok(None)
+            }
+        }
+    }
+}
+
+async fn check_owner<T: Send + 'static>(
+    lock: Arc<ProfileLock>,
+    profile: StorageProfile,
+    operation: impl FnOnce(account::Identity, Snapshot) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    // Dropping the caller stops lock retries. A keychain call already
+    // underway can finish, but no worker may write or open a socket.
+    let lifetime = Arc::new(());
+    let running = Arc::downgrade(&lifetime);
+    let check = tokio::task::spawn_blocking(move || {
+        let (identity, snapshot) =
+            account::publication_state(profile, &lock, || running.upgrade().is_some())?;
+        operation(identity, snapshot)
+    });
+    tokio::time::timeout(DEADLINE, check)
+        .await
+        .context("publication credential check timed out")?
+        .context("publication worker stopped")?
 }
 
 #[must_use = "discarding work consumes the reserved attempt"]
@@ -395,30 +475,31 @@ impl Submission {
         &self.reservation.relay
     }
 
-    fn eligible(&self, clock: fn() -> Timestamp) -> Result<VerifiedInvitation> {
-        let (identity, mut db) = account::bootstrap(self.profile, &self.lock)?;
-        identity.authority.signer()?;
-        let event = identity
-            .authority
-            .roster()
-            .context("missing owner roster")?
-            .clone();
-        drop(identity);
-        let snapshot = db.load()?;
-        ensure!(
-            matches!(snapshot.local.role(), Role::Owner(Some(proof)) if *proof == event.json()),
-            "owner event changed while loading publication credentials"
-        );
-        snapshot
-            .discovery
-            .publication
-            .as_ref()
-            .context("publication consent withdrawn")?
-            .pending(&self.reservation)?;
-        ensure!(
-            policy(&self.lock, self.profile)?.can_publish(self.relay()),
-            "publication relay disabled"
-        );
+    async fn eligible(&self, clock: fn() -> Timestamp) -> Result<VerifiedInvitation> {
+        let reservation = self.reservation.clone();
+        let lock = self.lock.clone();
+        let profile = self.profile;
+        let event = check_owner(lock.clone(), profile, move |identity, snapshot| {
+            let event = identity
+                .authority
+                .roster()
+                .context("missing owner roster")?
+                .clone();
+            drop(identity);
+            snapshot
+                .discovery
+                .publication
+                .as_ref()
+                .context("publication consent withdrawn")?
+                .pending(&reservation)?;
+            ensure!(
+                policy(&lock, profile)?.can_publish(&reservation.relay),
+                "publication relay disabled"
+            );
+            Ok(event)
+        })
+        .await?;
+        ensure!(!self.cancel.has_changed()?, "publication cancelled");
         let now = clock();
         self.reservation.check_time(now)?;
         event.check_window(now)?;
@@ -444,12 +525,12 @@ impl Submission {
     }
 
     async fn exchange(&self, clock: fn() -> Timestamp) -> Result<Result<(), SubmissionError>> {
-        self.eligible(clock)?;
+        self.eligible(clock).await?;
         let publisher = match self.relay().connect_publication().await {
             Err(error) => return Ok(Err(error)),
             Ok(publisher) => publisher,
         };
-        let event = self.eligible(clock)?;
+        let event = self.eligible(clock).await?;
         let mut send = std::pin::pin!(publisher.send(event.event()));
         // A revocation waits only for the current nonblocking socket poll.
         // Never hold the watch read guard across an await.

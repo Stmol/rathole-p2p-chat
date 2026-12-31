@@ -7,7 +7,7 @@ use nostr::types::Timestamp;
 use super::{LocalIdentity, Repository, Role, Snapshot, ownership, schema};
 use crate::{
     domain::{
-        contact::ContactKind,
+        contact::{Alias, ContactKind},
         identity::{AccountId, PeerId},
     },
     invitation::{ConfirmedInvitation, VerifiedInvitation},
@@ -19,6 +19,21 @@ enum RosterUpdate<'a> {
 }
 
 impl Repository {
+    pub fn set_display_name(&mut self, expected: &Snapshot, name: Alias) -> Result<Snapshot> {
+        super::snapshot::check_name(&name, &expected.local)?;
+        self.edit(|db, current| {
+            ensure!(
+                current == expected,
+                "profile changed before saving display name"
+            );
+            db.execute(
+                "UPDATE local SET display_name=?1 WHERE id=1",
+                [name.as_str()],
+            )?;
+            Ok(())
+        })
+    }
+
     /// The caller independently confirmed the account. Report which disabled
     /// devices will be restored before taking the write lock.
     pub(crate) fn accept(
@@ -125,6 +140,8 @@ impl Repository {
                     anyhow::bail!("profile has signed roster history; use a clean profile")
                 }
             }
+            // A pending device cannot inherit the prior owner's local name.
+            db.execute("UPDATE local SET display_name=NULL WHERE id=1", [])?;
             schema::save_identity(db, &pending)
         })
         .map(drop)

@@ -118,7 +118,7 @@ pub async fn run(cli: Cli) -> Result<()> {
             let account::Identity {
                 device,
                 created,
-                account_id,
+                account_id: _,
                 authority,
             } = identity;
             drop(authority);
@@ -172,7 +172,7 @@ pub async fn run(cli: Cli) -> Result<()> {
             );
             let data = TuiData::from_configuration(
                 peer_id,
-                account_id,
+                repository.profile_view(policy)?,
                 contacts.views(),
                 relay_views(relays),
                 transport_mode,

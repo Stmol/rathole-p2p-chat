@@ -26,7 +26,7 @@ use crate::{
 };
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 struct Mapping {
     name: Identifier,

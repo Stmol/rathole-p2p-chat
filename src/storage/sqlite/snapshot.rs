@@ -111,6 +111,37 @@ fn projection(db: &Connection, grants_query: &str) -> Result<Projection> {
 
 pub(super) fn read(db: &Connection) -> Result<Snapshot> {
     schema::verify(db)?;
+    let mut snapshot = profile(db)?;
+    let text: Option<String> =
+        db.query_row("SELECT display_name FROM local WHERE id=1", [], |row| {
+            row.get(0)
+        })?;
+    if let Some(text) = text {
+        let name = Alias::new(text)?;
+        check_name(&name, &snapshot.local)?;
+        snapshot.display_name = Some(name);
+    }
+    Ok(snapshot)
+}
+
+pub(super) fn check_name(name: &Alias, local: &LocalIdentity) -> Result<()> {
+    ensure!(
+        !matches!(local.role(), Role::Pending(_)),
+        "pending device cannot have a display name"
+    );
+    ensure!(
+        !crate::domain::profile::contains_secret(name.as_str()),
+        "unsafe display name"
+    );
+    Ok(())
+}
+
+pub(super) fn read_v3(db: &Connection) -> Result<Snapshot> {
+    schema::verify_v3(db)?;
+    profile(db)
+}
+
+fn profile(db: &Connection) -> Result<Snapshot> {
     let mut snapshot = contacts(db)?;
     snapshot.discovery = discovery::read(db, &snapshot)?;
     Ok(snapshot)
@@ -211,6 +242,7 @@ fn contacts(db: &Connection) -> Result<Snapshot> {
     );
     Ok(Snapshot {
         local,
+        display_name: None,
         devices,
         approvals,
         identities,

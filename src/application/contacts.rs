@@ -118,6 +118,8 @@ impl ContactBook {
         &mut self,
         operation: impl FnOnce(&mut Repository, &Snapshot) -> Result<Snapshot>,
     ) -> Result<Option<anyhow::Error>, WriteFailure> {
+        let lock = self.lock.clone();
+        let _access = lock.database_access();
         // Only a verified outcome may restore access, including after a panic.
         let prior = self
             .snapshot

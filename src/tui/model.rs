@@ -8,6 +8,7 @@
 use std::{collections::BTreeMap, time::Instant};
 
 use crate::domain::{
+    account_profile::ProfileView,
     connection::{ContactConnectionState, ContactRecovery, SelectedPath},
     contact::{ContactId, ContactKind, Grant, LocalContact},
     identity::{AccountId, PeerId},
@@ -218,7 +219,7 @@ pub struct TuiData {
     /// Local peer identity displayed and shared by the user.
     pub own_peer_id: PeerId,
     /// Public Nostr identity, separate from the endpoint used for chat.
-    pub own_account_id: AccountId,
+    pub profile: ProfileView,
     /// Contact rows in local configuration order.
     pub contacts: Vec<ContactView>,
     /// Relay rows in local configuration order.
@@ -240,14 +241,14 @@ impl TuiData {
     /// session diagnostic starts empty because none of it is persisted.
     pub fn from_configuration(
         own_peer_id: PeerId,
-        own_account_id: AccountId,
+        profile: ProfileView,
         contacts: Vec<ContactView>,
         relays: Vec<RelayView>,
         transport_mode: TransportMode,
     ) -> Self {
         Self {
             own_peer_id,
-            own_account_id,
+            profile,
             contacts,
             relays,
             transport_mode,
@@ -312,14 +313,14 @@ mod tests {
         let account = crate::tui::tests::account_id();
         let data = TuiData::from_configuration(
             own.clone(),
-            account,
+            crate::tui::tests::profile(),
             vec![contact.clone()],
             Vec::new(),
             TransportMode::Saved(IrohPathMode::Auto),
         );
 
         assert_eq!(data.own_peer_id, own);
-        assert_eq!(data.own_account_id, account);
+        assert_eq!(data.profile.account, account);
         assert_eq!(data.contacts, vec![contact]);
     }
 }

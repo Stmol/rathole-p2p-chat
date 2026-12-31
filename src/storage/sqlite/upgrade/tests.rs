@@ -32,6 +32,15 @@ pub(in crate::storage) fn fixture(path: &Path, local: &LocalIdentity) {
     schema::install_v1(&db, local).unwrap();
 }
 
+pub(in crate::storage) fn empty_v3(path: &Path, local: &LocalIdentity) {
+    let db = schema::connect(path, schema::Access::Create).unwrap();
+    schema::install_v2(&db, local).unwrap();
+    db.execute("INSERT INTO counters(id,contact,grant) VALUES(1,0,0)", [])
+        .unwrap();
+    schema::add_discovery(&db).unwrap();
+    snapshot::read_v3(&db).unwrap();
+}
+
 fn owner() -> LocalIdentity {
     let primary = generate_secret();
     let roster = test_roster(&Keys::generate(), &[&primary], &[], 100)
@@ -152,7 +161,7 @@ fn each_role_preserves_history_and_distinct_grants() {
 fn failed_rewrite_and_ambiguous_commit_reconcile_the_actual_database() {
     for (phase, message) in [
         ("rewrite", "verified intact SQLite v1"),
-        ("committed", "verified complete SQLite v3"),
+        ("committed", "verified complete SQLite v4"),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let profile = ProfileLock::acquire(dir.path()).unwrap();
@@ -199,43 +208,6 @@ fn v2_fixture(path: &Path) -> Snapshot {
     db.execute("INSERT INTO counters(id,contact,grant) VALUES(1,27,90)", [])
         .unwrap();
     snapshot::read_v2(&db).unwrap()
-}
-
-#[test]
-fn v2_upgrade_preserves_aliases_counters_and_partial_grants_without_consent() {
-    for phase in [None, Some("rewrite"), Some("committed")] {
-        let dir = tempfile::tempdir().unwrap();
-        let profile = ProfileLock::acquire(dir.path()).unwrap();
-        let guard = IdentityLock::acquire(dir.path()).unwrap();
-        let path = dir.path().join("store.db");
-        let original = v2_fixture(&path);
-        assert_eq!(original.discovery, Default::default());
-        FAILURE.set(phase);
-        let attempt = || {
-            adopted(&path, &profile, &guard, |local| {
-                assert_eq!(local, &original.local);
-                Ok(())
-            })
-        };
-        let result = attempt();
-        match phase {
-            None => drop(result.unwrap()),
-            Some("rewrite") => {
-                assert!(
-                    format!("{:#}", result.err().unwrap()).contains("verified intact SQLite v2")
-                );
-                assert_eq!(
-                    snapshot::read_v2(&connect(&path).unwrap()).unwrap(),
-                    original
-                );
-                drop(attempt().unwrap());
-            }
-            Some(_) => assert!(
-                format!("{:#}", result.err().unwrap()).contains("verified complete SQLite v3")
-            ),
-        }
-        assert_eq!(Repository::open(&path).unwrap().load().unwrap(), original);
-    }
 }
 
 #[test]
@@ -336,4 +308,168 @@ fn decisions_changed_during_credential_check_are_never_overwritten() {
             .iter()
             .all(|approval| approval.active().is_empty())
     );
+}
+
+/// Populate public evidence through the production codecs, then require the
+/// exact v3 manifest before exercising the one-way upgrade.
+fn v3_fixture(path: &Path) -> Snapshot {
+    use crate::{
+        domain::{account_profile::Outcome, nostr::Relay},
+        invitation::VerifiedInvitation,
+        network::{discovery::evidence::Evidence, nip05::Identifier},
+        storage::sqlite::evidence::Binding,
+    };
+    use nostr::event::{EventBuilder, FinalizeEvent, Kind};
+
+    let local = owner();
+    let Role::Owner(Some(json)) = local.role() else {
+        unreachable!()
+    };
+    let event = VerifiedInvitation::parse(json).unwrap();
+    let now = Timestamp::from_secs(100);
+    let mut repo = Repository::create(path, &local).unwrap();
+    let friend = Keys::generate();
+    let peer = generate_secret();
+    let invitation = test_roster(&friend, &[&peer], &[], 100);
+    let current = repo
+        .accept_with_clock(invitation, || now, |_, _| Ok(()))
+        .unwrap();
+    let id = current.owner(&peer_id_from_secret(&peer)).unwrap().contact;
+    let account = AccountId::from_public_key(friend.public_key()).unwrap();
+    let name = Identifier::parse("bob@example.test").unwrap();
+    let profile = EventBuilder::new(
+        Kind::Metadata,
+        serde_json::json!({"nip05":name.as_str()}).to_string(),
+    )
+    .custom_created_at(now)
+    .finalize(&friend)
+    .unwrap();
+    let proof = Evidence::parse(account, &serde_json::to_string(&profile).unwrap()).unwrap();
+    let current = repo
+        .remember(&current, account, std::slice::from_ref(&proof))
+        .unwrap();
+    let current = repo
+        .set_binding(
+            &current,
+            id,
+            Some(&Binding {
+                account,
+                name,
+                proof,
+            }),
+        )
+        .unwrap();
+    let relays = [
+        Relay::saved("wss://a.example/").unwrap(),
+        Relay::saved("wss://b.example/").unwrap(),
+    ];
+    let mut current = repo
+        .approve_publication(&current, &event, &relays, true, now)
+        .unwrap();
+    for (relay, outcome) in relays.iter().zip([Outcome::Accepted, Outcome::Unconfirmed]) {
+        current = repo.reserve(&current, relay, now).unwrap();
+        let reservation = current
+            .discovery
+            .publication
+            .as_ref()
+            .unwrap()
+            .reservation(relay)
+            .unwrap();
+        current = repo
+            .finish_attempt(&current, &reservation, outcome, now)
+            .unwrap();
+    }
+    drop(repo);
+    let db = connect(path).unwrap();
+    db.execute("ALTER TABLE local DROP COLUMN display_name", [])
+        .unwrap();
+    db.pragma_update(None, "user_version", schema::V3_VERSION)
+        .unwrap();
+    assert_eq!(snapshot::read_v3(&db).unwrap(), current);
+    current
+}
+
+#[test]
+fn v2_upgrade_preserves_aliases_counters_and_partial_grants_without_consent() {
+    check_profile_upgrade(v2_fixture, schema::V2_VERSION);
+}
+
+#[test]
+fn v3_upgrade_preserves_bindings_consent_acknowledgements_and_retry_history() {
+    check_profile_upgrade(v3_fixture, schema::V3_VERSION);
+}
+
+fn check_profile_upgrade(fixture: fn(&Path) -> Snapshot, version: i64) {
+    use crate::domain::contact::Alias;
+    for phase in [None, Some("rewrite"), Some("committed")] {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = ProfileLock::acquire(dir.path()).unwrap();
+        let guard = IdentityLock::acquire(dir.path()).unwrap();
+        let path = dir.path().join("store.db");
+        let mut original = fixture(&path);
+        assert_eq!(
+            original.discovery == Default::default(),
+            version == schema::V2_VERSION
+        );
+        FAILURE.set(phase);
+        let attempt = || {
+            adopted(&path, &profile, &guard, |identity| {
+                assert_eq!(identity, &original.local);
+                Ok(())
+            })
+        };
+        let result = attempt();
+        match phase {
+            None => drop(result.unwrap()),
+            Some("rewrite") => {
+                assert!(
+                    format!("{:#}", result.err().unwrap())
+                        .contains(&format!("verified intact SQLite v{version}"))
+                );
+                let db = connect(&path).unwrap();
+                assert_eq!(schema::version(&db).unwrap(), version);
+                let retained = match Source::read(&db).unwrap() {
+                    Source::V2(snapshot) | Source::V3(snapshot) => snapshot,
+                    Source::V1(_) => panic!("contact identities lost"),
+                };
+                assert_eq!(*retained, original);
+                drop(attempt().unwrap());
+            }
+            Some(_) => assert!(
+                format!("{:#}", result.err().unwrap()).contains("verified complete SQLite v4")
+            ),
+        }
+        let mut repo = Repository::open(&path).unwrap();
+        assert_eq!(repo.load().unwrap(), original);
+        assert!(original.display_name.is_none());
+        let name = Alias::new("New name".into()).unwrap();
+        let saved = repo.set_display_name(&original, name.clone()).unwrap();
+        original.display_name = Some(name);
+        assert_eq!(saved, original);
+        assert_eq!(Repository::open(&path).unwrap().load().unwrap(), original);
+    }
+}
+
+#[test]
+fn malformed_v3_history_stops_upgrade_before_identity_or_schema_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let profile = ProfileLock::acquire(dir.path()).unwrap();
+    let guard = IdentityLock::acquire(dir.path()).unwrap();
+    let path = dir.path().join("store.db");
+    v3_fixture(&path);
+    connect(&path)
+        .unwrap()
+        .execute(
+            "UPDATE publication_targets SET acknowledgement=NULL WHERE outcome='accepted'",
+            [],
+        )
+        .unwrap();
+    let before = std::fs::read(&path).unwrap();
+    assert!(
+        adopted(&path, &profile, &guard, |_| panic!(
+            "corrupt history reached credentials"
+        ))
+        .is_err()
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
 }

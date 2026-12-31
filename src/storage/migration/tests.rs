@@ -132,8 +132,15 @@ fn adopted_v1(path: &Path) {
 }
 
 #[test]
-fn v1_candidates_are_retired_before_upgrade() {
-    for phase in ["staging", "verified", "installed", "marker"] {
+fn older_candidates_are_retired_before_upgrade() {
+    for (phase, v3) in [
+        ("staging", false),
+        ("verified", false),
+        ("installed", false),
+        ("marker", false),
+        ("verified", true),
+        ("marker", true),
+    ] {
         let home = tempfile::tempdir().unwrap();
         let path = home.path();
         let id = legacy(path);
@@ -155,7 +162,11 @@ fn v1_candidates_are_retired_before_upgrade() {
         } else {
             DATABASE
         });
-        upgrade::tests::fixture(&candidate, &local);
+        if v3 {
+            upgrade::tests::empty_v3(&candidate, &local);
+        } else {
+            upgrade::tests::fixture(&candidate, &local);
+        }
         let digest = files::digest(&candidate).unwrap();
         let progress = if phase == "staging" {
             Phase::Staging(evidence)
@@ -177,7 +188,9 @@ fn v1_candidates_are_retired_before_upgrade() {
         assert!(!path.join(ROSTER).exists());
         assert_eq!(launch(path).unwrap().account_id, id);
         let mut repo = repository(path).unwrap();
-        assert_eq!(repo.load().unwrap().local, local);
+        let current = repo.load().unwrap();
+        assert_eq!(current.local, local);
+        assert!(current.display_name.is_none());
         assert!(complete(path).unwrap());
     }
 }
@@ -542,7 +555,7 @@ fn verified_database_header_cannot_change_before_cutover() {
 }
 
 #[test]
-fn unverified_v2_candidate_must_have_no_extra_identity_history() {
+fn unverified_candidate_must_have_no_extra_identity_history() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path();
     let owner = legacy(path);
@@ -565,7 +578,9 @@ fn unverified_v2_candidate_must_have_no_extra_identity_history() {
             .execute_batch(sql)
             .unwrap()
     };
-    edit("UPDATE contacts SET alias='unexpected'");
+    edit("UPDATE local SET display_name='unexpected'");
+    assert!(launch(path).is_err());
+    edit("UPDATE local SET display_name=NULL; UPDATE contacts SET alias='unexpected'");
     assert!(launch(path).is_err());
     edit("UPDATE contacts SET alias=NULL; UPDATE counters SET grant=42");
     assert!(launch(path).is_err());

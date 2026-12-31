@@ -7,6 +7,7 @@
 //! TUI as commands.
 
 pub(super) mod contacts;
+mod profile;
 mod settings;
 use super::contacts::WriteFailure as PersistError;
 use crate::storage::sqlite::Edit as ContactEdit;
@@ -141,6 +142,7 @@ impl<R: ContactRepository> ChatSessionStartup<R> {
             };
         logging::log_event("session", "chat_transport_started", LogFields::default());
         Ok(SessionRuntime {
+            profile: profile::ProfileSession::new(repository.has_publication()?),
             completions: tokio::task::JoinSet::new(),
             secret_key,
             transport,
@@ -198,6 +200,7 @@ enum AppliedTransport {
 /// in-memory contact and relay snapshots used for persistence decisions, and it
 /// is the single place where a transport rebuild is applied or refused.
 struct SessionRuntime<R> {
+    profile: profile::ProfileSession,
     completions: tokio::task::JoinSet<Settlement>,
     /// Device secret, retained so a transport rebuild keeps the same peer id.
     secret_key: SecretKey,
@@ -250,6 +253,11 @@ impl<R: ContactRepository> SessionRuntime<R> {
                     None => Ok(()),
                 },
                 Some(incoming) = self.incoming_rx.recv() => self.publish_incoming(incoming),
+                event = self.profile.next() => {
+                    if let Err(error) = self.handle_profile_event(event) {
+                        break Err(error);
+                    }
+                }
                 Some(result) = self.completions.join_next() => match result {
                     Ok(outcome) => self.settle(outcome),
                     Err(error) => break Err(error.into()),
@@ -265,6 +273,7 @@ impl<R: ContactRepository> SessionRuntime<R> {
             }
         };
         logging::log_event("session", "session_runtime_stopping", LogFields::default());
+        self.profile.shutdown().await;
         let result = match (outcome, self.transport.shutdown().await) {
             (outcome, Ok(())) => outcome,
             (Ok(()), Err(error)) => Err(error.into()),
@@ -338,12 +347,11 @@ impl<R: ContactRepository> SessionRuntime<R> {
             }
             UiEffect::AddRelay { url } => self.edit_settings(Edit::Add(url)).await?,
             UiEffect::RemoveRelay { url } => self.edit_settings(Edit::Remove(url)).await?,
+            UiEffect::Profile(intent) => self.handle_profile(intent)?,
             UiEffect::CopyText(text) => {
-                let command = match arboard::Clipboard::new()
-                    .and_then(|mut clipboard| clipboard.set_text(text))
-                {
+                let command = match self.profile.copy(text) {
                     Ok(()) => UiCommand::ShowStatus("Peer ID copied".to_owned()),
-                    Err(error) => UiCommand::ShowStatus(format!("Could not copy peer ID: {error}")),
+                    Err(_) => UiCommand::ShowStatus("Could not copy peer ID".into()),
                 };
                 self.emit(command);
             }
@@ -675,6 +683,7 @@ fn send_error_message(error: &DeliveryError) -> &'static str {
 
 fn log_ui_effect(effect: &UiEffect) {
     let (event, fields) = match effect {
+        UiEffect::Profile(_) => ("ui_effect_profile", LogFields::default()),
         UiEffect::PersistContact(peer_id) => (
             "ui_effect_persist_contact",
             LogFields::default().peer(peer_id),
@@ -706,6 +715,7 @@ fn log_ui_effect(effect: &UiEffect) {
 
 fn log_ui_command(command: &UiCommand) {
     let (event, fields) = match command {
+        UiCommand::Profile(_) => ("ui_command_profile", LogFields::default()),
         UiCommand::ContactAdded(_) => ("ui_command_contact_added", LogFields::default()),
         UiCommand::ContactAlreadyExists(_) => {
             ("ui_command_contact_already_exists", LogFields::default())
@@ -882,6 +892,12 @@ mod tests {
     }
 
     impl ContactRepository for MemoryContactRepository {
+        fn book(&mut self) -> &mut ContactBook {
+            panic!("use a disposable profile for account operations")
+        }
+        fn has_publication(&self) -> Result<bool> {
+            Ok(false)
+        }
         fn apply(
             &mut self,
             edit: ContactEdit,
@@ -1090,6 +1106,7 @@ mod tests {
             ..Default::default()
         };
         let runtime = SessionRuntime {
+            profile: profile::ProfileSession::new(false),
             secret_key: alice_secret,
             transport: alice_transport,
             client: alice_client,
@@ -1121,7 +1138,7 @@ mod tests {
         }
     }
 
-    async fn connect_routes(alice: &ChatTransport, bob: &ChatTransport) {
+    pub(super) async fn connect_routes(alice: &ChatTransport, bob: &ChatTransport) {
         let alice_addr = direct_loopback_addr(alice).await;
         let bob_addr = direct_loopback_addr(bob).await;
         alice
@@ -1152,7 +1169,7 @@ mod tests {
         }
     }
 
-    async fn recv_command(commands: &std::sync::mpsc::Receiver<UiCommand>) -> UiCommand {
+    pub(super) async fn recv_command(commands: &std::sync::mpsc::Receiver<UiCommand>) -> UiCommand {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
             match commands.try_recv() {

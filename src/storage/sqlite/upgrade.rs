@@ -23,7 +23,10 @@ pub(in crate::storage) fn required(path: &Path) -> Result<bool> {
 
 pub(in crate::storage) fn current(path: &Path) -> Result<Option<Repository>> {
     let db = connect(path)?;
-    if matches!(schema::version(&db)?, schema::LEGACY | schema::V2_VERSION) {
+    if matches!(
+        schema::version(&db)?,
+        schema::LEGACY | schema::V2_VERSION | schema::V3_VERSION
+    ) {
         return Ok(None);
     }
     Repository::verified_connection(db).map(Some)
@@ -33,6 +36,10 @@ pub(in crate::storage) fn current(path: &Path) -> Result<Option<Repository>> {
 /// recorded. Legacy inputs contain no aliases or prior ID allocation.
 fn initial_projection(candidate: Snapshot) -> Result<Projection> {
     use crate::domain::contact::ContactKind;
+    ensure!(
+        candidate.display_name.is_none(),
+        "unexpected display name in migration candidate"
+    );
     ensure!(
         candidate.discovery == Default::default(),
         "unexpected discovery history in migration candidate"
@@ -72,6 +79,7 @@ pub(in crate::storage) fn projection(path: &Path) -> Result<Projection> {
     let decisions = match schema::version(&tx)? {
         schema::LEGACY => snapshot::read_v1(&tx)?,
         schema::V2_VERSION => initial_projection(snapshot::read_v2(&tx)?)?,
+        schema::V3_VERSION => initial_projection(snapshot::read_v3(&tx)?)?,
         schema::VERSION => initial_projection(snapshot::read(&tx)?)?,
         version => anyhow::bail!("unsupported SQLite schema version {version}"),
     };
@@ -85,6 +93,7 @@ pub(in crate::storage) fn projection(path: &Path) -> Result<Projection> {
 enum Source {
     V1(Projection),
     V2(Box<Snapshot>),
+    V3(Box<Snapshot>),
 }
 
 impl Source {
@@ -92,6 +101,7 @@ impl Source {
         match schema::version(db)? {
             schema::LEGACY => Ok(Self::V1(snapshot::read_v1(db)?)),
             schema::V2_VERSION => Ok(Self::V2(Box::new(snapshot::read_v2(db)?))),
+            schema::V3_VERSION => Ok(Self::V3(Box::new(snapshot::read_v3(db)?))),
             version => anyhow::bail!("unexpected SQLite upgrade source version {version}"),
         }
     }
@@ -99,7 +109,7 @@ impl Source {
     fn local(&self) -> &LocalIdentity {
         match self {
             Self::V1(source) => &source.local,
-            Self::V2(source) => &source.local,
+            Self::V2(source) | Self::V3(source) => &source.local,
         }
     }
 }
@@ -117,20 +127,25 @@ fn convert(db: &mut Connection, source: &Source, proposed: &mut Option<Snapshot>
                 schema::install(&tx, &source.local)?;
                 snapshot::populate(&tx, source)?
             }
-            Source::V2(source) => {
-                schema::add_discovery(&tx)?;
+            Source::V2(previous) | Source::V3(previous) => {
+                if matches!(source, Source::V2(_)) {
+                    schema::add_discovery(&tx)?;
+                }
+                schema::add_display_name(&tx)?;
                 let upgraded = snapshot::read(&tx)?;
                 ensure!(
-                    &upgraded == source.as_ref(),
-                    "discovery upgrade changed existing SQLite decisions"
+                    &upgraded == previous.as_ref(),
+                    "profile upgrade changed existing SQLite decisions"
                 );
                 upgraded
             }
         };
-        ensure!(
-            next.discovery == Default::default(),
-            "upgrade created unexpected discovery decisions"
-        );
+        if matches!(source, Source::V1(_)) {
+            ensure!(
+                next.discovery == Default::default() && next.display_name.is_none(),
+                "upgrade created unexpected profile data"
+            );
+        }
         #[cfg(test)]
         tests::interrupt(&tx, "rewrite")?;
         Ok(next)
@@ -196,8 +211,10 @@ pub(in crate::storage) fn adopted(
     let reopened = reconcile(path, &source, proposed.as_ref());
     match (result, reopened) {
         (Ok(()), verified) => verified,
-        (Err(error), Ok(_)) => Err(error)
-            .context("verified complete SQLite v3 after uncertain commit; restart to continue"),
+        (Err(error), Ok(_)) => Err(error).context(format!(
+            "verified complete SQLite v{} after uncertain commit; restart to continue",
+            schema::VERSION
+        )),
         (Err(error), Err(check)) => Err(error).context(format!("SQLite upgrade failed: {check:#}")),
     }
 }

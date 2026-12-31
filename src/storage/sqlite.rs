@@ -143,6 +143,8 @@ pub(in crate::storage) struct Projection {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Snapshot {
     pub local: LocalIdentity,
+    /// Local presentation only. Never part of a signed identity proof.
+    pub display_name: Option<Alias>,
     pub devices: Vec<PeerId>,
     pub approvals: Vec<Approval>,
     identities: BTreeMap<ContactId, LocalContact>,

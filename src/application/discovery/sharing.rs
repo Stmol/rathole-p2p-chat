@@ -12,9 +12,35 @@ pub struct SharePreview(PublicProfile);
 
 impl SharePreview {
     pub async fn prepare(account: AccountId, selected: &[RelayHint]) -> Result<Self> {
+        Self::prepare_with(account, selected, |hint| async move {
+            validate_hint(&hint).await
+        })
+        .await
+    }
+
+    async fn prepare_with<F: Future<Output = Result<()>>>(
+        account: AccountId,
+        selected: &[RelayHint],
+        check: impl Fn(RelayHint) -> F,
+    ) -> Result<Self> {
         let preview = PublicProfile::selected(account, selected)?;
-        futures_util::future::try_join_all(preview.hints().iter().map(validate_hint)).await?;
+        futures_util::future::try_join_all(preview.hints().iter().cloned().map(check)).await?;
         Ok(Self(preview))
+    }
+
+    #[cfg(test)]
+    pub(in crate::application) async fn fixture(
+        account: AccountId,
+        selected: &[RelayHint],
+    ) -> Result<Self> {
+        Self::prepare_with(account, selected, |hint| async move {
+            ensure!(
+                hint.relay().as_str() == "wss://public.example/",
+                "fixture DNS rejected hint"
+            );
+            Ok(())
+        })
+        .await
     }
 
     pub fn profile(&self) -> &PublicProfile {

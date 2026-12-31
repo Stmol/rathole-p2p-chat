@@ -16,10 +16,18 @@ use crate::{
 };
 
 pub(crate) trait ContactRepository {
+    fn book(&mut self) -> &mut ContactBook;
+    fn has_publication(&self) -> anyhow::Result<bool>;
     fn apply(&mut self, edit: Edit) -> Result<(Contacts, Option<anyhow::Error>), WriteFailure>;
 }
 
 impl ContactRepository for ContactBook {
+    fn book(&mut self) -> &mut ContactBook {
+        self
+    }
+    fn has_publication(&self) -> anyhow::Result<bool> {
+        Ok(self.current()?.discovery.publication.is_some())
+    }
     fn apply(&mut self, edit: Edit) -> Result<(Contacts, Option<anyhow::Error>), WriteFailure> {
         let warning = self.write(|db, expected| db.apply(expected, edit))?;
         Ok((

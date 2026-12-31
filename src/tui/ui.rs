@@ -21,6 +21,7 @@ use super::{
 /// Only a frame that actually displayed the controls authorizes input to them.
 pub(super) enum RenderedFrame {
     Resize,
+    Profile(super::components::state::profile::Viewport),
     Interactive { scroll: Option<u16> },
 }
 
@@ -31,6 +32,10 @@ impl RenderedFrame {
     ) -> Option<super::components::props::InputContext> {
         match self {
             Self::Resize => None,
+            Self::Profile(viewport) => {
+                app.profile_rendered(viewport);
+                Some(app.input_context())
+            }
             Self::Interactive { scroll } => {
                 if let Some(offset) = scroll {
                     app.set_rendered_scroll(offset);
@@ -60,6 +65,15 @@ pub(super) fn render(frame: &mut Frame, app: &TuiApp) -> RenderedFrame {
             frame.area(),
         );
         return RenderedFrame::Resize;
+    }
+    if let Some(props) = app.profile_props() {
+        return RenderedFrame::Profile(super::components::profile::render_profile(
+            frame,
+            frame.area(),
+            props,
+            &config.overlay,
+            &config.theme,
+        ));
     }
     if let Some(area) = layout.list {
         render_sidebar(
