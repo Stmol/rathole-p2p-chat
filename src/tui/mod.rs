@@ -128,10 +128,6 @@ fn dispatch_effect(app: &mut TuiApp, effect_tx: &tokio::sync::mpsc::Sender<UiEff
     let (event, fields) = match &effect {
         UiEffect::Friend(_) => ("ui_effect_friend_dispatched", LogFields::default()),
         UiEffect::Profile(_) => ("ui_effect_profile_dispatched", LogFields::default()),
-        UiEffect::PersistContact(peer_id) => (
-            "ui_effect_persist_contact_dispatched",
-            LogFields::default().peer(peer_id),
-        ),
         UiEffect::RemoveContact(id) => ("ui_effect_remove_contact_dispatched", contact_log(*id)),
         UiEffect::RemoveDevice(grant) => (
             "ui_effect_remove_device_dispatched",
@@ -147,10 +143,6 @@ fn dispatch_effect(app: &mut TuiApp, effect_tx: &tokio::sync::mpsc::Sender<UiEff
         ),
         UiEffect::EditIroh { .. } => ("ui_effect_edit_iroh_dispatched", LogFields::default()),
         UiEffect::EditNostr { .. } => ("ui_effect_edit_nostr_dispatched", LogFields::default()),
-        UiEffect::CopyText(text) => (
-            "ui_effect_copy_text_dispatched",
-            LogFields::default().detail("text_bytes", text.len().to_string()),
-        ),
         UiEffect::SendText { contact_id, body } => (
             "ui_effect_send_text_dispatched",
             contact_log(*contact_id).body_bytes(body.len()),
@@ -163,36 +155,82 @@ fn dispatch_effect(app: &mut TuiApp, effect_tx: &tokio::sync::mpsc::Sender<UiEff
     } else {
         effect_tx.try_send(effect)
     };
-    let (effect, reason, message) = match sent {
-        Ok(()) => {
-            logging::log_event("tui", event, fields);
-            return;
-        }
-        Err(TrySendError::Full(effect)) => (effect, "full", "Application is busy. Try again"),
-        Err(TrySendError::Closed(effect)) => (effect, "closed", "Application channel closed"),
+    let Err(error) = sent else {
+        logging::log_event("tui", event, fields);
+        return;
     };
-    logging::log_warn("tui", "ui_effect_dropped", fields.reason(reason));
-    app.apply_command(match effect {
-        UiEffect::SetTransportMode { .. }
-        | UiEffect::EditNostr { .. }
-        | UiEffect::EditIroh { .. } => UiCommand::SettingsError(message.into()),
-        UiEffect::Friend(intent) => UiCommand::Friend(crate::domain::friend::FriendUpdate::Failed(
-            intent.id(),
-            message.into(),
-            vec![],
-        )),
-        UiEffect::Profile(intent) => match intent.request_id() {
-            Some(id) => UiCommand::Profile(crate::domain::account_profile::ProfileUpdate::Failed(
-                id, message,
-            )),
-            None => UiCommand::ShowStatus(message.into()),
-        },
+    let full = matches!(error, TrySendError::Full(_));
+    logging::log_warn(
+        "tui",
+        "ui_effect_dropped",
+        fields.reason(if full { "full" } else { "closed" }),
+    );
+    app.apply_command(queue_failure(error.into_inner(), full));
+}
+
+/// Profile failures accept only static messages. Keep every queue rejection
+/// independent of the submitted text or the underlying transport.
+fn queue_failure(effect: UiEffect, full: bool) -> UiCommand {
+    use crate::domain::{
+        account_profile::{ProfileIntent, ProfileUpdate},
+        friend::{FriendIntent, FriendUpdate},
+    };
+    macro_rules! failure {
+        ($operation:literal) => {
+            if full {
+                concat!($operation, " failed: busy, retry")
+            } else {
+                concat!($operation, " failed: channel closed")
+            }
+        };
+    }
+    match effect {
+        UiEffect::SetTransportMode { .. } => {
+            UiCommand::SettingsError(failure!("Mode change").into())
+        }
+        UiEffect::EditNostr { .. } => UiCommand::SettingsError(failure!("Nostr edit").into()),
+        UiEffect::EditIroh { .. } => UiCommand::SettingsError(failure!("Iroh edit").into()),
+        UiEffect::Friend(intent) => {
+            let message = match intent {
+                FriendIntent::Preview(..) => failure!("Preview"),
+                FriendIntent::Refresh(..) => failure!("Refresh"),
+                FriendIntent::Recheck(..) => failure!("Recheck"),
+                FriendIntent::Search(..) => failure!("Search"),
+                FriendIntent::Confirm(..) => failure!("Approval"),
+                FriendIntent::Cancel(..) => {
+                    return UiCommand::ShowStatus(failure!("Cancel search").into());
+                }
+                FriendIntent::Rename(..) => failure!("Rename"),
+                FriendIntent::Copy(..) => failure!("Copy npub"),
+            };
+            UiCommand::Friend(FriendUpdate::Failed(intent.id(), message.into(), vec![]))
+        }
+        UiEffect::Profile(intent) => {
+            let message = match intent {
+                ProfileIntent::Save(..) => failure!("Save name"),
+                ProfileIntent::Copy(..) => failure!("Copy npub"),
+                ProfileIntent::ReviewShare(..) => failure!("Share review"),
+                ProfileIntent::ConfirmShare(..) => failure!("Copy nprofile"),
+                ProfileIntent::ReviewPublication(..) => failure!("Publish review"),
+                ProfileIntent::ConfirmPublication(..) => failure!("Publish"),
+                ProfileIntent::Stop(..) => failure!("Stop"),
+                ProfileIntent::Cancel => {
+                    return UiCommand::ShowStatus(failure!("Cancel review").into());
+                }
+            };
+            UiCommand::Profile(ProfileUpdate::Failed(
+                intent.request_id().expect("profile request"),
+                message,
+            ))
+        }
         UiEffect::SendText { contact_id, .. } => UiCommand::SendRejected {
             contact_id,
-            message: message.to_owned(),
+            message: failure!("Send").into(),
         },
-        _ => UiCommand::ShowStatus(message.to_owned()),
-    });
+        UiEffect::RemoveContact(_) => UiCommand::ShowStatus(failure!("Remove contact").into()),
+        UiEffect::RemoveDevice(_) => UiCommand::ShowStatus(failure!("Remove device").into()),
+        UiEffect::RetryContact(_) => UiCommand::ShowStatus(failure!("Reconnect").into()),
+    }
 }
 
 fn contact_log(id: crate::domain::contact::ContactId) -> LogFields {
@@ -202,11 +240,9 @@ fn contact_log(id: crate::domain::contact::ContactId) -> LogFields {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        domain::connection::ContactConnectionState, network::identity::peer_id_from_secret,
-        tui::action::Action,
-    };
-
+    use crate::{domain::connection::ContactConnectionState, tui::action::Action};
+    pub(super) const ENDPOINT: &str =
+        "890456a6bd1534a61bc194d54987895b3547f91d3293abca294ce944f06cec88";
     pub(super) fn account_id() -> crate::domain::identity::AccountId {
         crate::domain::identity::AccountId::parse_npub(
             "npub1uy8jwk0rr09dmnx3p5fnx7ggkq0ks59kh83j0nl4zlgzkq7uz8fs08laer",
@@ -227,32 +263,33 @@ mod tests {
         }
     }
 
+    pub(super) fn verified_contact(index: u8) -> ContactView {
+        let mut row = contact(index);
+        row.devices[0].role = Some(crate::domain::account_profile::ProfileRole::Primary);
+        ContactView::new(row.id(), None, Some(account_id()), row.devices, false)
+    }
     pub(super) fn contact(index: u8) -> ContactView {
         use crate::domain::{
             connection::{ContactRecovery, SelectedPath},
-            contact::{ContactId, ContactKind, Grant, GrantId, LocalContact},
+            contact::{ContactId, Grant, GrantId},
         };
         let id = ContactId::new(index.into()).unwrap();
-        let peer_id = peer_id_from_secret(&iroh::SecretKey::from_bytes(&[index; 32]));
         ContactView::new(
-            LocalContact {
-                id,
-                alias: None,
-                kind: ContactKind::Device(peer_id.clone()),
-            },
+            id,
+            None,
+            None,
             vec![DeviceView {
                 grant: Grant {
                     contact: id,
                     id: GrantId::new(index.into()).unwrap(),
                 },
-                peer_id: peer_id.clone(),
+                role: None,
                 connection_state: ContactConnectionState::NotConnected,
                 selected_path: SelectedPath::unknown(),
                 connected_since: None,
                 recovery: ContactRecovery::idle(),
             }],
             false,
-            &peer_id,
         )
     }
 
@@ -271,11 +308,12 @@ mod tests {
     fn full_effect_channel_allows_one_manual_retry_after_capacity_returns() {
         let mut app = submitting_app();
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-        tx.try_send(UiEffect::CopyText("busy".into())).unwrap();
+        tx.try_send(UiEffect::RetryContact(contact(2).devices[0].grant))
+            .unwrap();
         dispatch_effect(&mut app, &tx);
         assert_eq!(app.chat_props().draft, "draft");
-        assert!(app.status().unwrap().contains("busy"));
-        assert!(matches!(rx.try_recv(), Ok(UiEffect::CopyText(_))));
+        assert_eq!(app.status(), Some("Send failed: busy, retry"));
+        assert!(matches!(rx.try_recv(), Ok(UiEffect::RetryContact(_))));
         app.update(Action::SubmitDraft);
         dispatch_effect(&mut app, &tx);
         assert!(matches!(rx.try_recv(), Ok(UiEffect::SendText {body, ..}) if body == "draft"));
@@ -294,7 +332,7 @@ mod tests {
         drop(rx);
         dispatch_effect(&mut app, &tx);
         assert_eq!(app.chat_props().draft, "draft");
-        assert!(app.status().unwrap().contains("closed"));
+        assert_eq!(app.status(), Some("Send failed: channel closed"));
         app.update(Action::SubmitDraft);
         assert!(
             matches!(app.take_effect(), Some(UiEffect::SendText {body, ..}) if body == "draft")

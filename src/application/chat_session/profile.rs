@@ -112,8 +112,15 @@ impl ProfileSession {
         }
     }
 
-    /// Keep ownership on platforms that serve selections from this process.
-    pub(super) fn copy(&mut self, text: String) -> Result<()> {
+    pub(super) fn copy_account(
+        &mut self,
+        account: crate::domain::identity::AccountId,
+    ) -> Result<()> {
+        self.write_clipboard(account.npub())
+    }
+
+    /// Only the checked account and consumed share review reach this writer.
+    fn write_clipboard(&mut self, text: String) -> Result<()> {
         #[cfg(not(test))]
         {
             if self.clipboard.is_none() {
@@ -361,7 +368,7 @@ impl<R: ContactRepository> SessionRuntime<R> {
                 }
                 Copy(id) => {
                     self.profile
-                        .copy(view.account.npub())
+                        .copy_account(view.account)
                         .map_err(|_| "Could not copy Nostr ID.")?;
                     Update::Copied(id)
                 }
@@ -392,7 +399,7 @@ impl<R: ContactRepository> SessionRuntime<R> {
                         .approve(view.account, &hints)
                         .map_err(|_| "Could not approve this profile. Review again.")?;
                     self.profile
-                        .copy(text)
+                        .write_clipboard(text)
                         .map_err(|_| "Could not copy profile.")?;
                     Update::Shared(id)
                 }

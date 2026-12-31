@@ -124,7 +124,7 @@ impl<R: ContactRepository> SessionRuntime<R> {
             Copy(_, contact, expected) => {
                 if self.contacts.account(contact) != Some(expected) {
                     self.refuse(id, "Friend changed. Nothing copied");
-                } else if self.profile.copy(expected.npub()).is_err() {
+                } else if self.profile.copy_account(expected).is_err() {
                     self.refuse(id, "Could not copy Nostr ID");
                 } else {
                     self.notify_friend(FriendUpdate::Finished(

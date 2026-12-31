@@ -21,6 +21,38 @@ use super::{
 };
 pub(crate) use schema::Settings;
 
+/// Only schema diagnostics generated without rejected input or file paths
+/// may be used for interactive recovery. CLI inspection retains the path.
+#[derive(Debug, thiserror::Error)]
+#[error("{reason} in {path:?}")]
+pub(crate) struct DocumentIssue {
+    path: PathBuf,
+    document: &'static str,
+    reason: String,
+}
+
+impl DocumentIssue {
+    pub(crate) fn report(&self) -> String {
+        format!("{}: {}", self.document, self.reason)
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{error:#}")]
+pub(crate) struct ReadFailure {
+    pub(crate) document: &'static str,
+    pub(crate) error: anyhow::Error,
+}
+
+fn reading(document: &'static str) -> impl FnOnce(anyhow::Error) -> anyhow::Error {
+    move |error| {
+        if error.is::<DocumentIssue>() {
+            return error;
+        }
+        ReadFailure { document, error }.into()
+    }
+}
+
 const INITIALIZED: &[u8] = b"1";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -82,15 +114,18 @@ impl SettingsPaths {
             .with_context(|| format!("could not read {:?}", self.marker))?;
         ensure!(
             bytes == INITIALIZED,
-            "invalid initialization marker {:?}, expected one ASCII byte 1",
-            self.marker
+            DocumentIssue {
+                path: self.marker.clone(),
+                document: "config.initialized",
+                reason: "invalid initialization marker, expected one ASCII byte 1".into(),
+            }
         );
         Ok(true)
     }
 
     pub(crate) fn inspect(&self) -> Result<(SettingsSource, Settings)> {
-        let initialized = self.initialized()?;
-        if let Some(bytes) = self.read_config()? {
+        let initialized = self.initialized().map_err(reading("config.initialized"))?;
+        if let Some(bytes) = self.read_config().map_err(reading("config.toml"))? {
             let (version, settings) = Settings::decode_versioned(&self.config, &bytes)?;
             let source = if version == 1 {
                 SettingsSource::VersionOne
@@ -99,12 +134,10 @@ impl SettingsPaths {
             };
             return Ok((source, settings));
         }
-        ensure!(
-            !initialized,
-            "missing settings {:?} after initialization; restore verified settings while stopped",
-            self.config
-        );
-        if let Some(bytes) = read_regular(&self.legacy)? {
+        if initialized {
+            return Err(super::ProfileIssue::MissingSettings(self.config.clone()).into());
+        }
+        if let Some(bytes) = read_regular(&self.legacy).map_err(reading("relays.toml"))? {
             return Ok((
                 SettingsSource::Legacy,
                 Settings::legacy(&self.legacy, &bytes)?,
@@ -321,6 +354,10 @@ impl SettingsStore {
     }
 
     pub(crate) fn restore(&mut self, previous: PreviousSettings) -> Result<Option<String>> {
+        #[cfg(test)]
+        if self.faults.fail_restore_sync {
+            self.fail_parent_sync(2);
+        }
         ensure!(
             previous.policy.nostr() == self.settings().nostr(),
             "cannot roll back another Nostr policy"
@@ -329,6 +366,10 @@ impl SettingsStore {
     }
 
     fn replace(&mut self, next: PreviousSettings) -> Result<(PreviousSettings, Option<String>)> {
+        #[cfg(test)]
+        if std::mem::take(&mut self.faults.diverge) {
+            fs::write(self.config_path(), "# edited externally")?;
+        }
         self.verify_current()?;
         let path = &self.paths.config;
         #[cfg(test)]
@@ -370,6 +411,16 @@ impl SettingsStore {
     }
 
     #[cfg(test)]
+    pub(crate) fn diverge_before_replace(&mut self) {
+        self.faults.diverge = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_restore_sync(&mut self) {
+        self.faults.fail_restore_sync = true;
+    }
+
+    #[cfg(test)]
     pub(crate) fn fail_write_after(&mut self, successful_writes: usize) {
         self.faults.writes_left = Some(successful_writes);
     }
@@ -378,6 +429,8 @@ impl SettingsStore {
 #[cfg(test)]
 #[derive(Default)]
 struct Faults {
+    diverge: bool,
+    fail_restore_sync: bool,
     restriction: bool,
     failed_syncs: usize,
     writes_left: Option<usize>,

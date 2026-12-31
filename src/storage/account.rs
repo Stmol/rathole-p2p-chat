@@ -23,6 +23,12 @@ use crate::{
     network::identity::restore_secret,
 };
 
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "device link pending; repeat devices request for the same owner or complete devices link. If declined, use a fresh device identity"
+)]
+pub(crate) struct PendingLink;
+
 pub(crate) enum Authority {
     Owner {
         keys: Keys,

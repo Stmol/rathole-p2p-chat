@@ -356,7 +356,7 @@ mod tests {
         ] {
             assert!(wide.contains(label), "{label} absent in {wide}");
         }
-        assert!(!wide.contains(row.devices[0].peer_id.as_str()));
+        assert!(!wide.contains(crate::tui::tests::ENDPOINT));
         state.viewport = Some(view);
         let (top, first) = draw(&state, &row, 40, 12);
         assert!(!first.enabled && top.contains(&account_id().npub()) && !top.contains("yLink"));

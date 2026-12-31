@@ -123,7 +123,7 @@ Relay actions SHALL correspond to the current configuration. Public relay settin
 
 ### Requirement: Grouped connection diagnostics
 
-The contact row SHALL show Connected when any approved device has a live local handshake, otherwise Connecting while any is connecting, otherwise Not connected. Details SHALL preserve each device's own account association where verified, identity, connection state, path, address, duration and recovery diagnostics. A handshake SHALL imply neither presence nor permission to send at the remote device.
+The contact row SHALL show Connected when any approved device has a live local handshake, otherwise Connecting while any is connecting, otherwise Not connected. Details SHALL distinguish devices by stable local labels and preserve each device's verified account association where available, connection state, path, address, duration and recovery diagnostics. A handshake SHALL imply neither presence nor permission to send at the remote device.
 
 #### Scenario: Mixed device states
 
@@ -133,9 +133,16 @@ The contact row SHALL show Connected when any approved device has a live local h
 
 #### Scenario: Device-specific controls
 
-- **WHEN** the user inspects, copies the identity of, reconnects or removes one approved device
+- **WHEN** the user inspects, reconnects or removes one approved device
 - **THEN** the operation applies only to that device and cannot select a destination for sending
 - **AND** other devices retain independent diagnostics, grants and the shared conversation
+- **AND** the device and confirmation use distinguishable local labels with no device ID or device copy action
+
+#### Scenario: Independent contact
+
+- **WHEN** the user opens a previously stored device-only contact after restart
+- **THEN** its alias or stable generic label identifies it without implying a verified account or roster role
+- **AND** chat, rename, reconnect, removal and reviewed conversion remain available under existing permission rules without an account copy action
 
 #### Scenario: Whole-contact removal
 

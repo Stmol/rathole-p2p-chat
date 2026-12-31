@@ -111,7 +111,7 @@ HOME="$dev_home" RATHOLE_STORAGE_PROFILE=dev target/debug/rathole invite create
 
 Development logs created by `just dev` remain under `target/debug/rathole-logs/`.
 
-Each launch writes two diagnostic files: the application JSONL log and, next to it, the Iroh trace (`.trace.log`) described in [`diagnostics.md`](diagnostics.md). The normal profile uses the platform-specific Rathole data directory for contacts and both log files. The application prints the exact paths before entering the TUI.
+Interactive startup keeps file paths off the terminal. For a direct launch, look in the selected profile's `logs/` directory for the newest `rathole-*.jsonl` file and its matching `.trace.log` Iroh trace. See [diagnostics](diagnostics.md#log-files) for explicit file selection and paired runs.
 
 ## Profile migration and recovery
 

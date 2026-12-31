@@ -8,11 +8,11 @@
 use std::{collections::BTreeMap, time::Instant};
 
 use crate::domain::{
-    account_profile::ProfileView,
+    account_profile::{ProfileRole, ProfileView},
     connection::{ContactConnectionState, ContactRecovery, SelectedPath},
-    contact::{Alias, ContactId, ContactKind, Grant, LocalContact},
+    contact::{Alias, ContactId, Grant, contact_label},
     friend::Address,
-    identity::{AccountId, PeerId},
+    identity::AccountId,
     nostr::NostrPolicy,
     relay::{RelaySource, SettingsRevision},
 };
@@ -26,7 +26,7 @@ pub type RelayId = usize;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DeviceView {
     pub grant: Grant,
-    pub peer_id: PeerId,
+    pub(crate) role: Option<ProfileRole>,
     pub connection_state: ContactConnectionState,
     /// Observed selected transport path for the current connected session.
     pub selected_path: SelectedPath,
@@ -34,6 +34,18 @@ pub struct DeviceView {
     pub connected_since: Option<Instant>,
     /// Outbound dial recovery diagnostics for the current session.
     pub recovery: ContactRecovery,
+}
+
+impl DeviceView {
+    /// The local grant number stays stable across display reordering.
+    pub fn label(&self) -> String {
+        let role = match self.role {
+            Some(ProfileRole::Primary) => "Primary",
+            Some(ProfileRole::Linked) => "Linked",
+            None => "Independent",
+        };
+        format!("{role} #{}", self.grant.id.get())
+    }
 }
 
 /// The application supplies a committed projection. The TUI owns unread counts.
@@ -45,36 +57,28 @@ pub struct ContactView {
     pub address: Option<Address>,
     pub account_id: Option<AccountId>,
     pub devices: Vec<DeviceView>,
-    primary: Option<Grant>,
     pub approval_required: bool,
     pub unread_count: usize,
 }
 
 impl ContactView {
-    pub fn new(
-        contact: LocalContact,
+    pub(crate) fn new(
+        id: ContactId,
+        alias: Option<Alias>,
+        account_id: Option<AccountId>,
         devices: Vec<DeviceView>,
         approval_required: bool,
-        primary: &PeerId,
     ) -> Self {
         assert!(
-            devices
-                .iter()
-                .all(|device| device.grant.contact == contact.id)
+            devices.iter().all(|device| device.grant.contact == id
+                && device.role.is_some() == account_id.is_some())
         );
         Self {
-            id: contact.id,
-            label: contact.label(),
-            alias: contact.alias,
+            id,
+            label: contact_label(id, alias.as_ref(), account_id),
+            alias,
             address: None,
-            account_id: match contact.kind {
-                ContactKind::Device(_) => None,
-                ContactKind::Verified(account) => Some(account),
-            },
-            primary: devices
-                .iter()
-                .find(|device| &device.peer_id == primary)
-                .map(|device| device.grant),
+            account_id,
             devices,
             approval_required,
             unread_count: 0,
@@ -88,22 +92,6 @@ impl ContactView {
 
     pub fn id(&self) -> ContactId {
         self.id
-    }
-
-    /// The local grant number stays stable across display reordering.
-    pub fn device_label(&self, index: usize) -> String {
-        let grant = self.devices[index].grant;
-        let role = if self.primary == Some(grant) {
-            "Primary"
-        } else {
-            "Linked"
-        };
-        format!(
-            "{} of {} · {role} #{}",
-            index + 1,
-            self.devices.len(),
-            grant.id.get()
-        )
     }
 
     pub fn connection_state(&self) -> ContactConnectionState {
@@ -120,7 +108,7 @@ impl ContactView {
     }
 
     pub fn compact_label(&self) -> String {
-        fit_peer_id(self.label(), 15)
+        fit_label(self.label(), 15)
     }
 
     pub fn label(&self) -> &str {
@@ -238,8 +226,6 @@ pub struct MessageView {
 /// and never restored from storage.
 #[derive(Clone, Debug)]
 pub struct TuiData {
-    /// Local peer identity displayed and shared by the user.
-    pub own_peer_id: PeerId,
     /// Public Nostr identity, separate from the endpoint used for chat.
     pub profile: ProfileView,
     /// Contact rows in local configuration order.
@@ -264,7 +250,6 @@ impl TuiData {
     /// comes from the configuration the endpoint was actually bound with. Every
     /// session diagnostic starts empty because none of it is persisted.
     pub fn from_configuration(
-        own_peer_id: PeerId,
         profile: ProfileView,
         contacts: Vec<ContactView>,
         relays: Vec<RelayView>,
@@ -272,7 +257,6 @@ impl TuiData {
         nostr: NostrPolicy,
     ) -> Self {
         Self {
-            own_peer_id,
             profile,
             contacts,
             relays,
@@ -284,7 +268,7 @@ impl TuiData {
     }
 }
 
-pub fn fit_peer_id(value: &str, max_chars: usize) -> String {
+pub fn fit_label(value: &str, max_chars: usize) -> String {
     let chars: Vec<char> = value.chars().collect();
     if chars.len() <= max_chars {
         return value.to_owned();
@@ -314,14 +298,12 @@ pub fn utc_time_label(unix_ms: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::network::identity::peer_id_from_secret;
 
     #[test]
-    fn fit_peer_id_uses_available_width() {
-        let value = "890456a6bd1534a61bc194d54987895b3547f91d3293abca294ce944f06cec88";
-        assert_eq!(fit_peer_id(value, value.chars().count()), value);
-
-        let fitted = fit_peer_id(value, 31);
+    fn fit_label_uses_available_width() {
+        let value = crate::tui::tests::ENDPOINT;
+        assert_eq!(fit_label(value, value.chars().count()), value);
+        let fitted = fit_label(value, 31);
         assert_eq!(fitted.chars().count(), 31);
         assert!(fitted.contains('…'));
         assert!(fitted.starts_with("890456a6bd153"));
@@ -335,11 +317,9 @@ mod tests {
 
     #[test]
     fn from_configuration_preserves_the_grouped_projection() {
-        let own = peer_id_from_secret(&iroh::SecretKey::from_bytes(&[40; 32]));
         let contact = crate::tui::tests::contact(41);
         let account = crate::tui::tests::account_id();
         let data = TuiData::from_configuration(
-            own.clone(),
             crate::tui::tests::profile(),
             vec![contact.clone()],
             Vec::new(),
@@ -347,7 +327,6 @@ mod tests {
             crate::domain::nostr::NostrPolicy::shipped(),
         );
 
-        assert_eq!(data.own_peer_id, own);
         assert_eq!(data.profile.account, account);
         assert_eq!(data.contacts, vec![contact]);
     }

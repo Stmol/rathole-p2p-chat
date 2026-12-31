@@ -175,22 +175,21 @@ mod tests {
 
     #[test]
     fn narrow_contact_menu_identifies_the_exact_removal_target_without_details() {
-        let mut row = contact(6);
-        row.account_id = Some(crate::tui::tests::account_id());
+        let mut row = crate::tui::tests::verified_contact(6);
         let mut linked = contact(7).devices.remove(0);
         linked.grant.contact = row.id();
-        let peer = linked.peer_id.clone();
+        linked.role = Some(crate::domain::account_profile::ProfileRole::Linked);
         row.devices.push(linked);
         let mut app = TuiApp::demo();
         app.apply_command(crate::tui::UiCommand::ContactsReplaced(vec![row]));
         app.update(Action::OpenContextMenu);
         app.update(Action::Navigate(4));
         app.update(Action::Activate);
-        let label = "2 of 2 · Linked #7";
-        assert!(render_text(&app, 120, 26).contains(label));
+        let label = "Linked #7";
+        assert!(render_text(&app, 120, 26).contains("Linked #7 · 2 of 2"));
         app.update(Action::FocusList);
         app.update(Action::OpenContextMenu);
-        app.update(Action::Navigate(6));
+        app.update(Action::Navigate(5));
         app.update(Action::Activate);
         for width in [40, 80, 119] {
             let text = render_text(&app, width, 13);
@@ -198,7 +197,7 @@ mod tests {
                 text.contains("Remove only this device?") && text.contains(label),
                 "{text}"
             );
-            assert!(!text.contains(peer.as_str()));
+            assert!(!text.contains(crate::tui::tests::ENDPOINT));
         }
     }
 
@@ -206,11 +205,11 @@ mod tests {
     fn narrow_refusal_stays_visible_when_a_sibling_is_available() {
         use crate::tui::{DeliveryState, UiCommand};
         let mut app = TuiApp::demo();
-        let mut row = contact(6);
-        row.account_id = Some(crate::tui::tests::account_id());
+        let mut row = crate::tui::tests::verified_contact(6);
         let mut linked = contact(7).devices.remove(0);
         linked.grant.contact = row.id();
         linked.connection_state = crate::domain::connection::ContactConnectionState::Connected;
+        linked.role = Some(crate::domain::account_profile::ProfileRole::Linked);
         row.devices.push(linked);
         let contact_id = row.id();
         let message_id = crate::protocol::MessageId::new([1; 16]);
@@ -300,7 +299,7 @@ mod tests {
     #[test]
     fn minimum_height_allows_scrolling_past_account_to_connection_details() {
         let mut app = sample_app();
-        app.data.contacts[0].account_id = Some(crate::tui::tests::account_id());
+        app.data.contacts[0] = crate::tui::tests::verified_contact(1);
         app.update(Action::FocusPrevious);
         let mut terminal = Terminal::new(TestBackend::new(120, 12)).unwrap();
         let mut draw = |app: &mut TuiApp| {

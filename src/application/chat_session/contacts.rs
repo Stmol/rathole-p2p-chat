@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use crate::{
     application::contacts::{ContactBook, WriteFailure},
     domain::{
+        account_profile::ProfileRole,
         connection::{ContactConnectionState, ContactRecovery, SelectedPath},
         contact::{ContactId, ContactKind, Grant, GrantId, LocalContact},
         friend::Address,
@@ -46,13 +47,23 @@ struct Conversation {
     local: LocalContact,
     address: Option<Address>,
     primary: PeerId,
-    devices: Vec<DeviceView>,
+    devices: Vec<Destination>,
     preferred: Option<GrantId>,
     rejected: Vec<GrantId>,
 }
 
-fn connecting(peer_id: PeerId, grant: Grant) -> DeviceView {
-    DeviceView {
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Destination {
+    peer_id: PeerId,
+    grant: Grant,
+    connection_state: ContactConnectionState,
+    selected_path: SelectedPath,
+    connected_since: Option<std::time::Instant>,
+    recovery: ContactRecovery,
+}
+
+fn connecting(peer_id: PeerId, grant: Grant) -> Destination {
+    Destination {
         grant,
         peer_id,
         connection_state: ContactConnectionState::Connecting,
@@ -132,11 +143,31 @@ impl Contacts {
                     && connected
                         .clone()
                         .all(|d| row.rejected.contains(&d.grant.id));
+                let account = self.account(row.local.id);
+                let devices = row
+                    .devices
+                    .iter()
+                    .map(|device| DeviceView {
+                        grant: device.grant,
+                        role: account.map(|_| {
+                            if device.peer_id == row.primary {
+                                ProfileRole::Primary
+                            } else {
+                                ProfileRole::Linked
+                            }
+                        }),
+                        connection_state: device.connection_state,
+                        selected_path: device.selected_path.clone(),
+                        connected_since: device.connected_since,
+                        recovery: device.recovery.clone(),
+                    })
+                    .collect();
                 ContactView::new(
-                    row.local.clone(),
-                    row.devices.clone(),
+                    row.local.id,
+                    row.local.alias.clone(),
+                    account,
+                    devices,
                     approval,
-                    &row.primary,
                 )
                 .with_address(row.address.clone())
             })
@@ -182,6 +213,7 @@ impl Contacts {
     pub(crate) fn len(&self) -> usize {
         self.0.len()
     }
+    #[cfg(test)]
     pub(super) fn owner(&self, peer: &PeerId) -> Option<Grant> {
         self.0
             .values()
@@ -242,11 +274,19 @@ impl Contacts {
         };
         device.connection_state = event.state;
         device.selected_path = event.selected_path;
+        // Opaque custom transports have no public address format.
+        if matches!(
+            device.selected_path.kind,
+            crate::domain::connection::SelectedPathKind::Custom
+                | crate::domain::connection::SelectedPathKind::Unknown
+        ) {
+            device.selected_path.remote_address = None;
+        }
         device.connected_since = event.connected_since;
         device.recovery = ContactRecovery {
             dial_failures: event.dial_failures,
             next_dial_at: event.next_dial_at,
-            last_dial_error: event.last_dial_error,
+            last_dial_error: event.last_dial_error.map(str::to_owned),
         };
         true
     }
@@ -289,7 +329,7 @@ impl Contacts {
 }
 
 impl Conversation {
-    fn choose(&self, connected: Vec<&DeviceView>) -> Option<(PeerId, Grant)> {
+    fn choose(&self, connected: Vec<&Destination>) -> Option<(PeerId, Grant)> {
         connected
             .into_iter()
             .min_by_key(|device| {
@@ -319,6 +359,35 @@ pub(super) mod tests {
         network::identity::peer_id_from_secret,
         storage::{ProfileLock, StorageProfile, account},
     };
+
+    #[test]
+    fn recovery_projects_failure_without_opaque_endpoint_data() {
+        let peer = peer_id_from_secret(&iroh::SecretKey::generate());
+        let grant = super::super::tests::grant();
+        let mut contacts = device(peer.clone(), grant);
+        assert!(contacts.observe(PeerConnectionEvent {
+            grant,
+            peer_id: peer.clone(),
+            state: ContactConnectionState::Connecting,
+            selected_path: SelectedPath::new(
+                crate::domain::connection::SelectedPathKind::Custom,
+                Some(peer.as_str().to_owned())
+            ),
+            connected_since: None,
+            dial_failures: 2,
+            next_dial_at: Some(std::time::Instant::now()),
+            last_dial_error: Some("Connection attempt timed out"),
+        }));
+        let rows = contacts.views();
+        let recovery = &rows[0].devices[0].recovery;
+        assert!(recovery.is_retrying());
+        assert_eq!(recovery.dial_failures, 2);
+        assert_eq!(
+            recovery.last_dial_error.as_deref(),
+            Some("Connection attempt timed out")
+        );
+        assert!(!format!("{rows:?}").contains(&peer.as_str()[..8]));
+    }
 
     #[test]
     fn signed_role_and_continuous_grants_determine_route_independently_of_labels() {
@@ -351,6 +420,17 @@ pub(super) mod tests {
         let views = contacts.views();
         assert_eq!(views.len(), 2);
         assert_eq!(views[0].label(), views[1].label());
+        assert_eq!(views[1].devices[0].role, None);
+        for device in &views[0].devices {
+            assert_eq!(
+                device.role,
+                Some(if device.grant == p {
+                    ProfileRole::Primary
+                } else {
+                    ProfileRole::Linked
+                })
+            );
+        }
         let choose = |book: &Contacts, connected: &[Grant]| {
             let row = &book.0[&p.contact];
             row.choose(

@@ -22,7 +22,7 @@ impl TuiApp {
                 editor: TextEditor::default(),
             }));
         } else if created {
-            self.show_identity();
+            self.open_profile();
         }
     }
 

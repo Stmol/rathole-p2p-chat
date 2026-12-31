@@ -484,10 +484,9 @@ pub struct PeerConnectionEvent {
     /// a renderer can compute a live countdown without drift between publication
     /// and display.
     pub next_dial_at: Option<std::time::Instant>,
-    /// Most recent dial failure as a display string, when any.
-    ///
-    /// Runtime-only diagnostic text; never parsed and never persisted.
-    pub last_dial_error: Option<String>,
+    /// Only static causes cross into UI diagnostics. The matching technical
+    /// event retains the observed transport error and endpoint.
+    pub last_dial_error: Option<&'static str>,
 }
 
 pub struct DeliveryHandle {

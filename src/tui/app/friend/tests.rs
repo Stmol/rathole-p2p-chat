@@ -1,9 +1,7 @@
 use super::*;
 use crate::{
     domain::{
-        contact::{
-            ApprovalAction, ApprovalPreview, ContactKind, LocalContact, Permission, ReviewedDevice,
-        },
+        contact::{ApprovalAction, ApprovalPreview, Permission, ReviewedDevice},
         friend::{Address, Destinations},
         nostr::{Relay, RelayHint},
         profile::PublicProfile,
@@ -120,14 +118,16 @@ fn hints_start_unchecked_and_a_cancelled_search_cannot_replace_the_new_one() {
     assert_eq!(intent(&mut app), FriendIntent::Search(id, vec![hint]));
     keys(&mut app, &[Char('f')]);
     let (effects, mut queued) = tokio::sync::mpsc::channel(2);
-    effects.try_send(UiEffect::CopyText("busy".into())).unwrap();
+    effects
+        .try_send(UiEffect::RetryContact(contact(2).devices[0].grant))
+        .unwrap();
     assert!(app.searching_friend());
-    app.pending_effect = Some(UiEffect::CopyText("deferred".into()));
+    app.pending_effect = Some(UiEffect::RetryContact(contact(3).devices[0].grant));
     crate::tui::dispatch_effect(&mut app, &effects);
     assert_eq!(effects.capacity(), 1);
     keys(&mut app, &[Char('f'), Esc]);
     crate::tui::dispatch_effect(&mut app, &effects);
-    assert!(matches!(queued.try_recv(), Ok(UiEffect::CopyText(_))));
+    assert!(matches!(queued.try_recv(), Ok(UiEffect::RetryContact(_))));
     assert_eq!(
         queued.try_recv().unwrap(),
         UiEffect::Friend(FriendIntent::Cancel(id))
@@ -223,17 +223,13 @@ fn independent_name_check_is_explicit_and_never_reused_after_expiry() {
 }
 
 fn approved(alias: Option<&str>, address: Option<Address>) -> ContactView {
-    let row = contact(2);
-    let primary = row.devices[0].peer_id.clone();
+    let row = crate::tui::tests::verified_contact(2);
     ContactView::new(
-        LocalContact {
-            id: row.id(),
-            kind: ContactKind::Verified(account_id()),
-            alias: alias.map(|name| Alias::new(name.into()).unwrap()),
-        },
+        row.id(),
+        alias.map(|name| Alias::new(name.into()).unwrap()),
+        Some(account_id()),
         row.devices,
         false,
-        &primary,
     )
     .with_address(address)
 }
@@ -360,7 +356,7 @@ fn alias_and_address_status_do_not_change_unread_or_copy_target() {
     keys(&mut app, &[Down, Char('d')]);
     let text = frame(&mut app, 120, 24);
     assert!(text.contains("Verification unavailable"));
-    assert!(!text.contains(contact(2).devices[0].peer_id.as_str()));
+    assert!(!text.contains(crate::tui::tests::ENDPOINT));
     keys(&mut app, &[Tab, Enter]);
     let FriendIntent::Copy(id, target, account) = intent(&mut app) else {
         panic!()

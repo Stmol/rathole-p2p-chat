@@ -94,7 +94,7 @@ fn overlay_action(key: KeyEvent) -> Action {
     }
 }
 
-/// Maps editing keys while the add-contact text overlay owns input.
+/// Maps editing keys while a modal text editor owns input.
 fn overlay_text_action(key: KeyEvent) -> Action {
     match key.code {
         KeyCode::Esc => Action::CloseOverlay,
@@ -354,7 +354,7 @@ mod tests {
     }
 
     #[test]
-    fn add_contact_overlay_accepts_characters_and_esc() {
+    fn text_overlay_accepts_characters_and_esc() {
         let context = context(Panel::List, ChatMode::Normal, true, true);
         assert_eq!(
             action_for_key(context, key(KeyCode::Char('a'))),

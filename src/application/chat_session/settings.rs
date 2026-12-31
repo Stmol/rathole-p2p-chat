@@ -7,19 +7,41 @@ use super::{
     SettingsRevision, UiCommand,
 };
 use crate::{
-    application::{launch_mode, relay_views},
+    application::{interactive, launch_mode, relay_views},
     domain::{nostr::NostrEdit, relay::IrohEdit},
     logging::{self, LogFields},
     network::chat::PATH_MODE_ENV,
     storage::settings::{StaleSettings, UncertainSettings},
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 
 const RECOVERY: &str = "Verify config.toml while stopped and restore the intended mode and relays before restarting. The file may contain direct-only, which announces your public peer ID, local addresses and UDP port on the LAN on every launch without an override.";
 
 #[derive(Debug, thiserror::Error)]
-#[error("{0} Could not restore previous settings")]
+#[error("{0} Could not restore previous settings.")]
 struct RestoreFailed(String);
+
+/// Pure policy checks produce field names and reasons without URLs. I/O
+/// failures must first be projected to a safe cause before being displayed.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct PolicyNotice(String);
+
+fn policy_rejection(error: anyhow::Error) -> PolicyNotice {
+    PolicyNotice(error.to_string())
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{WITHDRAWN}")]
+struct ConsentWithdrawn;
+
+fn withdrawal(error: &anyhow::Error) -> &'static str {
+    if error.is::<ConsentWithdrawn>() {
+        WITHDRAWN
+    } else {
+        ""
+    }
+}
 
 pub(super) enum Edit {
     Mode(IrohPathMode),
@@ -32,6 +54,41 @@ pub(super) enum Edit {
 struct UnsafeConsent;
 
 const WITHDRAWN: &str = "Publication consent withdrawn for removed targets. Fresh approval required. Copies already sent may remain.";
+const SYNC_RETRY: &str = "Settings directory sync failed. Verified and synced on retry.";
+const STALE: &str = "Cannot verify config.toml. The file may have changed externally.";
+
+pub(super) fn fatal(operation: &'static str, error: anyhow::Error) -> anyhow::Error {
+    if error.is::<UncertainSettings>() || error.is::<UnsafeConsent>() {
+        let cause = if error.is::<UnsafeConsent>() {
+            UnsafeConsent.to_string()
+        } else {
+            "uncertain durability after settings write".into()
+        };
+        let detail = error
+            .downcast_ref::<RestoreFailed>()
+            .map(ToString::to_string)
+            .unwrap_or_default();
+        return anyhow::anyhow!(
+            "{operation}: {cause}. {detail} {} Chat stopped. {RECOVERY}",
+            withdrawal(&error)
+        );
+    }
+    interactive::failure(
+        operation,
+        "profile verification failed. Chat stopped. Check local permissions before restarting",
+    )(error)
+}
+
+fn settings_write(error: anyhow::Error, operation: &'static str) -> anyhow::Error {
+    if error.is::<StaleSettings>() || error.is::<UncertainSettings>() {
+        return error;
+    }
+    PolicyNotice(format!(
+        "{operation}: {}",
+        interactive::cause(&error, "settings write failed")
+    ))
+    .into()
+}
 
 impl<R: ContactRepository> SessionRuntime<R> {
     fn block_settings(&mut self, message: String) {
@@ -45,10 +102,8 @@ impl<R: ContactRepository> SessionRuntime<R> {
         if self.blocked.is_some() {
             return false;
         }
-        if let Err(error) = self.settings.verify_current() {
-            self.block_settings(format!(
-                "{error:#}. Settings edits blocked. Quit. {RECOVERY}"
-            ));
+        if self.settings.verify_current().is_err() {
+            self.block_settings(format!("{STALE} Settings edits blocked. Quit. {RECOVERY}"));
             return false;
         }
         true
@@ -107,7 +162,13 @@ impl<R: ContactRepository> SessionRuntime<R> {
                     "stale"
                 };
                 logging::log_warn("session", "settings_edit_failed", fields.reason(reason));
-                let message = format!("{error:#}. Settings edits blocked. Quit. {RECOVERY}");
+                let cause = error
+                    .downcast_ref::<RestoreFailed>()
+                    .map_or_else(|| STALE.to_owned(), ToString::to_string);
+                let message = format!(
+                    "{cause} {} Settings edits blocked. Quit. {RECOVERY}",
+                    withdrawal(&error)
+                );
                 self.block_settings(message);
             } else {
                 logging::log_warn(
@@ -115,7 +176,15 @@ impl<R: ContactRepository> SessionRuntime<R> {
                     "settings_edit_failed",
                     fields.reason("not_applied"),
                 );
-                self.emit(UiCommand::SettingsError(format!("{error:#}")));
+                let notice = error
+                    .downcast_ref::<PolicyNotice>()
+                    .expect("settings errors classified at source");
+                let message = if error.is::<ConsentWithdrawn>() {
+                    format!("{WITHDRAWN} {notice}")
+                } else {
+                    notice.to_string()
+                };
+                self.emit(UiCommand::SettingsError(message));
             }
         }
         Ok(())
@@ -129,7 +198,7 @@ impl<R: ContactRepository> SessionRuntime<R> {
 
     fn apply_nostr(&mut self, edit: NostrEdit) -> Result<()> {
         let saved = self.settings.settings();
-        let next = saved.edit_nostr(edit)?;
+        let next = saved.edit_nostr(edit).map_err(policy_rejection)?;
         let previous = saved.nostr();
         let search = previous.search() != next.search();
         let publish = previous.publication_relays().ne(next.publication_relays());
@@ -149,25 +218,28 @@ impl<R: ContactRepository> SessionRuntime<R> {
                 if error.is::<StaleSettings>() {
                     return Err(error);
                 }
-                anyhow::bail!(
-                    "Nostr settings unchanged. Could not update publication permissions. Check Profile."
-                );
+                return Err(PolicyNotice(
+                    "Nostr settings unchanged. Could not update publication permissions. Check Profile.".into()
+                ).into());
             }
             Ok(saved) => saved,
         };
         self.refresh_profile().map_err(|_| UnsafeConsent)?;
-        let warning = if saved.withdrawn {
-            saved.file.context(WITHDRAWN)?
-        } else {
-            saved.file?
-        };
+        let warning = saved.file.map_err(|error| {
+            let error = settings_write(error, "Could not save Nostr policy");
+            if saved.withdrawn {
+                error.context(ConsentWithdrawn)
+            } else {
+                error
+            }
+        })?;
         self.publish_settings();
         if saved.withdrawn || warning.is_some() {
             let messages = saved
                 .withdrawn
                 .then_some(WITHDRAWN)
                 .into_iter()
-                .chain(warning.as_deref())
+                .chain(warning.map(|_| SYNC_RETRY))
                 .collect::<Vec<_>>();
             self.emit(UiCommand::SettingsError(messages.join(" ")));
         }
@@ -194,23 +266,29 @@ impl<R: ContactRepository> SessionRuntime<R> {
                 };
                 (
                     requested,
-                    saved.with_policy(saved_mode, saved.relays().to_vec())?,
+                    saved
+                        .with_policy(saved_mode, saved.relays().to_vec())
+                        .map_err(policy_rejection)?,
                 )
             }
-            Edit::Iroh(edit) => (active, saved.edit_iroh(edit)?),
+            Edit::Iroh(edit) => (active, saved.edit_iroh(edit).map_err(policy_rejection)?),
             Edit::Nostr(edit) => return self.apply_nostr(edit),
         };
         let saved_mode = candidate.mode();
         if !candidate.relays().iter().any(|row| row.enabled) {
             ensure!(
                 !mode.uses_relay(),
-                "The last relay is required by {}. Select direct-only or enable a relay first.",
-                mode.as_str()
+                PolicyNotice(format!(
+                    "The last relay is required by {}. Select direct-only or enable a relay first.",
+                    mode.as_str()
+                ))
             );
             ensure!(
                 !saved_mode.uses_relay(),
-                "The last relay is required by saved {}. Restart without {PATH_MODE_ENV} and save direct-only first.",
-                saved_mode.as_str()
+                PolicyNotice(format!(
+                    "The last relay is required by saved {}. Restart without {PATH_MODE_ENV} and save direct-only first.",
+                    saved_mode.as_str()
+                ))
             );
         }
         let (rollback, warning) = if candidate == *saved {
@@ -220,32 +298,41 @@ impl<R: ContactRepository> SessionRuntime<R> {
             let (previous, warning) = self
                 .settings
                 .save(candidate)
-                .context("Could not save settings")?;
+                .map_err(|error| settings_write(error, "Could not save settings"))?;
             (Some(previous), warning)
         };
-        let mut warnings = warning.into_iter().collect::<Vec<_>>();
+        let mut warnings = warning
+            .map(|_| SYNC_RETRY.to_owned())
+            .into_iter()
+            .collect::<Vec<_>>();
         let applied = match self.rebuild_transport(mode).await {
             Ok(applied) => applied,
             Err(bind) => {
+                logging::log_warn(
+                    "session",
+                    "transport_rebuild_failed",
+                    self.settings_fields().error(&bind),
+                );
                 let mut message = format!(
                     "Iroh: {}. {} remains active.",
-                    logging::safe_diagnostic(bind.to_string()),
+                    interactive::transport(&bind),
                     active.as_str()
                 );
                 if let Some(previous) = rollback {
                     match self.settings.restore(previous) {
                         Ok(warning) => {
                             message.push_str(" Previous settings restored.");
-                            warnings.extend(warning);
+                            warnings.extend(warning.map(|_| SYNC_RETRY.to_owned()));
                         }
                         Err(restore) => {
                             warnings.insert(0, message);
+                            warnings.push(interactive::cause(&restore, "settings write failed"));
                             return Err(restore.context(RestoreFailed(warnings.join(" "))));
                         }
                     }
                 }
                 warnings.insert(0, message);
-                anyhow::bail!("{}", warnings.join(" "));
+                return Err(PolicyNotice(warnings.join(" ")).into());
             }
         };
         self.publish_settings();
@@ -261,7 +348,7 @@ impl<R: ContactRepository> SessionRuntime<R> {
         if let AppliedTransport::PreviousShutdownFailed(error) = applied {
             warnings.push(format!(
                 "Previous Iroh transport: {}",
-                logging::safe_diagnostic(error.to_string())
+                interactive::transport(&error)
             ));
         }
         if warnings.is_empty() {

@@ -200,6 +200,16 @@ async fn live_link_retains_pending_delivery_but_retires_independent_permission()
     let linked = app.session.contacts.owner(&peer).unwrap();
     assert_eq!(linked.contact, id);
     assert_ne!(linked.id, old.id);
+    let views = app.session.contacts.views();
+    let device = views[0]
+        .devices
+        .iter()
+        .find(|device| device.grant == linked)
+        .unwrap();
+    assert_eq!(
+        device.role,
+        Some(crate::domain::account_profile::ProfileRole::Linked)
+    );
     assert_eq!(app.session.client.connection_state(&peer, old).await, None);
     let active = app.session.contacts.clone();
     app.session.handle_connection_event(connected);

@@ -193,31 +193,41 @@ impl Settings {
             (1, None) => NostrPolicy::shipped(),
             (VERSION, Some(policy)) => policy
                 .policy()
-                .map_err(|error| anyhow!("invalid settings in {path:?}: {error}"))?,
-            (1, Some(_)) => anyhow::bail!("unexpected network.nostr in version 1 at {path:?}"),
+                .map_err(|error| Format::Config.issue(path, error.to_string()))?,
+            (1, Some(_)) => {
+                return Err(Format::Config.issue(path, "unexpected network.nostr in version 1"));
+            }
             (VERSION, None) => {
-                anyhow::bail!("missing network.nostr in version {VERSION} at {path:?}")
+                return Err(Format::Config
+                    .issue(path, format!("missing network.nostr in version {VERSION}")));
             }
             (version, _) => {
-                anyhow::bail!("unsupported version {version} in {path:?}, expected 1 or {VERSION}")
+                return Err(Format::Config.issue(
+                    path,
+                    format!("unsupported version {version}, expected 1 or {VERSION}"),
+                ));
             }
         };
-        let mode = IrohPathMode::parse(&doc.network.mode)
-            .map_err(|_| anyhow!("invalid network.mode in {path:?}"))?;
+        let mode = IrohPathMode::parse(&doc.network.mode).map_err(|_| {
+            Format::Config.issue(
+                path,
+                "invalid network.mode. Use auto, relay-only or direct-only",
+            )
+        })?;
         Self::validated(mode, doc.network.iroh, nostr)
             .map(|policy| (doc.version, policy))
-            .map_err(|error| anyhow!("invalid settings in {path:?}: {error}"))
+            .map_err(|error| Format::Config.issue(path, format!("network.iroh: {error}")))
     }
 
     pub(super) fn decode(path: &Path, bytes: &[u8]) -> Result<Self> {
         let (version, policy) = Self::decode_versioned(path, bytes)?;
-        check_version(path, version, VERSION)?;
+        check_version(path, version, VERSION, Format::Config)?;
         Ok(policy)
     }
 
     pub(super) fn legacy(path: &Path, bytes: &[u8]) -> Result<Self> {
         let doc: Legacy = parse(path, bytes, Format::Legacy)?;
-        check_version(path, doc.version, LEGACY_VERSION)?;
+        check_version(path, doc.version, LEGACY_VERSION, Format::Legacy)?;
         Self::validated(
             IrohPathMode::Auto,
             Iroh {
@@ -226,7 +236,7 @@ impl Settings {
             },
             NostrPolicy::shipped(),
         )
-        .map_err(|error| anyhow!("invalid legacy settings in {path:?}: {error}"))
+        .map_err(|error| Format::Legacy.issue(path, error.to_string()))
     }
 
     pub(super) fn encode(&self) -> Result<Vec<u8>> {
@@ -255,27 +265,49 @@ impl Settings {
     }
 }
 
-fn check_version(path: &Path, actual: u8, supported: u8) -> Result<()> {
+fn check_version(path: &Path, actual: u8, supported: u8, format: Format) -> Result<()> {
     ensure!(
         actual == supported,
-        "unsupported version {actual} in {path:?}, expected {supported}"
+        format.issue(
+            path,
+            format!("unsupported version {actual}, expected {supported}")
+        )
     );
     Ok(())
 }
 
+#[derive(Clone, Copy)]
 enum Format {
     Config,
     Legacy,
 }
 
+impl Format {
+    fn issue(self, path: &Path, reason: impl Into<String>) -> anyhow::Error {
+        super::DocumentIssue {
+            path: path.to_owned(),
+            document: match self {
+                Self::Config => "config.toml",
+                Self::Legacy => "relays.toml",
+            },
+            reason: reason.into(),
+        }
+        .into()
+    }
+}
+
 fn parse<T: DeserializeOwned>(path: &Path, bytes: &[u8], format: Format) -> Result<T> {
-    let text = std::str::from_utf8(bytes)
-        .map_err(|error| anyhow!("invalid UTF-8 in {path:?} at byte {}", error.valid_up_to()))?;
+    let text = std::str::from_utf8(bytes).map_err(|error| {
+        format.issue(
+            path,
+            format!("invalid UTF-8 at byte {}", error.valid_up_to()),
+        )
+    })?;
     // TOML diagnostics include rejected keys and the original source line.
     let diagnostic = |error: toml::de::Error| {
-        anyhow!(
-            "invalid TOML or schema in {path:?} (byte range {:?})",
-            error.span()
+        format.issue(
+            path,
+            format!("invalid TOML or schema (byte range {:?})", error.span()),
         )
     };
     let document = toml::de::DeTable::parse(text).map_err(diagnostic)?;
@@ -288,17 +320,17 @@ fn parse<T: DeserializeOwned>(path: &Path, bytes: &[u8], format: Format) -> Resu
             let network = root
                 .get("network")
                 .and_then(|value| value.get_ref().as_table())
-                .ok_or_else(|| anyhow!("expected a network table in {path:?}"))?;
+                .ok_or_else(|| format.issue(path, "expected a network table"))?;
             let iroh = network
                 .get("iroh")
                 .and_then(|value| value.get_ref().as_table())
-                .ok_or_else(|| anyhow!("expected a network.iroh table in {path:?}"))?;
+                .ok_or_else(|| format.issue(path, "expected a network.iroh table"))?;
             let mut tables = vec![("network.iroh", iroh)];
             if let Some(value) = network.get("nostr") {
                 let nostr = value
                     .get_ref()
                     .as_table()
-                    .ok_or_else(|| anyhow!("expected a network.nostr table in {path:?}"))?;
+                    .ok_or_else(|| format.issue(path, "expected a network.nostr table"))?;
                 tables.push(("network.nostr", nostr));
             }
             tables
@@ -311,15 +343,19 @@ fn parse<T: DeserializeOwned>(path: &Path, bytes: &[u8], format: Format) -> Resu
         {
             ensure!(
                 field != "network.nostr" || rows.len() <= MAX_RELAYS,
-                "network.nostr.relays exceeds {MAX_RELAYS} rows in {path:?}"
+                format.issue(
+                    path,
+                    format!("network.nostr.relays exceeds {MAX_RELAYS} rows")
+                )
             );
             for (index, row) in rows.iter().enumerate() {
                 ensure!(
                     row.get_ref()
                         .get("source")
                         .is_some_and(|source| source.get_ref().as_str().is_some()),
-                    "expected a row with string {field}.relays[{index}].source in {path:?} (byte range {:?})",
+                    format.issue(path,format!("expected a row with string {field}.relays[{index}].source (byte range {:?})",
                     row.span()
+                    ))
                 );
             }
         }

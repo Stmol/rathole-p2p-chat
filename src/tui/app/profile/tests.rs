@@ -116,7 +116,7 @@ fn linked_profile_keeps_chat_focus_and_draft_without_owner_controls() {
     assert!(
         text.contains("Linked device") && text.contains("Only the primary controls publication")
     );
-    assert!(!text.contains("Publish") && !text.contains(app.data.own_peer_id.as_str()));
+    assert!(!text.contains("Publish") && !text.contains(crate::tui::tests::ENDPOINT));
     keys(&mut app, &[BackTab, Enter, Enter]);
     let ProfileIntent::Copy(id) = intent(&mut app) else {
         panic!("bare ID")

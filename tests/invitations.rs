@@ -299,7 +299,7 @@ fn secondary_link_is_explicit_persistent_and_never_grants_account_authority() {
 #[tokio::test]
 async fn ordinary_approval_never_converts_an_independent_contact() {
     use futures_util::{SinkExt, StreamExt};
-    use rathole::storage::sqlite::{Edit, Repository};
+    use rathole::storage::{DeviceKeyStore, FileDeviceKeyStore};
     use serde_json::{Value, json};
     use tokio_tungstenite::{accept_async, tungstenite::Message};
 
@@ -314,13 +314,24 @@ async fn ordinary_approval_never_converts_an_independent_contact() {
         .clone();
     let author = snapshot(&owner).local;
     let npub = author.account().npub();
-    client(&local).arg("account").assert().success();
-    let mut db = Repository::open(&local.path().join(".config/rathole/rathole.db")).unwrap();
-    let initial = db.load().unwrap();
-    let independent = db
-        .apply(&initial, Edit::Add(author.peer().clone()))
+    let directory = local.path().join(".config/rathole");
+    std::fs::create_dir_all(&directory).unwrap();
+    FileDeviceKeyStore::new(directory.join("device.key"))
+        .save(&zeroize::Zeroizing::new(
+            iroh::SecretKey::generate().to_bytes(),
+        ))
         .unwrap();
-    drop(db);
+    std::fs::write(
+        directory.join("contacts.toml"),
+        format!(
+            "version = 1\n[[contacts]]\npeer_id = \"{}\"\n",
+            author.peer().as_str()
+        ),
+    )
+    .unwrap();
+    client(&local).arg("account").assert().success();
+    let independent = snapshot(&local);
+    assert!(independent.owner(author.peer()).is_some());
     client(&local)
         .args(["invite", "accept", &npub])
         .write_stdin(event.clone())

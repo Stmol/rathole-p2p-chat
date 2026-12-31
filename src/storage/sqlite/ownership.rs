@@ -11,7 +11,7 @@ use crate::{
         contact::{ContactId, ContactKind, Grant, GrantId, LocalContact},
         identity::{AccountId, PeerId},
     },
-    invitation::{ConfirmedInvitation, VerifiedInvitation, canonical_peer},
+    invitation::{ConfirmedInvitation, VerifiedInvitation},
 };
 
 pub(super) fn insert_contact(db: &Connection, account: Option<AccountId>) -> Result<ContactId> {
@@ -104,8 +104,9 @@ impl Repository {
                 "contact decisions changed since review"
             );
             match edit {
+                #[cfg(test)]
                 Edit::Add(peer) => {
-                    canonical_peer(peer.as_str())?;
+                    crate::invitation::canonical_peer(peer.as_str())?;
                     ensure!(
                         peer != current.local.peer && current.owner(&peer).is_none(),
                         "local or already approved endpoint {}",

@@ -414,7 +414,7 @@ struct DialPlan {
     /// Consecutive failed attempts since the last successful connection.
     failures: u32,
     /// Most recent dial failure, retained for diagnostics only.
-    last_error: Option<String>,
+    last_error: Option<&'static str>,
 }
 
 impl DialPlan {
@@ -451,7 +451,7 @@ impl DialPlan {
 
     /// Records a failed attempt: increments the failure count and stores the
     /// error text, leaving scheduling to the caller.
-    fn record_failure(&mut self, error: String) {
+    fn record_failure(&mut self, error: &'static str) {
         self.failures = self.failures.saturating_add(1);
         self.last_error = Some(error);
     }
@@ -722,8 +722,13 @@ impl SessionActor {
                         if self.primary.is_some() {
                             return;
                         }
-                        self.dial
-                            .record_failure(logging::safe_diagnostic(error.to_string()));
+                        self.dial.record_failure(match error {
+                            DialError::TimedOut => "Connection attempt timed out",
+                            DialError::CapacityTimeout => {
+                                "Timed out waiting for an outbound dial slot"
+                            }
+                            DialError::Transport(_) => "Transport connection failed",
+                        });
                         // Schedule before publishing so the state-change update
                         // already carries the retry deadline, and so an
                         // unchanged state needs only the explicit refresh below.
@@ -1336,7 +1341,7 @@ impl SessionActor {
         // as one failure so the scheduled delay is the short reconnect delay,
         // and an escalation only happens if the following dial also fails.
         if was_primary && self.primary.is_none() {
-            self.dial.record_failure(reason);
+            self.dial.record_failure("Connection lost");
             self.schedule_retry(true);
             self.publish_diagnostics();
         }
@@ -1505,7 +1510,7 @@ impl SessionActor {
             // diagnostics use the standard instant type so application and TUI
             // data never depend on the Tokio runtime.
             next_dial_at: self.dial.next_at().map(Instant::into_std),
-            last_dial_error: self.dial.last_error.clone(),
+            last_dial_error: self.dial.last_error,
         }
     }
 
@@ -1807,8 +1812,7 @@ impl SessionActor {
             self.release_standby(retirement.dial_reason());
             self.log_state(SessionState::Disconnected);
             self.start_draining(primary);
-            self.dial
-                .record_failure(retirement.dial_reason().to_owned());
+            self.dial.record_failure(retirement.dial_reason());
             self.schedule_retry(true);
             self.publish_diagnostics();
         } else if let Some(index) = self
@@ -2810,9 +2814,9 @@ mod tests {
     #[tokio::test]
     async fn successful_attachment_cancels_backoff_but_preserves_a_running_dial() {
         let mut plan = DialPlan::new();
-        plan.record_failure("boom".to_owned());
+        plan.record_failure("boom");
         assert_eq!(plan.failures, 1);
-        assert_eq!(plan.last_error.as_deref(), Some("boom"));
+        assert_eq!(plan.last_error, Some("boom"));
 
         let scheduled = Instant::now() + Duration::from_millis(50);
         plan.work = DialWork::Scheduled(scheduled);

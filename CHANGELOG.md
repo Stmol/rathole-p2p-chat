@@ -19,9 +19,11 @@
 
 - Exchange signed invitations privately with `rathole invite create`, `inspect` and `accept`. Confirm the account before granting chat access and check its device in contact details. Close the TUI before creating or accepting invitations.
 
-- Each profile now has a persistent local Nostr account. Run `rathole account` to print its public `npub` offline, or open **Contacts → My identity** with `x` to see it alongside the Iroh peer ID used for chat.
+- Each profile now has a persistent local Nostr account. Run `rathole account` to print its public `npub` offline, or press `p` to see it and your device role in **Profile**.
 
 ### Changed
+
+- The TUI now uses public Nostr accounts for adding friends and sharing IDs. Device menus show roles and local numbers. Existing device-only contacts remain available, but manual peer ID entry and copying have been removed.
 
 - **One-way upgrade to SQLite v4.** Local display names stay on this installation. Clients limited to v3 or earlier cannot reopen the upgraded database.
 

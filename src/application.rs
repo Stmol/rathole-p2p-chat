@@ -8,7 +8,9 @@
 mod chat_session;
 pub mod contacts;
 pub mod discovery;
+mod interactive;
 mod invitations;
+use interactive::failure;
 
 use std::{env, io::Write, path::PathBuf};
 
@@ -103,18 +105,27 @@ fn exclusive_identity() -> Result<(ProfileLock, Repository, account::Identity)> 
 pub async fn run(cli: Cli) -> Result<()> {
     match cli.command {
         None => {
-            print!("Opening local profile…");
-            std::io::stdout().flush()?;
-            let (lock, data_dir, profile) = exclusive_profile()?;
-            let (paths, temporary) = launch_configuration(profile, &data_dir)?;
+            write_report(std::io::stdout().lock(), |out| {
+                writeln!(out, "Opening local profile…")
+            })
+            .map_err(|error| anyhow::anyhow!("Write startup notice: {}", error.kind()))?;
+            let (lock, data_dir, profile) = exclusive_profile()
+                .map_err(failure("Open and lock local profile. Check RATHOLE_STORAGE_PROFILE and close other Rathole sessions", "profile directory or exclusive lock unavailable"))?;
+            let (paths, temporary) = launch_configuration(profile, &data_dir).map_err(failure(
+                "Read config.toml location and RATHOLE_IROH_PATH_MODE",
+                "check the settings directory and use auto, relay-only or direct-only",
+            ))?;
             let lock = std::sync::Arc::new(lock);
-            let settings = paths.adopt(lock.clone())?;
+            let settings = paths.adopt(lock.clone()).map_err(failure(
+                "Load settings. Check the indicated file before restarting",
+                "config.toml is invalid or unavailable",
+            ))?;
             let transport_mode = launch_mode(temporary, settings.settings().mode());
             let path_mode = transport_mode.active();
             let relays = settings.settings().relays();
-            check_launch(path_mode, relays)
-                .with_context(|| format!("cannot start with {:?}", settings.config_path()))?;
-            let (identity, mut database) = account::bootstrap(profile, &lock)?;
+            check_launch(path_mode, relays)?;
+            let (identity, mut database) = account::bootstrap(profile, &lock)
+                .map_err(failure("Open account and contacts. Check credentials and profile integrity before retrying", "identity or contact verification failed"))?;
             let account::Identity {
                 device,
                 created,
@@ -122,24 +133,39 @@ pub async fn run(cli: Cli) -> Result<()> {
                 authority,
             } = identity;
             drop(authority);
-            let secret_key = restore_secret(device.as_ref())?;
+            let secret_key = restore_secret(device.as_ref())
+                .map_err(failure("Restore device credentials", "invalid stored key"))?;
             drop(device);
             let peer_id = peer_id_from_secret(&secret_key);
-            let logger = Logger::init(&data_dir, &peer_id)?;
-            let trace_path = tracing_log::init(logger.path())?;
-            eprintln!("Rathole debug log: {}", logger.path().display());
-            eprintln!("Rathole iroh trace: {}", trace_path.display());
+            let logger = Logger::init(&data_dir, &peer_id).map_err(|error| {
+                anyhow::anyhow!(
+                    "Open diagnostic log: {}. Check RATHOLE_LOG_FILE and choose a writable file.",
+                    error.kind()
+                )
+            })?;
+            tracing_log::init(logger.path()).map_err(|error| {
+                anyhow::anyhow!(
+                    "Start Iroh trace: {}. Check RATHOLE_TRACE_FILTER and the log directory.",
+                    error.kind()
+                )
+            })?;
             logging::log_event(
                 "application",
                 "identity_ready",
                 LogFields::default().detail("created", created.to_string()),
             );
-            println!();
             // A stopped profile can be edited outside the application's settings
             // service. Disable removed targets before the next live edit.
             let policy = settings.settings().nostr();
-            let expected = database.load()?;
-            let snapshot = database.restrict_publication(&expected, policy, policy)?;
+            let expected = database
+                .load()
+                .map_err(failure("Load contacts", "database verification failed"))?;
+            let snapshot = database
+                .restrict_publication(&expected, policy, policy)
+                .map_err(failure(
+                    "Check publication permissions",
+                    "could not reconcile saved decisions",
+                ))?;
             drop(database);
             let contacts = chat_session::contacts::Contacts::from_snapshot(&snapshot);
             let repository = contacts::ContactBook::new(profile, lock, snapshot);
@@ -172,8 +198,9 @@ pub async fn run(cli: Cli) -> Result<()> {
                 LogFields::default().detail("path_mode", path_mode.as_str()),
             );
             let data = TuiData::from_configuration(
-                peer_id,
-                repository.profile_view(policy)?,
+                repository
+                    .profile_view(policy)
+                    .map_err(failure("Load Profile", "invalid saved account state"))?,
                 contacts.views(),
                 relay_views(relays),
                 transport_mode,
@@ -193,7 +220,11 @@ pub async fn run(cli: Cli) -> Result<()> {
                 effect_rx,
                 command_tx,
             )
-            .await?;
+            .await
+            .map_err(failure(
+                "Start chat. Check network settings and relay availability",
+                "transport initialization failed",
+            ))?;
             logging::log_event("application", "chat_session_started", LogFields::default());
             let tui_result = tui::run(data, effect_tx, command_rx, created);
             logging::log_event(

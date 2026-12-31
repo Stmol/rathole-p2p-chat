@@ -29,6 +29,20 @@ pub use keyring::{DeviceKeyStore, KeyringDeviceKeyStore};
 /// Environment variable selecting the device-key storage profile.
 pub const STORAGE_PROFILE_ENV: &str = "RATHOLE_STORAGE_PROFILE";
 
+/// Technical commands retain the affected path. Interactive recovery uses
+/// the failing field or document alone, even for custom profile directories.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ProfileIssue {
+    #[error("could not read or verify roster.json")]
+    LegacyRoster,
+    #[error("could not verify the stored owner roster")]
+    OwnerRoster,
+    #[error("duplicate contact peer ID in {}", .0.display())]
+    DuplicateContact(PathBuf),
+    #[error("missing settings {0:?} after initialization; restore verified settings while stopped")]
+    MissingSettings(PathBuf),
+}
+
 /// Each newly created directory entry needs its own parent sync before a
 /// document beneath it can be considered durable.
 fn create_private_directory(directory: &Path) -> Result<()> {

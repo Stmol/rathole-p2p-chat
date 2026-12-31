@@ -111,10 +111,14 @@ fn contact_details(props: &DetailsProps<'_>, theme: &UiTheme) -> Text<'static> {
             Style::new().fg(theme.muted),
         )));
     };
-    let mut lines = Vec::new();
+    let mut lines = vec![labeled(
+        "Friend (d)",
+        format!("#{} · {}", row.id().get(), row.compact_label()),
+        theme.text,
+        theme.muted,
+    )];
     if let Some(account) = row.account_id {
         lines.extend([
-            labeled("Friend (d)", row.compact_label(), theme.text, theme.muted),
             labeled("Verified account", account.npub(), theme.text, theme.muted),
             labeled("NIP-05", row.address_status(), theme.text, theme.muted),
         ]);
@@ -123,21 +127,17 @@ fn contact_details(props: &DetailsProps<'_>, theme: &UiTheme) -> Text<'static> {
         lines.push(Line::from("No approved devices"));
         return Text::from(lines);
     };
-    if row.account_id.is_some() {
-        lines.push(labeled(
-            "Device",
-            row.device_label(props.device_index),
-            theme.text,
-            theme.muted,
-        ));
-    } else {
-        lines.push(labeled(
-            "Peer ID",
-            contact.peer_id.as_str().to_owned(),
-            theme.text,
-            theme.muted,
-        ));
-    }
+    lines.push(labeled(
+        "Device",
+        format!(
+            "{} · {} of {}",
+            contact.label(),
+            props.device_index + 1,
+            row.devices.len()
+        ),
+        theme.text,
+        theme.muted,
+    ));
     let (status, color) = match contact.connection_state {
         ContactConnectionState::Connected => ("Connected", theme.green),
         ContactConnectionState::Connecting => ("Connecting", theme.amber),
@@ -366,11 +366,11 @@ mod tests {
 
     #[test]
     fn grouped_status_does_not_transfer_a_live_path_to_the_other_device() {
-        let mut row = contact(1);
-        row.account_id = Some(crate::tui::tests::account_id());
+        let mut row = crate::tui::tests::verified_contact(1);
         row.devices[0].connection_state = ContactConnectionState::Connecting;
         let mut linked = contact(2).devices.remove(0);
         linked.grant.contact = row.id();
+        linked.role = Some(crate::domain::account_profile::ProfileRole::Linked);
         linked.connection_state = ContactConnectionState::Connected;
         linked.selected_path =
             SelectedPath::new(SelectedPathKind::Relay, Some("relay.example".into()));
@@ -393,10 +393,8 @@ mod tests {
                 80,
                 20,
             );
-            assert!(
-                text.contains(&format!("Device: {} of 2", index + 1)),
-                "{text}"
-            );
+            let expected = ["Device: Primary #1 · 1 of 2", "Device: Linked #2 · 2 of 2"][index];
+            assert!(text.contains(expected), "{text}");
             assert_eq!(text.contains("relay.example"), index == 1);
             assert_eq!(text.contains("00:00:31"), index == 1);
         }
@@ -405,7 +403,7 @@ mod tests {
     }
 
     #[test]
-    fn details_show_the_complete_endpoint_id_and_connection_status() {
+    fn independent_contact_shows_local_label_and_connection_status() {
         let mut contact = contact(4);
         contact.devices[0].connection_state = ContactConnectionState::Connected;
         contact.devices[0].selected_path = SelectedPath::new(
@@ -428,7 +426,7 @@ mod tests {
             80,
             20,
         );
-        assert!(text.contains(contact.devices[0].peer_id.as_str()));
+        assert!(text.contains("Independent #"));
         assert!(!text.contains("Verified account"));
         assert!(text.contains("Connection"));
         assert!(text.contains("Connected"));
@@ -442,9 +440,8 @@ mod tests {
 
     #[test]
     fn approved_contact_displays_full_account_and_device_label_without_endpoint() {
-        let mut contact = contact(9);
+        let contact = crate::tui::tests::verified_contact(9);
         let account = crate::tui::tests::account_id();
-        contact.account_id = Some(account);
         let config = UiConfig::default();
         let text = render_details_text(
             DetailsProps {
@@ -466,10 +463,7 @@ mod tests {
         assert!(text.contains("Verified account"));
         assert!(compact.contains(&account.npub()), "{text}");
         assert!(text.contains("Primary #9"));
-        assert!(
-            !compact.contains(contact.devices[0].peer_id.as_str()),
-            "{text}"
-        );
+        assert!(!compact.contains(crate::tui::tests::ENDPOINT), "{text}");
     }
 
     #[test]

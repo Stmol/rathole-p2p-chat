@@ -472,12 +472,24 @@ fn owner_history_must_match_both_credentials_before_backup() {
         .unwrap();
     let owner = development_keys(&bytes).unwrap();
     let device = iroh::SecretKey::from_bytes(&bytes);
+    fs::write(path.join(ROSTER), device.public().to_string()).unwrap();
+    assert!(matches!(
+        launch(path)
+            .err()
+            .unwrap()
+            .downcast_ref::<crate::storage::ProfileIssue>(),
+        Some(crate::storage::ProfileIssue::LegacyRoster)
+    ));
     for (keys, primary) in [(&owner, &generate_secret()), (&Keys::generate(), &device)] {
         let roster = VerifiedInvitation::issue(keys, primary, Timestamp::from_secs(100))
             .unwrap()
             .json();
         fs::write(path.join(ROSTER), &roster).unwrap();
         let error = launch(path).err().unwrap();
+        assert!(matches!(
+            error.downcast_ref::<crate::storage::ProfileIssue>(),
+            Some(crate::storage::ProfileIssue::LegacyRoster)
+        ));
         assert!(format!("{error:#}").contains("does not match local account and device"));
         assert_eq!(fs::read_to_string(path.join(ROSTER)).unwrap(), roster);
         assert!(!path.join(BACKUP).exists());

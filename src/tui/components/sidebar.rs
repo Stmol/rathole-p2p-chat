@@ -19,7 +19,7 @@ use crate::tui::{
     action::SidebarTab,
     components::props::SidebarProps,
     config::SidebarConfig,
-    model::{TransportMode, fit_peer_id},
+    model::{TransportMode, fit_label},
     theme::{UiTheme, panel_block_with_theme},
 };
 
@@ -132,7 +132,7 @@ fn render_contacts(
             let available = columns.saturating_sub(marker.width() + unread.len() + hint.len());
             let mut label = contact.compact_label();
             while Span::raw(label.as_str()).width() > available {
-                label = fit_peer_id(contact.label(), label.chars().count() - 1);
+                label = fit_label(contact.label(), label.chars().count() - 1);
             }
             label.push_str(&unread);
             ListItem::new(Line::from(vec![
@@ -422,10 +422,10 @@ mod tests {
 
     #[test]
     fn approved_devices_share_one_label_and_account_hint() {
-        let mut row = contact(4);
-        row.account_id = Some(crate::tui::tests::account_id());
+        let mut row = crate::tui::tests::verified_contact(4);
         let mut device = contact(5).devices.remove(0);
         device.grant.contact = row.id();
+        device.role = Some(crate::domain::account_profile::ProfileRole::Linked);
         row.devices.push(device);
         let contacts = [row];
         let config = UiConfig::default();
@@ -444,24 +444,26 @@ mod tests {
             config.layout.sidebar_width,
             16,
         );
-        assert_eq!(text.matches("Contact 4 @uy8jwk").count(), 1, "{text}");
+        let label = contacts[0].compact_label();
+        assert_eq!(
+            text.matches(&format!("{label} @uy8jwk")).count(),
+            1,
+            "{text}"
+        );
     }
 
     #[test]
     fn unread_device_rows_reserve_the_account_hint_and_scrollbar() {
         let config = UiConfig::default();
         let mut contacts: Vec<_> = (1..=12).map(contact).collect();
-        use crate::domain::contact::{Alias, ContactKind, LocalContact};
+        use crate::domain::contact::Alias;
         assert!(Alias::new("Bob\u{1b}[m".into()).is_err());
         contacts[0] = crate::tui::ContactView::new(
-            LocalContact {
-                id: contacts[0].id(),
-                alias: Some(Alias::new("A sufficiently long local label".into()).unwrap()),
-                kind: ContactKind::Verified(crate::tui::tests::account_id()),
-            },
-            contacts[0].devices.clone(),
+            contacts[0].id(),
+            Some(Alias::new("A sufficiently long local label".into()).unwrap()),
+            Some(crate::tui::tests::account_id()),
+            crate::tui::tests::verified_contact(1).devices,
             false,
-            &contacts[0].devices[0].peer_id,
         );
         contacts[0].unread_count = 1;
         for (count, peer_width) in [(1, 14), (12, 13)] {
@@ -480,7 +482,7 @@ mod tests {
                 config.layout.sidebar_width,
                 12,
             );
-            let peer = fit_peer_id(contacts[0].label(), peer_width);
+            let peer = fit_label(contacts[0].label(), peer_width);
             assert!(text.contains(&format!("{peer} (1) @uy8jwk")), "{text}");
         }
     }

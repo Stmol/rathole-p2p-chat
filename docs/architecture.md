@@ -112,6 +112,10 @@ The detailed transport boundary, stream lifecycle, limits, and deadlines are doc
 
 ## TUI boundary
 
+The session keeps the mapping from a continuous grant to its Iroh endpoint. It projects account keys, local contact and grant numbers, and signed roles into the TUI. Independent contacts have no account or roster role. Conversion preserves the conversation's `ContactId`, retires the independent `GrantId` and creates fresh grants with roles from the signed roster. Reconnect and device removal carry the exact grant back to the session. A send carries only the contact number.
+
+Interactive output omits endpoint identifiers and raw error chains, including at startup and after terminal restoration. The technical logs retain endpoint correlation. Clipboard requests resolve to the current account, a checked friend account or a confirmed Profile share. Message and alias text never serves as routing input.
+
 `TuiApp` is the application-facing TUI orchestrator. It owns `TuiData`, global panel focus, the selected `UiConfig`, application status, and the application of `UiCommand` values. Components keep temporary presentation state such as selections, drafts, cursors, scroll positions, and modal choices locally.
 
 Renderers receive typed props, component configuration, and theme data. They render without mutating application data; requested mutations are returned as UI commands and validated by `TuiApp`. The complete contributor-facing TUI rules are maintained in [`AGENTS.md`](../AGENTS.md#tui-component-architecture).

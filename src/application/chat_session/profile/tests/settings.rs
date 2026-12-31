@@ -225,6 +225,53 @@ async fn changed_then_restored_policy_cannot_revalidate_pending_work() {
 }
 
 #[tokio::test]
+async fn withdrawal_survives_divergence_or_uncertain_sync_after_permission_commit() {
+    for divergence in [true, false] {
+        let home = tempfile::tempdir().unwrap();
+        let mut book = open(&home);
+        let owner = book.current().unwrap().local.account();
+        let (_relay, target) = LocalRelay::start(owner).await;
+        configure(&mut book, std::slice::from_ref(&target));
+        book.review_publication(vec![target], Retry::RetryTransient)
+            .unwrap()
+            .approve(&mut book)
+            .unwrap();
+        let mut app = Fixture::start(book).await;
+        let edit = NostrEdit::Remove { index: 0 };
+        let message = if divergence {
+            app.session.settings.diverge_before_replace();
+            let commands = app.nostr(edit).await;
+            let Some(UiCommand::SettingsBlocked(message)) = commands.last() else {
+                panic!("divergent file must block edits");
+            };
+            assert!(message.contains("changed externally"));
+            message.clone()
+        } else {
+            app.session.settings.fail_parent_sync(2);
+            let error = app
+                .session
+                .edit_settings(
+                    SettingsRevision::default(),
+                    crate::application::chat_session::settings::Edit::Nostr(edit),
+                )
+                .await
+                .unwrap_err();
+            let error = crate::application::chat_session::settings::fatal("Update settings", error);
+            assert!(error.to_string().contains("uncertain durability"));
+            error.to_string()
+        };
+        assert!(
+            message.contains("consent withdrawn")
+                && message.contains("LAN")
+                && !message.contains("injected"),
+            "{message}"
+        );
+        assert!(!app.view().publication.unwrap().targets[0].enabled);
+        app.close().await;
+    }
+}
+
+#[tokio::test]
 async fn withdrawal_survives_write_failure_late_ack_and_readding_the_destination() {
     let home = tempfile::tempdir().unwrap();
     let mut book = open(&home);

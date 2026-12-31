@@ -168,13 +168,25 @@ pub struct LocalContact {
 
 impl LocalContact {
     pub fn label(&self) -> String {
-        if let Some(alias) = &self.alias {
-            return alias.as_str().to_owned();
-        }
-        match &self.kind {
-            ContactKind::Device(_) => format!("Contact {}", self.id.get()),
-            ContactKind::Verified(account) => account.npub(),
-        }
+        let account = match self.kind {
+            ContactKind::Verified(account) => Some(account),
+            ContactKind::Device(_) => None,
+        };
+        contact_label(self.id, self.alias.as_ref(), account)
+    }
+}
+
+pub(crate) fn contact_label(
+    id: ContactId,
+    alias: Option<&Alias>,
+    account: Option<AccountId>,
+) -> String {
+    if let Some(alias) = alias {
+        return alias.as_str().to_owned();
+    }
+    match account {
+        None => format!("Contact {}", id.get()),
+        Some(account) => account.npub(),
     }
 }
 

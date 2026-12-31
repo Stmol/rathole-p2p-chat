@@ -139,7 +139,14 @@ pub(super) fn sources(directory: &Path) -> Result<Sources> {
     let mut result = [None; DOCUMENTS.len()];
     for (name, slot) in DOCUMENTS.into_iter().zip(&mut result) {
         let path = directory.join(name);
-        if regular(&path, false)? {
+        let source = |error: anyhow::Error| {
+            if name == ROSTER {
+                error.context(crate::storage::ProfileIssue::LegacyRoster)
+            } else {
+                error
+            }
+        };
+        if regular(&path, false).map_err(source)? {
             if name == "friends.json" {
                 ensure!(
                     path.metadata()?.len() <= friends::MAX_BYTES,
@@ -147,7 +154,7 @@ pub(super) fn sources(directory: &Path) -> Result<Sources> {
                     friends::MAX_BYTES
                 );
             }
-            *slot = Some(digest(&path)?);
+            *slot = Some(digest(&path).map_err(source)?);
         }
     }
     Ok(result)

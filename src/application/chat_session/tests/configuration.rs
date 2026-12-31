@@ -182,7 +182,7 @@ async fn failed_save_or_bind_preserves_live_policy_and_exact_previous_bytes() {
     pair.alice.settings.fail_write_after(0);
     pair.alice.fail_bind = true;
     for reason in [
-        "injected settings write failure",
+        "Could not save settings: settings write failed",
         "Previous settings restored",
     ] {
         pair.alice
@@ -242,8 +242,8 @@ async fn failed_restore_reports_both_errors_and_blocks_further_edits() {
         .unwrap();
     let error = pair.blocked_error();
     for detail in [
-        "injected bind failure",
-        "injected settings write failure",
+        "could not bind the Iroh chat endpoint",
+        "settings write failed",
         "blocked",
         "auto remains active",
         "direct-only",
@@ -251,6 +251,8 @@ async fn failed_restore_reports_both_errors_and_blocks_further_edits() {
     ] {
         assert!(error.contains(detail), "{error}");
     }
+    assert!(!error.contains(&old.id().to_string()[..8]));
+    assert!(!error.contains("injected"));
     pair.alice.fail_bind = false;
     pair.alice
         .handle_effect(initial_mode(IrohPathMode::RelayOnly))
@@ -287,12 +289,35 @@ async fn closed_ui_cannot_hide_a_failed_rollback_during_shutdown() {
     let error = format!("{:#}", pair.alice.run().await.unwrap_err());
     assert!(error.contains("Transport shutdown also failed"), "{error}");
     assert!(
-        error.contains("injected bind failure")
-            && error.contains("injected settings write failure"),
+        error.contains("could not bind the Iroh chat endpoint")
+            && error.contains("settings write failed"),
         "{error}"
     );
     assert!(old.is_closed());
     pair.bob.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn uncertain_rollback_retains_the_original_bind_failure_and_recovery() {
+    let mut pair = Fixture::start(test_settings(), None).await;
+    let peer = pair.alice.transport.endpoint().id().to_string();
+    pair.alice.fail_bind = true;
+    pair.alice.settings.fail_restore_sync();
+    pair.effects
+        .send(initial_mode(IrohPathMode::DirectOnly))
+        .await
+        .unwrap();
+    let report = format!("{:#}", pair.alice.run().await.unwrap_err());
+    for detail in [
+        "could not bind",
+        "Could not restore",
+        "uncertain durability",
+        "direct-only",
+        "LAN",
+    ] {
+        assert!(report.contains(detail), "{report}");
+    }
+    assert!(!report.contains(&peer[..8]) && !report.contains("injected"));
 }
 
 #[tokio::test]

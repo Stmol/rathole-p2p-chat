@@ -6,7 +6,7 @@ The first client is a Rust terminal application. Future compatible clients may b
 
 ## Current MVP
 
-- Each profile has a local Nostr account and an Iroh peer ID for this installation. Press `f` to add a friend by public account, or use **Add contact** for a single Iroh peer ID.
+- Each profile has a local Nostr account. Press `p` to see your public ID and device role or `f` to add a friend by public account.
 - Contacts are local and one-way. Adding a contact stores an ID locally; it does not prove that the peer is online or reachable.
 - All approved devices of a verified contact share one conversation, draft and unread count on this installation. A connected marker means at least one device completed a local handshake. It does not imply reciprocal approval.
 - Each contact session reconnects on its own. A failed connection attempt or a lost connection schedules a bounded, jittered retry, and the session recovers without a restart once the peer becomes reachable again.
@@ -36,9 +36,10 @@ For the same profile as `just dev`, use `RATHOLE_STORAGE_PROFILE=dev cargo run -
 The development account depends on the development device key. The public
 identifier alone cannot restore a lost account.
 
-In the Contacts list, press `x` and choose **My identity** to see both IDs.
-Press `Enter` to copy the Iroh peer ID or `Esc` to close without copying.
 Creating an account does not publish it to Nostr or change existing contacts.
+The TUI no longer accepts or copies Iroh peer IDs. Existing device-only contacts
+keep their permissions. You can rename, reconnect or remove
+them, or link them to an account after reviewing a signed device list.
 
 ### Profile and sharing (unreleased)
 
@@ -325,8 +326,9 @@ Download [Rathole v0.1.0-alpha.2](https://github.com/Stmol/rathole-p2p-chat/rele
 No Rust, Cargo, Just, development certificates, or local build environment are
 required. Extract the archive and run `rathole` from a terminal because the
 application is a terminal user interface. On the first launch, Rathole creates
-and stores a device identity in the operating-system Keychain. Share only your
-public Peer ID with the other tester; never share the device secret.
+and stores a device identity in the operating-system Keychain. The released
+alpha uses peer IDs for contacts. The account workflow described above requires
+the current source build. Never share the device secret.
 
 The macOS alpha archive is not notarized. If Gatekeeper blocks the first launch,
 try to run the binary once and then allow it in **System Settings → Privacy &
@@ -371,7 +373,7 @@ if discovery succeeds but the connection times out.
 - `j` / `k` or arrow keys: select and scroll in the focused panel.
 - `i` or `Enter`: enter chat insert mode; `Esc` returns to normal mode.
 - In insert mode, `Enter` sends only the current draft. You can start typing the next one while admission is pending. If the first is refused, it returns to an empty editor. If you have already typed more, `Ctrl+R` switches between the two drafts. Neither is automatically resent.
-- `x` opens the context menu for the focused area. In Contacts, **Next device** changes which device you inspect in Details. **Copy device ID**, **Reconnect** and **Remove device** affect that device only. Inspection has no effect on message routing. **Remove contact** withdraws access for all of the contact's devices. In Relays, change the mode and manage relays.
+- `x` opens the context menu for the focused area. In Contacts, **Next device** changes which device you inspect in Details. **Reconnect** and **Remove device** affect only the device shown in the menu. Its local number stays the same while access remains active. Inspection has no effect on message routing. **Remove contact** withdraws access for all of the contact's devices. In Relays, change the mode and manage relays.
 - `Ctrl+C` or `q`: quit.
 
 ## Documentation

@@ -4,7 +4,7 @@ Use this runbook when investigating a live chat problem, especially when a messa
 
 ## Log files
 
-Every launch creates a flushed JSONL diagnostic file and prints its exact path before entering the TUI. Without an override, the file is stored under the Rathole local data directory in `logs/`. The repository shortcuts put timestamped files next to the debug binary under `target/debug/rathole-logs/`.
+Interactive startup omits paths because directory and file names can disclose device identifiers. For a direct launch without an override, find the newest `logs/rathole-*.jsonl` in the [profile data directory](development.md#profile-migration-and-recovery). The repository shortcuts put timestamped files under `target/debug/rathole-logs/`. Treat both logs as technical diagnostics containing endpoint identifiers.
 
 Set `RATHOLE_LOG_FILE` to make paired runs easy to identify:
 
@@ -117,7 +117,7 @@ The application JSONL log records Rathole's own events. Iroh's internal `tracing
 <application log>.trace.log
 ```
 
-With `RATHOLE_LOG_FILE=/tmp/rathole-client-a.jsonl` the trace is `/tmp/rathole-client-a.trace.log`. Startup prints both paths. The trace is one JSON object per line, so the same `jq` recipes work on it.
+With `RATHOLE_LOG_FILE=/tmp/rathole-client-a.jsonl` the trace is `/tmp/rathole-client-a.trace.log`. Choose a fresh pair of file names on each launch. The trace is one JSON object per line, so the same `jq` recipes work on it.
 
 The captured targets and levels default to:
 

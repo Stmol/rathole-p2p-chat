@@ -87,9 +87,7 @@ impl Identity {
         keys: Option<Keys>,
     ) -> Result<Self> {
         let authority = match local.role() {
-            Role::Pending(_) => anyhow::bail!(
-                "device link pending; repeat devices request for the same owner or complete devices link. If declined, use a fresh device identity"
-            ),
+            Role::Pending(_) => return Err(crate::storage::account::PendingLink.into()),
             Role::Linked(json) => Authority::Linked(Box::new(VerifiedInvitation::parse(json)?)),
             Role::Owner(proof) => Authority::Owner {
                 keys: keys.expect("verified owner signer"),
@@ -184,7 +182,7 @@ impl Credentials {
 
     pub(super) fn plan(&self, directory: &Path) -> Result<Plan> {
         let marker = read(directory, MARKER)?;
-        let roster = read(directory, ROSTER)?;
+        let roster = read(directory, ROSTER).context(crate::storage::ProfileIssue::LegacyRoster)?;
         let friends = regular(&directory.join("friends.json"), false)?;
         ensure!(
             marker.is_some() || (!friends && roster.is_none()),
@@ -252,7 +250,7 @@ impl Credentials {
                 if let Some(json) = &roster {
                     VerifiedInvitation::parse(json)
                         .and_then(|event| event.verify_owner(account, &secret))
-                        .context("invalid roster.json")?;
+                        .context(crate::storage::ProfileIssue::LegacyRoster)?;
                 }
                 (account, Role::Owner(roster))
             }

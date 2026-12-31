@@ -57,10 +57,12 @@ impl LocalIdentity {
         match &role {
             Role::Owner(None) => {}
             Role::Owner(Some(json)) => {
-                let roster = VerifiedInvitation::parse(json)?;
+                let roster =
+                    VerifiedInvitation::parse(json).context(super::ProfileIssue::OwnerRoster)?;
                 ensure!(
                     roster.account() == account && roster.primary() == &peer,
-                    "owner roster does not match local account and primary device"
+                    anyhow::anyhow!("owner roster does not match local account and primary device")
+                        .context(super::ProfileIssue::OwnerRoster)
                 );
             }
             Role::Linked(json) => {
@@ -183,6 +185,7 @@ impl Snapshot {
 /// An edit is always applied against the caller's reviewed snapshot.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Edit {
+    #[cfg(test)]
     Add(PeerId),
     Remove(GrantId),
     RemoveContact(ContactId),

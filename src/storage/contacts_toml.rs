@@ -35,7 +35,7 @@ pub(super) fn load(path: &Path) -> Result<Vec<Contact>> {
     let mut seen = HashSet::new();
     for contact in &document.contacts {
         if !seen.insert(contact.peer_id().as_str()) {
-            anyhow::bail!("duplicate contact peer ID in {}", path.display());
+            return Err(super::ProfileIssue::DuplicateContact(path.to_owned()).into());
         }
     }
     Ok(document.contacts)

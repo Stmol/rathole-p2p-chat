@@ -24,8 +24,16 @@ fn identity(db: &Connection) -> Result<LocalIdentity> {
     );
     let account = AccountId::parse_npub(row.get_ref(1)?.as_str()?)?;
     let peer = canonical_peer(row.get_ref(2)?.as_str()?)?;
-    let proof = row.get::<_, Option<String>>(4)?;
-    let role = match row.get_ref(3)?.as_str()? {
+    let role = row.get_ref(3)?.as_str()?;
+    let proof = row.get::<_, Option<String>>(4).map_err(|error| {
+        let error = anyhow::Error::from(error);
+        if role == "owner" {
+            error.context(crate::storage::ProfileIssue::OwnerRoster)
+        } else {
+            error
+        }
+    })?;
+    let role = match role {
         "owner" => Role::Owner(proof),
         "pending" => Role::Pending(proof.context("missing pending request")?),
         "linked" => Role::Linked(proof.context("missing linked roster")?),

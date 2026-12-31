@@ -32,6 +32,10 @@ pub struct ContactBook {
 
 const REOPEN: &str = "Contact permissions unavailable; close and reopen the profile";
 
+#[derive(Debug, thiserror::Error)]
+#[error("Unexpected permissions after write error; reopen the profile")]
+pub(super) struct UnexpectedPermissions;
+
 #[derive(Debug)]
 pub(crate) enum WriteFailure {
     Unchanged(anyhow::Error),
@@ -151,9 +155,7 @@ impl ContactBook {
                     self.install_snapshot(&prior, actual);
                     return Ok(Some(error));
                 }
-                Err(WriteFailure::Stop(error.context(
-                    "Unexpected permissions after write error; reopen the profile",
-                )))
+                Err(WriteFailure::Stop(error.context(UnexpectedPermissions)))
             }
         }
     }
