@@ -39,6 +39,8 @@
 
 ### Fixed
 
+- Relays now shows `n Nostr` in both compact and full hints. The `f` and `d` shortcuts apply only in Contacts. Nostr discovery offers `r Remove` only for user relays.
+- Applying a change returns to the updated Iroh or Nostr editor. The selected relay stays in focus if it still exists.
 - Owner startup now rejects corrupt signed device lists and lists for another account or primary device. An expired invitation can still be renewed.
 - Account, invitation and device commands report output errors without panicking. If a change was saved, the error identifies the completed operation.
 - Nostr relay URLs accept `@` in paths and queries such as `wss://relay.example/@alice?name=a@b`. Embedded credentials remain forbidden.

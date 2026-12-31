@@ -161,7 +161,7 @@ pub(crate) struct DetailsState {
 #[derive(Debug, Default)]
 pub(crate) struct OverlayState {
     pub settings: Option<settings::SettingsState>,
-    pub applying_settings: bool,
+    pub applying_settings: Option<settings::PendingSettings>,
     pub friend: Option<friend::FriendState>,
     pub profile: Option<profile::ProfileState>,
     pub last_request: u64,

@@ -207,10 +207,10 @@ async fn failed_save_or_bind_preserves_live_policy_and_exact_previous_bytes() {
         pair.commands.try_recv().unwrap(),
         UiCommand::SettingsApplied {
             transport_mode: crate::tui::TransportMode::Saved(IrohPathMode::DirectOnly),
+            warning: Some(message),
             ..
-        }
+        } if message.contains("synced on retry")
     ));
-    assert!(pair.settings_error().contains("synced on retry"));
     pair.alice
         .edit_settings(
             SettingsRevision::default().next(),

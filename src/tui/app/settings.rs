@@ -1,8 +1,9 @@
 //! Settings are never optimistic. The current snapshot is replaced only by
-//! the session writer. Both editors close on replacement or divergence.
+//! the session writer. A submitted review is consumed once. Restore only
+//! its selection against the current snapshot unless the user moved on.
 use super::{
-    Action, IrohEdit, MenuAction, NostrEdit, Overlay, RelaySource, SettingsError, SettingsRevision,
-    TextEditor, TransportMode, TuiApp, UiEffect, profile,
+    Action, IrohEdit, MenuAction, NostrEdit, Overlay, SettingsError, SettingsRevision, TextEditor,
+    TransportMode, TuiApp, UiEffect, profile,
 };
 use crate::{
     domain::nostr::{MAX_RELAYS, NostrPolicy, Relay},
@@ -10,7 +11,7 @@ use crate::{
     tui::components::{
         form::Viewport,
         settings::SettingsProps,
-        state::settings::{Network, Page, SettingsState},
+        state::settings::{Network, Page, PendingSettings, SettingsState},
     },
 };
 
@@ -33,7 +34,6 @@ impl TuiApp {
     }
 
     pub(super) fn dismiss_settings(&mut self) {
-        self.overlay.applying_settings = false;
         self.overlay.settings = None;
         if self
             .overlay
@@ -42,6 +42,42 @@ impl TuiApp {
             .is_some_and(Overlay::edits_settings)
         {
             self.overlay.overlay = None;
+        }
+    }
+
+    pub(super) fn resume_settings(&mut self, nostr_saved: bool) {
+        let Some(pending) = self.overlay.applying_settings.take() else {
+            return;
+        };
+        if self.overlay_open() || self.sidebar.tab != super::SidebarTab::Relays {
+            return;
+        }
+        match pending {
+            PendingSettings::Detached => {}
+            PendingSettings::Nostr { row } => {
+                let mut state = SettingsState::new(
+                    self.data.settings_revision,
+                    Page::Discovery,
+                    row.min(self.data.nostr.rows().len().saturating_sub(1)),
+                );
+                state.saved = nostr_saved;
+                self.overlay.settings = Some(state);
+            }
+            PendingSettings::Iroh { menu_index } => {
+                self.open_context_menu();
+                let Some(Overlay::Context(menu)) = &mut self.overlay.overlay else {
+                    unreachable!("Iroh actions originate in the relay menu")
+                };
+                menu.selected = if menu_index < menu.actions.len() {
+                    menu_index
+                } else {
+                    // Removing the final relay also removes the row actions.
+                    menu.actions
+                        .iter()
+                        .position(|(action, _, _)| *action == MenuAction::AddRelay)
+                        .expect("Iroh menu always offers Add")
+                };
+            }
         }
     }
 
@@ -56,7 +92,7 @@ impl TuiApp {
             });
             return false;
         }
-        if self.overlay.applying_settings {
+        if self.overlay.applying_settings.is_some() {
             self.status = Some("Waiting for settings result".into());
             return false;
         }
@@ -87,12 +123,19 @@ impl TuiApp {
             ),
             _ => unreachable!("network settings menu actions only"),
         };
-        self.overlay.overlay = None;
-        self.overlay.settings = Some(SettingsState::new(revision, page));
+        let selected = match self.overlay.overlay.take() {
+            _ if matches!(page, Page::Discovery) => 0,
+            Some(Overlay::Context(menu)) => menu.selected,
+            _ => unreachable!("Iroh actions originate in the relay menu"),
+        };
+        self.overlay.settings = Some(SettingsState::new(revision, page, selected));
     }
 
     pub(super) fn update_settings(&mut self, action: Action) {
         let state = self.overlay.settings.as_mut().expect("open settings");
+        if action != Action::Noop {
+            state.saved = false;
+        }
         if action == Action::CloseOverlay {
             self.overlay.settings = None;
             return;
@@ -139,7 +182,7 @@ impl TuiApp {
                         index,
                         enabled: !row.publish,
                     },
-                    Action::RemoveRelay if row.source == RelaySource::User => {
+                    Action::RemoveRelay if state.can_remove(&self.data.nostr) => {
                         NostrEdit::Remove { index }
                     }
                     _ => return,
@@ -158,26 +201,37 @@ impl TuiApp {
                     return;
                 }
             }
-            (_, Action::ConfirmReview) if visible => {
-                let effect = match self
+            (Page::Mode(_) | Page::Iroh(..) | Page::Nostr(..), Action::ConfirmReview)
+                if visible =>
+            {
+                let (effect, pending) = match self
                     .overlay
                     .settings
                     .take()
                     .expect("reviewed settings")
                     .page
                 {
-                    Page::Mode(mode) => UiEffect::SetTransportMode { revision, mode },
-                    Page::Iroh(edit, _) => UiEffect::EditIroh { revision, edit },
-                    Page::Nostr(edit, _) => UiEffect::EditNostr { revision, edit },
+                    Page::Mode(mode) => (
+                        UiEffect::SetTransportMode { revision, mode },
+                        PendingSettings::Iroh { menu_index: index },
+                    ),
+                    Page::Iroh(edit, _) => (
+                        UiEffect::EditIroh { revision, edit },
+                        PendingSettings::Iroh { menu_index: index },
+                    ),
+                    Page::Nostr(edit, _) => (
+                        UiEffect::EditNostr { revision, edit },
+                        PendingSettings::Nostr { row: index },
+                    ),
                     _ => unreachable!("only visible reviews are actionable"),
                 };
-                self.overlay.applying_settings = true;
+                self.overlay.applying_settings = Some(pending);
                 self.pending_effect = Some(effect);
                 return;
             }
             _ => return,
         };
-        *state = SettingsState::new(revision, next);
+        *state = SettingsState::new(revision, next, index);
     }
 }
 

@@ -486,7 +486,8 @@ async fn removing_live_submission_cancels_socket_and_retry_even_after_deadline()
     assert!(app.view().publication.unwrap().targets[0].enabled);
     let removed = app.nostr(NostrEdit::Remove { index: 0 }).await;
     assert!(
-        matches!(removed.last(),Some(UiCommand::SettingsError(message)) if message.contains("withdrawn"))
+        matches!(removed.last(),Some(UiCommand::SettingsApplied {warning: Some(message), nostr, ..})
+            if nostr.rows().is_empty() && message.contains("withdrawn"))
     );
     app.advance().await;
     assert!(!matches!(

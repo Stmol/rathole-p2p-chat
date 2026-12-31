@@ -164,7 +164,13 @@ fn background_search_preserves_chat_focus_and_draft_during_outage() {
     );
     assert!(!app.overlay_open());
     assert!(frame(&mut app, 80, 16).contains("Esc Normal"));
-    keys(&mut app, &[Char('C'), Esc, Char('f')]);
+    keys(&mut app, &[Char('C'), Esc, Char('2'), Char('d'), Char('f')]);
+    assert!(!app.overlay_open());
+    let relays = frame(&mut app, 80, 16);
+    assert!(relays.contains("n Nostr") && !relays.contains("f Open"));
+    keys(&mut app, &[Char('1')]);
+    assert!(frame(&mut app, 80, 16).contains("f Open"));
+    keys(&mut app, &[Char('f')]);
     let text = frame(&mut app, 40, 12);
     assert!(text.contains("Search relays unavailable") && text.contains("invalid signature"));
     keys(&mut app, &[Esc]);

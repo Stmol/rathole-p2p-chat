@@ -74,6 +74,7 @@ pub(crate) struct DetailsProps<'a> {
 
 /// Data required to render the footer hint or status line.
 pub(crate) struct FooterProps<'a> {
+    pub sidebar_tab: SidebarTab,
     /// Current panel focus.
     pub focus: Panel,
     /// Current chat composer mode.
@@ -97,6 +98,7 @@ pub(crate) struct OverlayProps<'a> {
 /// Input-only context consumed by the pure key mapping.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct InputContext {
+    pub sidebar_tab: SidebarTab,
     /// Currently focused panel.
     pub focus: Panel,
     /// Current composer mode.

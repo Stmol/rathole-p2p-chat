@@ -37,7 +37,7 @@ use super::{
         },
         state::{
             CONNECTING_FRAME_COUNT, ChatState, DetailsState, Drafts, OverlayState, SettingsError,
-            SidebarState,
+            SidebarState, settings::PendingSettings,
         },
     },
     config::UiConfig,
@@ -93,12 +93,13 @@ pub(crate) enum UiCommand {
     ClearChat(ContactId),
     /// Shows a transient status message in the footer.
     ShowStatus(String),
-    /// A settings failure or recovery warning requiring explicit dismissal.
+    /// An unsuccessful edit requiring explicit dismissal.
     SettingsError(String),
     /// The saved policy is no longer known and cannot be edited in this session.
     SettingsBlocked(String),
-    /// One verified snapshot replaces both networks atomically.
+    /// A verified snapshot and its warning arrive before another edit can start.
     SettingsApplied {
+        warning: Option<String>,
         revision: SettingsRevision,
         relays: Vec<RelayView>,
         nostr: NostrPolicy,
@@ -202,6 +203,7 @@ impl TuiApp {
 
     pub(crate) fn input_context(&self) -> InputContext {
         InputContext {
+            sidebar_tab: self.sidebar.tab,
             focus: self.focus,
             chat_mode: self.chat.mode,
             overlay_open: self.overlay_open(),
@@ -319,6 +321,7 @@ impl TuiApp {
             }
         };
         FooterProps {
+            sidebar_tab: self.sidebar.tab,
             focus: self.focus,
             chat_mode: self.chat.mode,
             status: self
@@ -328,12 +331,17 @@ impl TuiApp {
                 .or(self
                     .overlay
                     .applying_settings
+                    .is_some()
                     .then_some("Waiting for settings result"))
                 .or_else(|| {
                     self.overlay
                         .friend
                         .as_ref()
-                        .filter(|state| state.hidden && self.chat.mode != ChatMode::Insert)
+                        .filter(|state| {
+                            state.hidden
+                                && self.sidebar.tab == SidebarTab::Contacts
+                                && self.chat.mode != ChatMode::Insert
+                        })
                         .map(|state| state.background_hint())
                 }),
         }
@@ -372,7 +380,7 @@ impl TuiApp {
                 .profile
                 .as_ref()
                 .is_some_and(|state| state.stopping())
-                || self.overlay.applying_settings
+                || self.overlay.applying_settings.is_some()
                 || self
                     .overlay
                     .friend
@@ -383,6 +391,21 @@ impl TuiApp {
             }
             self.should_quit = true;
             return;
+        }
+        if let Some(pending) = &mut self.overlay.applying_settings
+            && matches!(
+                action,
+                Action::FocusNext
+                    | Action::FocusPrevious
+                    | Action::FocusList
+                    | Action::SelectSidebarTab(_)
+                    | Action::Navigate(_)
+                    | Action::Page(_)
+                    | Action::EnterInsert
+                    | Action::OpenProfile
+            )
+        {
+            *pending = PendingSettings::Detached;
         }
         if let Some(error) = &mut self.overlay.settings_error {
             match action {
@@ -695,6 +718,9 @@ impl TuiApp {
             }
         };
         if let Some(actions) = actions {
+            if let Some(pending) = &mut self.overlay.applying_settings {
+                *pending = PendingSettings::Detached;
+            }
             self.overlay.overlay = Some(Overlay::Context(ContextMenu {
                 revision: self.data.settings_revision,
                 device_label,
@@ -849,24 +875,27 @@ impl TuiApp {
                     self.apply_profile(ProfileUpdate::Snapshot(view));
                 }
                 self.details.relays_scroll = 0;
+                self.overlay.applying_settings = None;
                 self.dismiss_settings();
                 self.status = None;
                 self.overlay.settings_error = Some(SettingsError { message, scroll: 0 });
             }
             UiCommand::SettingsError(message) => {
-                self.overlay.applying_settings = false;
+                self.resume_settings(false);
                 self.status = None;
                 self.overlay.settings_error = Some(SettingsError { message, scroll: 0 });
             }
             UiCommand::ContactsReplaced(contacts) => self.replace_contacts(contacts),
             UiCommand::SettingsApplied {
+                warning,
                 revision,
                 relays,
                 nostr,
                 transport_mode,
             } => {
                 self.dismiss_settings();
-                if self.data.nostr != nostr {
+                let nostr_saved = self.data.nostr != nostr;
+                if nostr_saved {
                     self.status = Some("Nostr preferences saved".into());
                 } else if self.data.relays != relays {
                     self.status = Some("Iroh relay settings saved".into());
@@ -884,7 +913,11 @@ impl TuiApp {
                 }
                 self.data.transport_mode = transport_mode;
                 self.clamp_relay_selection();
-                self.details.relays_scroll = 0;
+                self.resume_settings(nostr_saved);
+                if let Some(message) = warning {
+                    self.status = None;
+                    self.overlay.settings_error = Some(SettingsError { message, scroll: 0 });
+                }
             }
             UiCommand::ClearChat(id) => {
                 let blocked = self
@@ -1802,8 +1835,9 @@ mod tests {
         assert_eq!(app.data.transport_mode, original);
         assert_eq!(app.settings_error().unwrap().message, "Bind failed");
         app.update(Action::CloseOverlay);
-        assert!(!app.overlay_open());
+        assert!(matches!(app.overlay.overlay, Some(Overlay::Context(_))));
         app.apply_command(UiCommand::SettingsApplied {
+            warning: None,
             revision: app.data.settings_revision.next(),
             relays: vec![],
             nostr: app.data.nostr.clone(),
@@ -1904,6 +1938,7 @@ mod tests {
 
     fn replace_relays(app: &mut TuiApp, relays: Vec<RelayView>) {
         app.apply_command(UiCommand::SettingsApplied {
+            warning: None,
             revision: app.data.settings_revision.next(),
             relays,
             nostr: app.data.nostr.clone(),
@@ -1967,6 +2002,7 @@ mod tests {
         assert_eq!(app.sidebar_props().selected, 0);
 
         app.apply_command(UiCommand::SettingsApplied {
+            warning: None,
             revision: app.data.settings_revision.next(),
             relays: app.data.relays.clone(),
             nostr: app.data.nostr.clone(),

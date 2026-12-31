@@ -1662,14 +1662,12 @@ mod tests {
             pair.commands.try_recv(),
             Ok(UiCommand::ContactsReplaced(_))
         ));
-        assert!(matches!(
-            pair.commands.try_recv().unwrap(),
-            UiCommand::SettingsApplied {
-                transport_mode: crate::tui::TransportMode::Saved(IrohPathMode::DirectOnly),
-                ..
-            }
-        ));
-        let UiCommand::SettingsError(message) = pair.commands.try_recv().unwrap() else {
+        let UiCommand::SettingsApplied {
+            transport_mode: crate::tui::TransportMode::Saved(IrohPathMode::DirectOnly),
+            warning: Some(message),
+            ..
+        } = pair.commands.try_recv().unwrap()
+        else {
             panic!("expected a transport warning");
         };
         assert!(

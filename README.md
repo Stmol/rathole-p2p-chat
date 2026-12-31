@@ -6,7 +6,7 @@ The first client is a Rust terminal application. Future compatible clients may b
 
 ## Current MVP
 
-- Each profile has a local Nostr account. Press `p` to see your public ID and device role or `f` to add a friend by public account.
+- Each profile has a local Nostr account. Press `p` to see your public ID and device role. In Contacts, press `f` to add a friend by public account.
 - Contacts are local and one-way. Adding a contact stores an ID locally; it does not prove that the peer is online or reachable.
 - All approved devices of a verified contact share one conversation, draft and unread count on this installation. A connected marker means at least one device completed a local handshake. It does not imply reciprocal approval.
 - Each contact session reconnects on its own. A failed connection attempt or a lost connection schedules a bounded, jittered retry, and the session recovers without a restart once the peer becomes reachable again.
@@ -64,7 +64,7 @@ Sharing never publishes a device list.
 
 ### Find and approve a friend (unreleased)
 
-1. Press `f` in normal mode. Type or paste a trusted `npub`, `nprofile`
+1. In normal mode, press `1` for Contacts, then `f`. Type or paste a trusted `npub`, `nprofile`
    or NIP-05 address such as `amy@example.org`. Input stays hidden.
    Press `Enter` to preview destinations offline.
 2. Read the configured search relays. Their operators can see your IP
@@ -73,7 +73,7 @@ Sharing never publishes a device list.
    extra relay, including DNS, for this request only. Use `PgUp` and
    `PgDn` to review the list. At least one relay must be selected.
 3. Press `Enter` to search. Search grants no access and never publishes.
-   Press `f` to chat while waiting and `f` again to see the result.
+   Press `f` to chat while waiting. In Contacts, press `f` again to see the result.
    Press `Esc` in the search or review screen to cancel. Check each
    source's result. Even a successful relay can omit a newer record.
 4. Compare the full `npub` with your friend. For an address, verify it
@@ -198,10 +198,12 @@ or share its URL.
 In the Relays tab (`2`), press `n` for **Nostr discovery**. Select a row
 with `Tab` or the arrow keys. Press `a` to add a root `wss://` URL
 (`ws://` is allowed for a loopback IP). Both flags start off. Up to eight
-rows are allowed, including disabled rows. Press `r` to remove a user row.
+rows are allowed, including disabled rows. Only user rows offer `r` to remove them.
 The editor hides typed and pasted URLs. Press `Enter` to review an addition.
 Read each change with `PgUp` and `PgDn`, then press `y` to confirm or
-`Esc` to discard. Press `n` again to see the saved preferences.
+`Esc` to discard. After a successful save, the list shows the updated
+preferences and keeps the selected relay. If you remove it, selection
+moves to the next row or the previous one at the end of the list.
 
 - `s` toggles **Search**. Search operators can see your IP and the public
   key you look up. If no rows are enabled for search, add or enable one
@@ -293,6 +295,8 @@ The domain mapping and the latest signed profile must agree.
 
 Run `rathole relays` to preview the mode and relay list without opening credentials, writing files or starting the network. The output shows configuration only. To change it, focus the sidebar, press `2` for Relays and `x` for **Iroh chat**. Use `j`/`k` to select an action and `Enter` to open it. For a new relay, enter the URL and press `Enter`. The TUI shows the origin and uses row numbers to distinguish different paths on the same host. Review the change with `PgDn`, then press `y` to apply it or `Esc` to cancel.
 
+After a successful change, the **Iroh chat** menu reopens with the updated settings. You can review another change straight away. Removing a relay selects the next row or the previous one if you removed the last row. Both editors still offer **Add** when the list is empty.
+
 The TUI and `rathole relays` use the same order of precedence. Neither command has a mode or chat relay flag.
 
 1. `RATHOLE_IROH_PATH_MODE` overrides the mode for this launch. Mode changes made during that session are temporary, even if the override matches the saved mode. Relay edits still persist. Invalid overrides stop startup and inspection.
@@ -369,7 +373,9 @@ if discovery succeeds but the connection times out.
 
 - `Tab` / `Shift+Tab`: cycle List, Chat, and Details.
 - `1` / `2`: select the Contacts or Relays list tab.
-- `f` opens Add friend or resumes search. `d` opens Friend details.
+- In normal mode, `p` opens Profile on either tab, regardless of panel focus.
+- In Contacts, `f` opens Add friend or resumes search. `d` opens Friend details.
+- In Relays, `n` opens Nostr discovery from any panel.
 - `j` / `k` or arrow keys: select and scroll in the focused panel.
 - `i` or `Enter`: enter chat insert mode; `Esc` returns to normal mode.
 - In insert mode, `Enter` sends only the current draft. You can start typing the next one while admission is pending. If the first is refused, it returns to an empty editor. If you have already typed more, `Ctrl+R` switches between the two drafts. Neither is automatically resent.

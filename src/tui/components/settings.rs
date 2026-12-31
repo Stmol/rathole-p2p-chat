@@ -29,6 +29,7 @@ pub(crate) fn render_settings(
 ) -> Viewport {
     let SettingsProps { state, nostr, mode } = props;
     let title = match &state.page {
+        Page::Discovery if state.saved => " Nostr discovery · Saved ",
         Page::Discovery => " Nostr discovery ",
         Page::Entry(Network::Nostr, _) => " Add Nostr relay ",
         Page::Entry(Network::Iroh, _) => " Add Iroh relay ",
@@ -83,7 +84,7 @@ pub(crate) fn render_settings(
                 "Only user rows can be removed. PgUp/Dn to read. Esc returns to Iroh.",
                 muted,
             );
-            Some("a Add s Search p Publish r Remove Esc")
+            Some("a Add Esc")
         }
         Page::Entry(network, editor) => {
             doc.push(
@@ -187,11 +188,19 @@ pub(crate) fn render_settings(
         selection,
         false,
     );
-    let hint = help.unwrap_or(if view.enabled {
+    let hint = if matches!(state.page, Page::Discovery) && view.enabled {
+        if state.can_remove(nostr) {
+            "a Add s Search p Publish r Remove Esc"
+        } else {
+            "a Add s Search p Publish Esc"
+        }
+    } else if let Some(hint) = help {
+        hint
+    } else if view.enabled {
         "y Apply   Esc Cancel"
     } else {
         "PgDn Read more   Esc Cancel"
-    });
+    };
     doc.draw(frame, view, hint, theme)
 }
 
@@ -266,7 +275,7 @@ mod tests {
                 ],
             ),
         ] {
-            let mut state = SettingsState::new(Default::default(), page);
+            let mut state = SettingsState::new(Default::default(), page, 0);
             let (wide, view) = draw(&state, 120, 28);
             for term in terms {
                 assert!(wide.contains(term), "{term} missing in {wide}");

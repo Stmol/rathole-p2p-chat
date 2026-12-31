@@ -109,10 +109,13 @@ impl<R: ContactRepository> SessionRuntime<R> {
         true
     }
 
-    fn publish_settings(&mut self) {
+    // Publish one terminal result per edit. A delayed second notification
+    // could otherwise be mistaken for the outcome of the next edit.
+    fn publish_settings(&mut self, warning: Option<String>) {
         self.settings_revision = self.settings_revision.next();
         let saved = self.settings.settings();
         self.emit(UiCommand::SettingsApplied {
+            warning,
             revision: self.settings_revision,
             relays: relay_views(saved.relays()),
             nostr: saved.nostr().clone(),
@@ -233,16 +236,16 @@ impl<R: ContactRepository> SessionRuntime<R> {
                 error
             }
         })?;
-        self.publish_settings();
-        if saved.withdrawn || warning.is_some() {
+        let warning = (saved.withdrawn || warning.is_some()).then(|| {
             let messages = saved
                 .withdrawn
                 .then_some(WITHDRAWN)
                 .into_iter()
                 .chain(warning.map(|_| SYNC_RETRY))
                 .collect::<Vec<_>>();
-            self.emit(UiCommand::SettingsError(messages.join(" ")));
-        }
+            messages.join(" ")
+        });
+        self.publish_settings(warning);
         Ok(())
     }
 
@@ -251,7 +254,7 @@ impl<R: ContactRepository> SessionRuntime<R> {
         let active = self.transport_config.path_mode;
         let (mode, candidate) = match edit {
             Edit::Mode(requested) if requested == active => {
-                self.publish_settings();
+                self.publish_settings(None);
                 self.emit(UiCommand::ShowStatus(format!(
                     "Transport already {}",
                     active.as_str()
@@ -335,7 +338,6 @@ impl<R: ContactRepository> SessionRuntime<R> {
                 return Err(PolicyNotice(warnings.join(" ")).into());
             }
         };
-        self.publish_settings();
         let event = if active != mode {
             "transport_mode_applied"
         } else {
@@ -351,16 +353,18 @@ impl<R: ContactRepository> SessionRuntime<R> {
                 interactive::transport(&error)
             ));
         }
-        if warnings.is_empty() {
+        let warning = if warnings.is_empty() {
             logging::log_event("session", event, fields.status("ok"));
+            None
         } else {
             logging::log_warn("session", event, fields.status("warning"));
-            self.emit(UiCommand::SettingsError(format!(
+            Some(format!(
                 "{} active. {}",
                 mode.display_label(),
                 warnings.join(" ")
-            )));
-        }
+            ))
+        };
+        self.publish_settings(warning);
         Ok(())
     }
 }
