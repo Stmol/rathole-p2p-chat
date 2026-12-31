@@ -72,8 +72,28 @@ pub struct RelayView {
     pub url: String,
     /// Whether the relay came from the shipped set or from the local user.
     pub source: RelaySource,
-    /// Whether the transport may use this relay.
+    /// Eligibility as this device's home relay, independent of peers' choices.
     pub enabled: bool,
+}
+
+/// A launch override stays in effect even if the user picks the saved mode again.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TransportMode {
+    Saved(IrohPathMode),
+    Temporary {
+        active: IrohPathMode,
+        saved: IrohPathMode,
+    },
+    /// Only the live endpoint is known. A restart is required to trust the file again.
+    Blocked(IrohPathMode),
+}
+
+impl TransportMode {
+    pub(crate) fn active(self) -> IrohPathMode {
+        match self {
+            Self::Saved(mode) | Self::Temporary { active: mode, .. } | Self::Blocked(mode) => mode,
+        }
+    }
 }
 
 /// Origin of one transcript row.
@@ -150,7 +170,7 @@ pub struct TuiData {
     /// Displayed and used to build the transport menu. It is deliberately not a
     /// local expectation: the application layer only reports a mode once the
     /// endpoint has actually been rebuilt with it.
-    pub transport_mode: IrohPathMode,
+    pub transport_mode: TransportMode,
     pub chats: BTreeMap<ContactId, Vec<MessageView>>,
 }
 
@@ -165,7 +185,7 @@ impl TuiData {
         own_account_id: AccountId,
         contacts: Vec<Contact>,
         relays: Vec<RelayView>,
-        transport_mode: IrohPathMode,
+        transport_mode: TransportMode,
     ) -> Self {
         Self {
             own_peer_id,
@@ -269,7 +289,7 @@ mod tests {
             account,
             vec![Contact::approved(peer.clone(), account)],
             Vec::new(),
-            IrohPathMode::Auto,
+            TransportMode::Saved(IrohPathMode::Auto),
         );
 
         assert_eq!(data.own_peer_id, own);

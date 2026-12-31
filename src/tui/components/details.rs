@@ -22,10 +22,13 @@ use crate::domain::{
 use crate::network::chat::IrohPathMode;
 use crate::tui::{
     action::SidebarTab,
-    components::props::DetailsProps,
     components::sidebar::compact_relay_host,
+    components::{
+        props::DetailsProps,
+        relay_policy::{DIRECT_LIMITS, HOME_RELAYS},
+    },
     config::DetailsConfig,
-    model::ContactView,
+    model::{ContactView, TransportMode},
     theme::{UiTheme, panel_block_with_theme},
 };
 
@@ -59,10 +62,21 @@ pub fn render_details(
         SidebarTab::Relays => relay_details(&props, theme),
     };
 
+    render_document(frame, inner, text, props.scroll, theme)
+}
+
+/// Clamp scrolling for wrapped, nonblank details and settings diagnostics.
+pub(super) fn render_document(
+    frame: &mut Frame,
+    inner: Rect,
+    text: Text<'_>,
+    offset: u16,
+    theme: &UiTheme,
+) -> u16 {
     let paragraph = Paragraph::new(text)
         .style(Style::new().bg(theme.panel))
         .wrap(Wrap { trim: false });
-    if props.scroll == 0 || inner.is_empty() {
+    if offset == 0 || inner.is_empty() {
         frame.render_widget(paragraph, inner);
         return 0;
     }
@@ -72,7 +86,7 @@ pub fn render_details(
     let mut buffer = Buffer::empty(row);
     let mut paragraph = paragraph;
     let mut low = 0;
-    let mut high = props.scroll;
+    let mut high = offset;
     let mut scroll = high;
     while low < high {
         let last = scroll.saturating_add(inner.height - 1);
@@ -107,7 +121,7 @@ fn contact_details(props: &DetailsProps<'_>, theme: &UiTheme) -> Text<'static> {
         &contact.selected_path,
         props.connected_for,
     );
-    let recovery_lines = recovery_labels(contact, props.transport_mode, theme);
+    let recovery_lines = recovery_labels(contact, props.transport_mode.active(), theme);
 
     let mut lines = vec![
         labeled(
@@ -122,7 +136,7 @@ fn contact_details(props: &DetailsProps<'_>, theme: &UiTheme) -> Text<'static> {
         // never confused: the mode is local policy, the path is what Iroh uses.
         labeled(
             "Transport mode",
-            props.transport_mode.display_label().to_owned(),
+            props.transport_mode.active().display_label().to_owned(),
             theme.text,
             theme.muted,
         ),
@@ -235,16 +249,27 @@ fn diagnostic_labels(
 fn relay_details(props: &DetailsProps<'_>, theme: &UiTheme) -> Text<'static> {
     let mut lines = vec![labeled(
         "Transport",
-        props.transport_mode.display_label().to_owned(),
+        props.transport_mode.active().display_label().to_owned(),
         theme.text,
         theme.muted,
     )];
-    if !props.transport_mode.uses_relay() {
-        lines.push(Line::from(Span::styled(
-            "Relays are disabled in this mode",
-            Style::new().fg(theme.amber),
-        )));
+    if let TransportMode::Temporary { saved, .. } = props.transport_mode {
+        lines.push(Line::styled(
+            format!("Temporary · saved {}", saved.as_str()),
+            theme.amber,
+        ));
     }
+    if let TransportMode::Blocked(_) = props.transport_mode {
+        lines.extend(
+            super::relay_policy::BLOCKED
+                .lines()
+                .map(|line| Line::styled(line, theme.amber)),
+        );
+    }
+    lines.extend([
+        Line::styled(HOME_RELAYS, theme.text),
+        Line::styled(DIRECT_LIMITS, theme.amber),
+    ]);
     let Some(relay) = props.relay else {
         lines.push(Line::from(Span::styled(
             "No relay selected",
@@ -336,7 +361,7 @@ mod tests {
                 tab: SidebarTab::Contacts,
                 contact: Some(&contact),
                 relay: None,
-                transport_mode: IrohPathMode::Auto,
+                transport_mode: TransportMode::Saved(IrohPathMode::Auto),
                 connected_for: Some(Duration::from_secs(197)),
                 scroll: 0,
             },
@@ -369,7 +394,7 @@ mod tests {
                 tab: SidebarTab::Contacts,
                 contact: Some(&contact),
                 relay: None,
-                transport_mode: IrohPathMode::DirectOnly,
+                transport_mode: TransportMode::Saved(IrohPathMode::DirectOnly),
                 connected_for: None,
                 scroll: 0,
             },
@@ -394,7 +419,7 @@ mod tests {
                 tab: SidebarTab::Contacts,
                 contact: Some(&contact),
                 relay: None,
-                transport_mode: IrohPathMode::Auto,
+                transport_mode: TransportMode::Saved(IrohPathMode::Auto),
                 connected_for: None,
                 scroll: 0,
             },
@@ -422,7 +447,7 @@ mod tests {
                 tab: SidebarTab::Contacts,
                 contact: Some(&contact),
                 relay: None,
-                transport_mode: IrohPathMode::Auto,
+                transport_mode: TransportMode::Saved(IrohPathMode::Auto),
                 connected_for: Some(Duration::from_secs(10)),
                 scroll: 0,
             },
@@ -460,7 +485,7 @@ mod tests {
                         tab: SidebarTab::Contacts,
                         contact: Some(&contact),
                         relay: None,
-                        transport_mode,
+                        transport_mode: TransportMode::Saved(transport_mode),
                         connected_for: None,
                         scroll: 0,
                     },
@@ -507,7 +532,7 @@ mod tests {
                 tab: SidebarTab::Contacts,
                 contact: Some(&contact),
                 relay: None,
-                transport_mode: IrohPathMode::Auto,
+                transport_mode: TransportMode::Saved(IrohPathMode::Auto),
                 connected_for: Some(Duration::from_secs(1)),
                 scroll: 0,
             },
@@ -531,7 +556,7 @@ mod tests {
                 tab: SidebarTab::Contacts,
                 contact: Some(&contact),
                 relay: None,
-                transport_mode: IrohPathMode::Auto,
+                transport_mode: TransportMode::Saved(IrohPathMode::Auto),
                 connected_for: None,
                 scroll: 0,
             },
@@ -555,7 +580,7 @@ mod tests {
                 tab: SidebarTab::Contacts,
                 contact: Some(&contact),
                 relay: None,
-                transport_mode: IrohPathMode::Auto,
+                transport_mode: TransportMode::Saved(IrohPathMode::Auto),
                 connected_for: Some(Duration::from_secs(1)),
                 scroll: 0,
             },
@@ -584,7 +609,7 @@ mod tests {
                 tab: SidebarTab::Relays,
                 contact: None,
                 relay: Some(&relay),
-                transport_mode: IrohPathMode::Auto,
+                transport_mode: TransportMode::Saved(IrohPathMode::Auto),
                 connected_for: None,
                 scroll: 0,
             },
@@ -596,6 +621,13 @@ mod tests {
 
         assert!(text.contains("Transport: Auto"));
         assert!(text.contains("Enabled: no"));
+        let words = text
+            .replace('│', " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(words.contains(HOME_RELAYS), "{text}");
+        assert!(words.contains(DIRECT_LIMITS), "{text}");
         // No reachability claim is made, because the transport does not observe
         // per-relay connection state yet.
         assert!(!text.contains("Connection"));
@@ -617,7 +649,7 @@ mod tests {
                 tab: SidebarTab::Relays,
                 contact: None,
                 relay: Some(&relay),
-                transport_mode: IrohPathMode::DirectOnly,
+                transport_mode: TransportMode::Saved(IrohPathMode::DirectOnly),
                 connected_for: None,
                 scroll: 0,
             },
@@ -628,7 +660,8 @@ mod tests {
         );
 
         assert!(text.contains("Transport: Direct only"));
-        assert!(text.contains("Relays are disabled in this mode"));
+        assert!(text.contains("Direct only disables chat relays"));
+        assert!(text.contains("beyond the LAN"));
     }
 
     /// The contact panel must show the configured mode next to the observed path.
@@ -642,7 +675,7 @@ mod tests {
                 tab: SidebarTab::Contacts,
                 contact: Some(&contact),
                 relay: None,
-                transport_mode: IrohPathMode::RelayOnly,
+                transport_mode: TransportMode::Saved(IrohPathMode::RelayOnly),
                 connected_for: Some(Duration::from_secs(1)),
                 scroll: 0,
             },

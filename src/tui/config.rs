@@ -195,6 +195,10 @@ pub(crate) struct OverlayConfig {
     pub identity_width: u16,
     /// Width of context menus.
     pub context_width: u16,
+    /// Width for wrapped configuration notices and diagnostics.
+    pub settings_width: u16,
+    /// Preferred height for a scrollable settings diagnostic.
+    pub settings_height: u16,
     /// Width of confirmation and add-contact modals.
     pub confirmation_width: u16,
     /// Height of confirmation modals.
@@ -212,6 +216,8 @@ impl OverlayConfig {
         Self {
             identity_width: 66,
             context_width: 30,
+            settings_width: 52,
+            settings_height: 10,
             confirmation_width: 40,
             confirmation_height: 6,
             menu_chrome_height: 5,
@@ -225,6 +231,8 @@ impl Default for OverlayConfig {
         Self {
             identity_width: 68,
             context_width: 36,
+            settings_width: 62,
+            settings_height: 12,
             confirmation_width: 48,
             confirmation_height: 7,
             menu_chrome_height: 6,

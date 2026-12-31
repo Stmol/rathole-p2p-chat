@@ -471,7 +471,7 @@ fn endpoint_builder(
 /// Converts configured relay servers into the relay URLs Iroh accepts.
 ///
 /// Disabled entries are dropped because they are local policy. An unusable URL is
-/// an error naming the offending entry: every input boundary (`TomlRelayRepository`
+/// an error naming the offending entry: every input boundary (settings validation
 /// on load, the add-relay modal on entry) already rejects such a value, so
 /// reaching this point with one means the configuration was not validated where
 /// it should have been, and the transport must not silently drop it.

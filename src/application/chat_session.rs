@@ -6,6 +6,9 @@
 //! while forwarding incoming messages and connection observations back to the
 //! TUI as commands.
 
+mod settings;
+use settings::Edit;
+
 use std::time::Instant;
 
 use anyhow::Result;
@@ -27,8 +30,8 @@ use crate::{
         ChatClient, ChatStartError, ChatTransport, ChatTransportConfig, DeliveryError,
         DeliveryReceipt, IncomingText, IrohPathMode, PeerConnectionEvent, relay_urls_from_servers,
     },
-    storage::{ContactRepository, RelayRepository},
-    tui::{ContactView, DeliveryState, RelayView, UiCommand, UiEffect},
+    storage::{ContactRepository, settings::SettingsStore},
+    tui::{ContactView, DeliveryState, UiCommand, UiEffect},
 };
 
 /// Background owner of the application's chat transport and UI bridge.
@@ -57,12 +60,9 @@ pub(crate) struct ChatSessionStartup<R> {
     pub(crate) secret_key: SecretKey,
     /// Locally stored contacts.
     pub(crate) contacts: Vec<Contact>,
-    /// Local relay configuration, including disabled entries.
-    pub(crate) relays: Vec<RelayServer>,
-    /// Contact persistence.
     pub(crate) repository: R,
-    /// Relay configuration persistence.
-    pub(crate) relay_repository: Box<dyn RelayRepository + Send + Sync>,
+    pub(crate) settings: SettingsStore,
+    pub(crate) temporary_mode: bool,
     /// Transport configuration applied on start.
     pub(crate) transport: ChatTransportConfig,
 }
@@ -81,14 +81,30 @@ impl ChatSession {
     where
         R: ContactRepository + Send + Sync + 'static,
     {
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let runtime = startup.bind(effect_rx, command_tx, shutdown_rx).await?;
+        let join = tokio::spawn(runtime.run());
+        logging::log_event("session", "chat_session_started", LogFields::default());
+        Ok(Self { shutdown_tx, join })
+    }
+}
+
+impl<R: ContactRepository> ChatSessionStartup<R> {
+    async fn bind(
+        self,
+        effect_rx: mpsc::Receiver<UiEffect>,
+        command_tx: std::sync::mpsc::Sender<UiCommand>,
+        shutdown_rx: oneshot::Receiver<()>,
+    ) -> Result<SessionRuntime<R>> {
         let ChatSessionStartup {
             secret_key,
             contacts,
-            relays,
             repository,
-            relay_repository,
+            settings,
+            temporary_mode,
             transport: config,
-        } = startup;
+        } = self;
+        let relays = settings.settings().relays();
         logging::log_event(
             "session",
             "chat_session_start_requested",
@@ -101,7 +117,7 @@ impl ChatSession {
             .iter()
             .map(|contact| contact.peer_id().clone())
             .collect::<Vec<_>>();
-        let relay_urls = relay_urls_from_servers(&relays).map_err(|error| {
+        let relay_urls = relay_urls_from_servers(relays).map_err(|error| {
             logging::log_warn(
                 "session",
                 "chat_relay_configuration_rejected",
@@ -124,8 +140,7 @@ impl ChatSession {
                 }
             };
         logging::log_event("session", "chat_transport_started", LogFields::default());
-        let (shutdown_tx, shutdown_rx) = oneshot::channel();
-        let runtime = SessionRuntime {
+        Ok(SessionRuntime {
             secret_key,
             transport,
             client,
@@ -134,17 +149,19 @@ impl ChatSession {
             effect_rx,
             command_tx,
             contacts,
-            relays,
             repository,
-            relay_repository,
+            settings,
+            temporary_mode,
+            blocked: None,
+            #[cfg(test)]
+            fail_bind: false,
             transport_config: config,
             shutdown_rx,
-        };
-        let join = tokio::spawn(runtime.run());
-        logging::log_event("session", "chat_session_started", LogFields::default());
-        Ok(Self { shutdown_tx, join })
+        })
     }
+}
 
+impl ChatSession {
     pub(crate) async fn shutdown(self) -> Result<()> {
         logging::log_event(
             "session",
@@ -196,12 +213,13 @@ struct SessionRuntime<R> {
     command_tx: std::sync::mpsc::Sender<UiCommand>,
     /// Current persisted contact snapshot used for stale-event guards.
     contacts: Vec<Contact>,
-    /// Local relay configuration, including disabled entries.
-    relays: Vec<RelayServer>,
-    /// Contact persistence.
     repository: R,
-    /// Relay configuration persistence.
-    relay_repository: Box<dyn RelayRepository + Send + Sync>,
+    settings: SettingsStore,
+    temporary_mode: bool,
+    /// Repeated attempts must show why settings may differ from the live endpoint.
+    blocked: Option<String>,
+    #[cfg(test)]
+    fail_bind: bool,
     /// Transport configuration currently applied to the live endpoint.
     transport_config: ChatTransportConfig,
     /// One-shot shutdown receiver for the runtime loop.
@@ -215,21 +233,31 @@ impl<R: ContactRepository> SessionRuntime<R> {
     /// returned, so the application never leaves the endpoint owner detached.
     async fn run(mut self) -> Result<()> {
         logging::log_event("session", "session_runtime_started", LogFields::default());
-        loop {
+        let outcome = loop {
             tokio::select! {
-                _ = &mut self.shutdown_rx => break,
+                _ = &mut self.shutdown_rx => break match self.blocked.take() {
+                    Some(reason) => Err(anyhow::Error::msg(reason)),
+                    None => Ok(()),
+                },
                 Some(incoming) = self.incoming_rx.recv() => self.publish_incoming(incoming),
                 Some(event) = self.connection_events_rx.recv() => {
                     self.handle_connection_event(event);
                 }
                 Some(effect) = self.effect_rx.recv() => {
-                    self.handle_effect(effect).await;
+                    if let Err(error) = self.handle_effect(effect).await {
+                        break Err(error);
+                    }
                 }
-                else => break,
             }
-        }
+        };
         logging::log_event("session", "session_runtime_stopping", LogFields::default());
-        let result = self.transport.shutdown().await.map_err(anyhow::Error::msg);
+        let result = match (outcome, self.transport.shutdown().await) {
+            (outcome, Ok(())) => outcome,
+            (Ok(()), Err(error)) => Err(error.into()),
+            (Err(error), Err(cleanup)) => {
+                Err(error.context(format!("Transport shutdown also failed: {cleanup}")))
+            }
+        };
         logging::log_event(
             "session",
             "session_runtime_stopped",
@@ -289,7 +317,7 @@ impl<R: ContactRepository> SessionRuntime<R> {
         });
     }
 
-    async fn handle_effect(&mut self, effect: UiEffect) {
+    async fn handle_effect(&mut self, effect: UiEffect) -> Result<()> {
         log_ui_effect(&effect);
         match effect {
             UiEffect::PersistContact(peer_id) => {
@@ -301,40 +329,12 @@ impl<R: ContactRepository> SessionRuntime<R> {
             UiEffect::RetryContact(peer_id) => {
                 self.retry_contact(peer_id).await;
             }
-            UiEffect::SetTransportMode(mode) => {
-                self.set_transport_mode(mode).await;
-            }
+            UiEffect::SetTransportMode(mode) => self.edit_settings(Edit::Mode(mode)).await?,
             UiEffect::SetRelayEnabled { url, enabled } => {
-                let mut candidate = self.relays.clone();
-                if let Some(relay) = candidate.iter_mut().find(|relay| relay.url == url) {
-                    relay.enabled = enabled;
-                }
-                self.apply_relay_change(candidate).await;
+                self.edit_settings(Edit::Enable { url, enabled }).await?
             }
-            UiEffect::AddRelay { url } => {
-                let mut candidate = self.relays.clone();
-                match normalise_relay_url(&url) {
-                    Ok(url) if candidate.iter().any(|relay| relay.url == url) => {
-                        self.emit(UiCommand::ShowStatus(
-                            "Relay is already configured".to_owned(),
-                        ));
-                    }
-                    Ok(url) => {
-                        candidate.push(RelayServer::new(url, RelaySource::User));
-                        self.apply_relay_change(candidate).await;
-                    }
-                    Err(error) => {
-                        self.emit(UiCommand::ShowStatus(format!("Invalid relay URL: {error}")));
-                    }
-                }
-            }
-            UiEffect::RemoveRelay { url } => {
-                let mut candidate = self.relays.clone();
-                // Only user relays may be removed, mirroring the menu rule: the
-                // shipped set is restored from the binary, not deleted.
-                candidate.retain(|relay| !(relay.url == url && relay.source == RelaySource::User));
-                self.apply_relay_change(candidate).await;
-            }
+            UiEffect::AddRelay { url } => self.edit_settings(Edit::Add(url)).await?,
+            UiEffect::RemoveRelay { url } => self.edit_settings(Edit::Remove(url)).await?,
             UiEffect::CopyText(text) => {
                 let command = match arboard::Clipboard::new()
                     .and_then(|mut clipboard| clipboard.set_text(text))
@@ -348,6 +348,7 @@ impl<R: ContactRepository> SessionRuntime<R> {
                 self.send_text(peer_id, body).await;
             }
         }
+        Ok(())
     }
 
     fn emit(&self, command: UiCommand) {
@@ -474,150 +475,6 @@ impl<R: ContactRepository> SessionRuntime<R> {
         }
     }
 
-    /// Applies a new transport mode, rebuilding the endpoint when it changes.
-    ///
-    /// The mode is stored before the rebuild so the new endpoint is bound with
-    /// it, and restored when the rebuild fails, because a failed bind leaves the
-    /// previous endpoint running and therefore still using the previous mode.
-    ///
-    /// A mode that needs relays is refused up front when the configuration enables
-    /// none, so the user learns what to fix instead of reading a bind failure.
-    async fn set_transport_mode(&mut self, mode: IrohPathMode) {
-        if self.transport_config.path_mode == mode {
-            self.emit(UiCommand::ShowStatus(format!(
-                "Transport is already {}",
-                mode.display_label()
-            )));
-            return;
-        }
-        if let Some(message) = self.missing_relay_message(mode) {
-            self.emit(UiCommand::ShowStatus(message));
-            return;
-        }
-        let previous = self.transport_config.path_mode;
-        self.transport_config.path_mode = mode;
-        match self.rebuild_transport().await {
-            Ok(applied) => {
-                logging::log_event(
-                    "session",
-                    "transport_mode_applied",
-                    LogFields::default().detail("path_mode", mode.as_str()),
-                );
-                self.emit(UiCommand::TransportModeChanged(mode));
-                self.report_applied_transport(applied);
-            }
-            Err(error) => {
-                self.transport_config.path_mode = previous;
-                logging::log_warn(
-                    "session",
-                    "transport_mode_apply_failed",
-                    LogFields::default()
-                        .detail("path_mode", mode.as_str())
-                        .error(&error),
-                );
-                self.emit(UiCommand::ShowStatus(format!(
-                    "Could not change transport: {error}"
-                )));
-            }
-        }
-    }
-
-    /// Returns why `mode` cannot be applied for lack of enabled relays.
-    ///
-    /// `None` means the mode is applicable: either it does not use relays at all,
-    /// or at least one configured relay is enabled. Shared by the explicit mode
-    /// switch so the user gets one consistent explanation instead of a bind error.
-    fn missing_relay_message(&self, mode: IrohPathMode) -> Option<String> {
-        if !mode.uses_relay() || self.relays.iter().any(|relay| relay.enabled) {
-            return None;
-        }
-        Some(format!(
-            "Cannot use {} with every relay disabled; enable a relay first",
-            mode.display_label()
-        ))
-    }
-
-    /// Persists a relay configuration change and rebuilds the endpoint.
-    ///
-    /// The in-memory list is only replaced once the write succeeds, so a failed
-    /// save leaves configuration and runtime unchanged. When the rebuild fails the
-    /// list is rolled back as well: the failed bind never replaced the live
-    /// endpoint, so the previous configuration is still the one in effect.
-    ///
-    /// This is the single chokepoint for relay changes. A change that would leave
-    /// a relay-using mode without any enabled relay is refused here, before it is
-    /// persisted, so configuration, the live endpoint, and the display can never
-    /// disagree about whether a relay is available.
-    async fn apply_relay_change(&mut self, candidate: Vec<RelayServer>) {
-        if candidate == self.relays {
-            return;
-        }
-        let enabled_count = candidate.iter().filter(|relay| relay.enabled).count();
-        if enabled_count == 0 && self.transport_config.path_mode.uses_relay() {
-            logging::log_warn(
-                "session",
-                "relay_configuration_refused",
-                LogFields::default()
-                    .reason("last_enabled_relay")
-                    .detail("path_mode", self.transport_config.path_mode.as_str()),
-            );
-            self.emit(UiCommand::ShowStatus(format!(
-                "Cannot disable the last relay while the transport is {}",
-                self.transport_config.path_mode.display_label()
-            )));
-            return;
-        }
-        if let Err(error) = self.relay_repository.replace(&candidate) {
-            logging::log_warn(
-                "session",
-                "relay_configuration_persist_failed",
-                LogFields::default().error(&error),
-            );
-            self.emit(UiCommand::ShowStatus(format!(
-                "Could not save relay configuration: {error}"
-            )));
-            return;
-        }
-        let previous = std::mem::replace(&mut self.relays, candidate);
-        match self.rebuild_transport().await {
-            Ok(applied) => {
-                logging::log_event(
-                    "session",
-                    "relay_configuration_applied",
-                    LogFields::default()
-                        .detail("relay_count", self.relays.len().to_string())
-                        .detail(
-                            "enabled_count",
-                            self.relays.iter().filter(|r| r.enabled).count().to_string(),
-                        ),
-                );
-                self.publish_relays();
-                if matches!(applied, AppliedTransport::PreviousShutdownFailed(_)) {
-                    self.report_applied_transport(applied);
-                }
-            }
-            Err(error) => {
-                self.relays = previous;
-                let mut message = format!("Could not apply relay configuration: {error}");
-                if let Err(restore) = self.relay_repository.replace(&self.relays) {
-                    message = format!("Could not restore saved relays: {restore}. {message}");
-                    logging::log_warn(
-                        "session",
-                        "relay_configuration_rollback_persist_failed",
-                        LogFields::default().error(&restore),
-                    );
-                }
-                logging::log_warn(
-                    "session",
-                    "relay_configuration_apply_failed",
-                    LogFields::default().error(&error),
-                );
-                self.publish_relays();
-                self.emit(UiCommand::ShowStatus(message));
-            }
-        }
-    }
-
     /// Binds a new endpoint for the current transport configuration.
     ///
     /// Iroh fixes both the transport set and relay selection at bind time, so
@@ -631,28 +488,35 @@ impl<R: ContactRepository> SessionRuntime<R> {
     /// the swap itself because the previous endpoint is closed immediately after,
     /// and the previous endpoint is unusable for new work the moment it is
     /// replaced.
-    async fn rebuild_transport(&mut self) -> Result<AppliedTransport, ChatStartError> {
+    async fn rebuild_transport(
+        &mut self,
+        mode: IrohPathMode,
+    ) -> Result<AppliedTransport, ChatStartError> {
+        let config = ChatTransportConfig {
+            path_mode: mode,
+            ..self.transport_config
+        };
+        #[cfg(test)]
+        if self.fail_bind {
+            return Err(ChatStartError::Bind("injected bind failure".into()));
+        }
         let peer_ids = self
             .contacts
             .iter()
             .map(|contact| contact.peer_id().clone())
             .collect::<Vec<_>>();
-        let relay_urls = relay_urls_from_servers(&self.relays)?;
+        let relay_urls = relay_urls_from_servers(self.settings.settings().relays())?;
         logging::log_event(
             "session",
             "transport_rebuild_requested",
             LogFields::default()
-                .detail("path_mode", self.transport_config.path_mode.as_str())
+                .detail("path_mode", mode.as_str())
                 .detail("relay_count", relay_urls.len().to_string()),
         );
         let (transport, client, incoming_rx, connection_events_rx) =
-            ChatTransport::start_with_config(
-                self.secret_key.clone(),
-                peer_ids,
-                self.transport_config,
-                relay_urls,
-            )
-            .await?;
+            ChatTransport::start_with_config(self.secret_key.clone(), peer_ids, config, relay_urls)
+                .await?;
+        self.transport_config = config;
         let previous = std::mem::replace(&mut self.transport, transport);
         self.client = client;
         // The sender may already hold a receipt for each buffered message.
@@ -679,33 +543,6 @@ impl<R: ContactRepository> SessionRuntime<R> {
             LogFields::default(),
         );
         Ok(applied)
-    }
-
-    fn report_applied_transport(&self, applied: AppliedTransport) {
-        let mode = self.transport_config.path_mode.display_label();
-        let message = match applied {
-            AppliedTransport::Clean => format!("Transport: {mode}"),
-            AppliedTransport::PreviousShutdownFailed(error) => {
-                format!("{mode} active. Previous transport: {error}")
-            }
-        };
-        self.emit(UiCommand::ShowStatus(message));
-    }
-
-    /// Publishes the current relay configuration to the TUI.
-    fn publish_relays(&self) {
-        self.emit(UiCommand::RelaysReplaced(
-            self.relays
-                .iter()
-                .enumerate()
-                .map(|(id, relay)| RelayView {
-                    id,
-                    url: relay.url.clone(),
-                    source: relay.source,
-                    enabled: relay.enabled,
-                })
-                .collect(),
-        ));
     }
 
     /// Requests recovery even if a primary still exists. Connection events
@@ -826,19 +663,6 @@ fn emit_command(command_tx: &std::sync::mpsc::Sender<UiCommand>, command: UiComm
     if command_tx.send(command).is_err() {
         logging::log_warn("session", "ui_command_dropped", LogFields::default());
     }
-}
-
-/// Validates and canonicalises a relay URL entered by the local user.
-///
-/// Parsing through Iroh's relay URL type guarantees the stored value is one the
-/// transport can actually use, and returning its display form keeps a single
-/// canonical spelling in configuration so duplicate detection by URL works.
-fn normalise_relay_url(input: &str) -> Result<String, String> {
-    let trimmed = input.trim();
-    if trimmed.is_empty() {
-        return Err("relay URL must not be empty".to_owned());
-    }
-    crate::network::chat::parse_public_relay_url(trimmed).map(|url| url.to_string())
 }
 
 fn map_delivery(result: Result<DeliveryReceipt, DeliveryError>) -> DeliveryState {
@@ -973,6 +797,14 @@ fn log_ui_command(command: &UiCommand) {
                 .body_bytes(body.len())
                 .sent_at(*sent_at_unix_ms),
         ),
+        UiCommand::SettingsBlocked(message) => (
+            "ui_command_settings_blocked",
+            LogFields::default().detail("message_bytes", message.len().to_string()),
+        ),
+        UiCommand::SettingsError(message) => (
+            "ui_command_settings_error",
+            LogFields::default().detail("message_bytes", message.len().to_string()),
+        ),
         UiCommand::ShowStatus(message) => (
             "ui_command_show_status",
             LogFields::default().detail("message_bytes", message.len().to_string()),
@@ -1077,6 +909,8 @@ async fn replace_contacts<R: ContactRepository>(
 
 #[cfg(test)]
 mod tests {
+    mod configuration;
+    use configuration::visible_settings;
     use std::sync::Mutex;
     use std::time::Duration;
 
@@ -1084,7 +918,10 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::*;
-    use crate::network::identity::peer_id_from_secret;
+    use crate::{
+        network::identity::peer_id_from_secret,
+        storage::{ProfileLock, StorageProfile, settings::SettingsPaths},
+    };
 
     #[derive(Default)]
     struct MemoryContactRepository {
@@ -1113,29 +950,20 @@ mod tests {
         }
     }
 
-    /// In-memory relay configuration store for session tests.
-    #[derive(Default)]
-    struct MemoryRelayRepository {
-        relays: Mutex<Vec<RelayServer>>,
+    fn settings_in(directory: &std::path::Path) -> SettingsStore {
+        SettingsPaths::new(StorageProfile::DevFile, directory)
+            .unwrap()
+            .adopt(ProfileLock::acquire(directory).unwrap().into())
+            .unwrap()
     }
 
-    impl RelayRepository for MemoryRelayRepository {
-        fn load(&self) -> Result<Vec<RelayServer>> {
-            Ok(self.relays.lock().expect("relays lock").clone())
-        }
-
-        fn replace(&self, relays: &[RelayServer]) -> Result<()> {
-            *self.relays.lock().expect("relays lock") = relays.to_vec();
-            Ok(())
-        }
+    fn test_settings() -> SettingsStore {
+        let directory = tempfile::tempdir().unwrap();
+        let mut settings = settings_in(directory.path());
+        settings.keep_directory(directory);
+        settings
     }
 
-    /// Builds a startup value for tests that do not care about relay config.
-    /// Builds a startup value for tests that do not care about relay config.
-    ///
-    /// The relay set mirrors what production loads: the shipped relays, all
-    /// enabled. A test that needs a different set builds its own startup so the
-    /// difference is visible at the site that depends on it.
     fn startup_for_test<R>(
         secret: SecretKey,
         contacts: Vec<Contact>,
@@ -1147,9 +975,9 @@ mod tests {
         ChatSessionStartup {
             secret_key: secret,
             contacts,
-            relays: crate::domain::relay::built_in_relays(),
             repository,
-            relay_repository: Box::<MemoryRelayRepository>::default(),
+            settings: test_settings(),
+            temporary_mode: false,
             transport: ChatTransportConfig {
                 dial_timeout: Duration::from_millis(100),
                 ..Default::default()
@@ -1167,15 +995,15 @@ mod tests {
     where
         R: ContactRepository + Send + Sync + 'static,
     {
-        ChatSessionStartup {
-            relays,
-            transport: ChatTransportConfig {
-                path_mode,
-                dial_timeout: Duration::from_millis(100),
-                ..Default::default()
-            },
-            ..startup_for_test(secret, Vec::new(), repository)
-        }
+        let mut startup = startup_for_test(secret, Vec::new(), repository);
+        let policy = startup
+            .settings
+            .settings()
+            .with_policy(path_mode, relays)
+            .unwrap();
+        startup.settings.save(policy).unwrap();
+        startup.transport.path_mode = path_mode;
+        startup
     }
 
     struct SessionFixture {
@@ -1234,8 +1062,8 @@ mod tests {
     }
 
     async fn connected_sessions() -> ConnectedPair {
-        let alice_secret = SecretKey::from_bytes(&[66; 32]);
-        let bob_secret = SecretKey::from_bytes(&[67; 32]);
+        let alice_secret = SecretKey::generate();
+        let bob_secret = SecretKey::generate();
         let alice_id = peer_id_from_secret(&alice_secret);
         let bob_id = peer_id_from_secret(&bob_secret);
 
@@ -1301,9 +1129,11 @@ mod tests {
             effect_rx,
             command_tx,
             contacts: vec![Contact::new(bob_id.clone())],
-            relays: Vec::new(),
             repository,
-            relay_repository: Box::<MemoryRelayRepository>::default(),
+            settings: test_settings(),
+            temporary_mode: false,
+            blocked: None,
+            fail_bind: false,
             transport_config: ChatTransportConfig {
                 dial_timeout: Duration::from_secs(5),
                 ..Default::default()
@@ -1388,27 +1218,6 @@ mod tests {
         session.shutdown().await.unwrap();
     }
 
-    /// Relay URLs must be validated in the TUI and canonicalised in the session.
-    #[test]
-    fn relay_url_normalisation_accepts_valid_and_rejects_invalid_input() {
-        assert_eq!(
-            normalise_relay_url("  https://relay.example.test.  ").unwrap(),
-            "https://relay.example.test./"
-        );
-        assert!(normalise_relay_url("").is_err());
-        assert!(normalise_relay_url("   ").is_err());
-        assert!(normalise_relay_url("not a url").is_err());
-        for unsafe_url in [
-            "https://name:private@relay.example.test/prefix",
-            "https://relay.example.test/?token=private",
-            "https://relay.example.test/#private",
-            "file:///private",
-        ] {
-            let error = normalise_relay_url(unsafe_url).unwrap_err();
-            assert!(!error.contains("private"));
-        }
-    }
-
     /// Changing the transport mode must rebuild the endpoint and report the
     /// mode the new endpoint was actually bound with.
     #[tokio::test]
@@ -1421,26 +1230,10 @@ mod tests {
             .await
             .unwrap();
 
-        let mut applied = false;
-        let mut status = false;
-        for _ in 0..8 {
-            match recv_non_connection_command(&fixture.commands).await {
-                UiCommand::TransportModeChanged(mode) => {
-                    assert_eq!(mode, IrohPathMode::RelayOnly);
-                    applied = true;
-                }
-                UiCommand::ShowStatus(message) => {
-                    assert!(message.contains("Relay only"), "{message}");
-                    status = true;
-                }
-                _ => {}
-            }
-            if applied && status {
-                break;
-            }
-        }
-        assert!(applied, "the applied transport mode must be reported");
-        assert!(status, "the user must see which mode is active");
+        assert_eq!(
+            recv_non_connection_command(&fixture.commands).await,
+            UiCommand::TransportModeChanged(IrohPathMode::RelayOnly)
+        );
 
         fixture.session.shutdown().await.unwrap();
     }
@@ -1468,7 +1261,7 @@ mod tests {
     #[tokio::test]
     async fn adding_a_relay_publishes_the_updated_configuration() {
         let fixture = session_with_contact().await;
-        let added = "https://relay.example.test./".to_owned();
+        let added = "https://relay.example.test.".to_owned();
         fixture
             .effects
             .send(UiEffect::AddRelay {
@@ -1632,7 +1425,7 @@ mod tests {
 
         let command = recv_command(&commands).await;
         match command {
-            UiCommand::ShowStatus(message) => {
+            UiCommand::SettingsError(message) => {
                 assert!(message.contains("last relay"), "{message}");
             }
             other => panic!("expected a refusal status, got {other:?}"),
@@ -1711,7 +1504,7 @@ mod tests {
 
         let command = recv_command(&commands).await;
         match command {
-            UiCommand::ShowStatus(message) => {
+            UiCommand::SettingsError(message) => {
                 assert!(message.contains("enable a relay first"), "{message}");
             }
             other => panic!("expected a refusal status, got {other:?}"),
@@ -1724,20 +1517,27 @@ mod tests {
     #[tokio::test]
     async fn invalid_relay_url_is_reported_without_changing_configuration() {
         let fixture = session_with_contact().await;
-        fixture
-            .effects
-            .send(UiEffect::AddRelay {
-                url: "not a relay".to_owned(),
-            })
-            .await
-            .unwrap();
-
-        let command = recv_non_connection_command(&fixture.commands).await;
-        match command {
-            UiCommand::ShowStatus(message) => {
-                assert!(message.contains("Invalid relay URL"), "{message}");
-            }
-            other => panic!("expected an invalid-URL status, got {other:?}"),
+        for url in [
+            "not a relay",
+            "https://name:private@relay.example.test/prefix",
+            "https://relay.example.test/?token=private",
+            "https://relay.example.test/#private",
+            "file:///private",
+            "https://relay.example.test/\n",
+            "https://use1-1.relay.n0.iroh.link./",
+        ] {
+            fixture
+                .effects
+                .send(UiEffect::AddRelay { url: url.into() })
+                .await
+                .unwrap();
+            let UiCommand::SettingsError(message) =
+                recv_non_connection_command(&fixture.commands).await
+            else {
+                panic!("expected URL rejection")
+            };
+            assert!(message.contains("relays["), "{message}");
+            assert!(!message.contains("private"));
         }
 
         fixture.session.shutdown().await.unwrap();
@@ -1808,19 +1608,38 @@ mod tests {
 
     #[tokio::test]
     async fn cleanup_warning_names_both_the_applied_mode_and_the_failure() {
-        let pair = connected_sessions().await;
+        let mut pair = connected_sessions().await;
+        let old = pair.alice.transport.endpoint().clone();
         pair.alice
-            .report_applied_transport(AppliedTransport::PreviousShutdownFailed(
-                ChatStartError::Shutdown("watcher failed".into()),
-            ));
-        let UiCommand::ShowStatus(message) = pair.commands.try_recv().unwrap() else {
+            .transport
+            .abort_session_for_test(pair.bob.endpoint().id())
+            .await;
+        pair.alice
+            .edit_settings(Edit::Mode(IrohPathMode::DirectOnly))
+            .await
+            .unwrap();
+        assert!(old.is_closed());
+        assert_eq!(
+            pair.commands.try_recv().unwrap(),
+            UiCommand::TransportModeChanged(IrohPathMode::DirectOnly)
+        );
+        let UiCommand::SettingsError(message) = pair.commands.try_recv().unwrap() else {
             panic!("expected a transport warning");
         };
         assert!(
-            message.contains(pair.alice.transport_config.path_mode.display_label()),
+            message.contains(IrohPathMode::DirectOnly.display_label()),
             "{message}"
         );
-        assert!(message.contains("watcher failed"), "{message}");
+        assert!(message.contains("cleanup failed"), "{message}");
+        assert_eq!(
+            pair.alice.transport_config.path_mode,
+            IrohPathMode::DirectOnly
+        );
+        assert!(pair.alice.blocked.is_none());
+        assert_eq!(
+            visible_settings(&pair.alice.settings).mode(),
+            IrohPathMode::DirectOnly
+        );
         pair.alice.transport.shutdown().await.unwrap();
         pair.bob.shutdown().await.unwrap();
     }
@@ -1838,8 +1657,9 @@ mod tests {
             .await
             .unwrap();
         pair.alice
-            .set_transport_mode(IrohPathMode::DirectOnly)
-            .await;
+            .edit_settings(Edit::Mode(IrohPathMode::DirectOnly))
+            .await
+            .unwrap();
         let commands = pair.commands.try_iter().collect::<Vec<_>>();
         assert!(commands.iter().any(|command| matches!(
             command,
@@ -2055,7 +1875,10 @@ mod tests {
         assert!(
             matches!(pair.commands.try_recv(), Ok(UiCommand::ShowStatus(message)) if message.contains("cleanup failed"))
         );
-        pair.alice.rebuild_transport().await.unwrap();
+        pair.alice
+            .rebuild_transport(IrohPathMode::Auto)
+            .await
+            .unwrap();
         assert_eq!(pair.alice.client.connection_state(&peer).await, None);
         pair.alice.transport.shutdown().await.unwrap();
         pair.bob.shutdown().await.unwrap();

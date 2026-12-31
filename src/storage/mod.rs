@@ -17,42 +17,65 @@ pub mod contacts_toml;
 pub mod file;
 pub(crate) mod friends;
 pub mod keyring;
-pub mod relays_toml;
+pub(crate) mod settings;
 
 pub use contacts_toml::{ContactRepository, TomlContactRepository};
 pub use file::FileDeviceKeyStore;
 pub use keyring::{DeviceKeyStore, KeyringDeviceKeyStore};
-pub use relays_toml::{RelayRepository, TomlRelayRepository};
 
 /// Environment variable selecting the device-key storage profile.
 pub const STORAGE_PROFILE_ENV: &str = "RATHOLE_STORAGE_PROFILE";
 
+/// Each newly created directory entry needs its own parent sync before a
+/// document beneath it can be considered durable.
+fn create_private_directory(directory: &Path) -> Result<()> {
+    if directory.try_exists()? {
+        anyhow::ensure!(directory.is_dir(), "expected a directory at {directory:?}");
+        return Ok(());
+    }
+    if let Some(parent) = directory.parent().filter(|p| !p.as_os_str().is_empty()) {
+        create_private_directory(parent)?;
+    }
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    match builder.recursive(true).create(directory) {
+        Ok(()) => sync_public_parent(directory),
+        Err(error) => Err(error).with_context(|| format!("could not create {directory:?}")),
+    }
+}
+
 fn open_lock(directory: &Path, name: &str) -> Result<File> {
-    fs::create_dir_all(directory).context("could not create profile directory")?;
+    create_private_directory(directory)
+        .with_context(|| format!("could not prepare profile directory {directory:?}"))?;
     File::options()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
         .open(directory.join(name))
-        .with_context(|| format!("could not open {name} in {}", directory.display()))
+        .with_context(|| format!("could not open {name} in {directory:?}"))
 }
 
 /// Keep the lock alive through TUI shutdown or one complete offline mutation.
 pub(crate) struct ProfileLock {
     _file: File,
+    directory: PathBuf,
 }
 
 impl ProfileLock {
     pub(crate) fn acquire(directory: &Path) -> Result<Self> {
         let file = open_lock(directory, "profile.lock")?;
         file.try_lock().with_context(|| {
-            format!(
-                "cannot exclusively lock profile {} (close other Rathole sessions)",
-                directory.display()
-            )
+            format!("cannot exclusively lock profile {directory:?} (close other Rathole sessions)")
         })?;
-        Ok(Self { _file: file })
+        Ok(Self {
+            _file: file,
+            directory: directory.to_owned(),
+        })
     }
 }
 
@@ -65,10 +88,19 @@ pub(crate) struct ParentSyncError(pub(crate) std::io::Error);
 /// Replace a public document without exposing a partial write to a reader.
 pub(crate) fn write_public(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path.parent().context("missing public document directory")?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-    temporary.write_all(bytes)?;
-    temporary.as_file().sync_all()?;
-    temporary.persist(path).map_err(|error| error.error)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)
+        .with_context(|| format!("could not create temporary file in {parent:?}"))?;
+    temporary
+        .write_all(bytes)
+        .context("could not write temporary public document")?;
+    temporary
+        .as_file()
+        .sync_all()
+        .context("could not sync temporary public document")?;
+    temporary
+        .persist(path)
+        .map_err(|error| error.error)
+        .with_context(|| format!("could not replace {path:?}"))?;
     sync_public_parent(path)
 }
 
@@ -102,8 +134,8 @@ impl StorageProfile {
         match value.unwrap_or("keychain") {
             "keychain" => Ok(Self::Keychain),
             "dev" => Ok(Self::DevFile),
-            value => anyhow::bail!(
-                "unsupported {STORAGE_PROFILE_ENV} value {value:?}; expected `keychain` or `dev`"
+            _ => anyhow::bail!(
+                "unsupported {STORAGE_PROFILE_ENV} value; expected `keychain` or `dev`"
             ),
         }
     }
@@ -144,9 +176,12 @@ pub(crate) fn dev_data_dir_from_home(home_dir: &Path) -> PathBuf {
 
 /// Resolves the platform-specific local application data directory.
 pub fn app_data_dir() -> Result<PathBuf> {
+    Ok(project_dirs()?.data_local_dir().to_owned())
+}
+
+fn project_dirs() -> Result<ProjectDirs> {
     ProjectDirs::from("org", "rathole", "Rathole")
-        .map(|directories| directories.data_local_dir().to_path_buf())
-        .context("could not determine an application data directory")
+        .context("could not determine the application directories")
 }
 
 #[cfg(test)]

@@ -50,9 +50,9 @@ Both profiles refuse to create a replacement device when a public account pin ex
 
 For a normal TUI launch:
 
-1. The application loads or creates the local device and account identities.
-2. It loads the local contacts and the local relay configuration, storing the shipped relay set on first run (when no configuration file exists yet), and initialises the flushed JSONL logger. A relay configuration document that does not match the supported schema is a start error naming the file and the reason — it is never repaired, migrated, or completed with defaults.
-3. It starts one `ChatSession` and one Iroh chat transport for the TUI session, using the configured transport mode.
+1. The application takes the exclusive profile lock and resolves chat settings before opening credentials. Startup and read-only `rathole relays` both validate `config.toml`, using the legacy v2 relay list or shipped defaults only before adoption. Startup establishes the new document and marker under the lock. See [settings and recovery](development.md) for the file locations and recovery procedure.
+2. The effective mode comes from `RATHOLE_IROH_PATH_MODE` when present, otherwise from the profile. Auto and relay-only require an enabled relay. Inspection can show an unusable policy without writing any files. Startup refuses it before binding.
+3. The application loads or creates the local device and account identities, initialises logging, loads contacts and starts one `ChatSession` with the effective mode. The application and session retain the profile lock through terminal restoration and transport shutdown.
 4. The transport creates one peer session per local contact and reports `Connecting`, `Connected`, or `Not connected` as local connection state. These states are not presence claims.
 5. Each message opens a bidirectional stream on the current primary. When opposite dials overlap, the higher endpoint ID keeps one standby until the peer settles the choice or the pair is replaced or retired. The lower ID controls release. It allows up to a minute for Auto NAT traversal or ten seconds of inbound grace in single-transport modes.
 6. Iroh can apply one route to several connections. Path observations alone leave a selected primary in place. If only a retained candidate has a route, or the primary closes and a candidate is live, the session promotes that candidate.
@@ -62,11 +62,15 @@ For a normal TUI launch:
 
 Outbound admission waits for QUIC handshake confirmation within the dial budget. A new authenticated dial can supersede an apparently live connection to the same contact after a restart. The session distinguishes overlapping and late handshakes by local event order as described in the [transport contract](../src/network/chat/README.md#connections-and-streams). An active exchange stays on its original connection under the original deadline and stall check. Its failure cannot retire a different primary.
 
-The relay list is stored locally. The initial mode comes from `RATHOLE_IROH_PATH_MODE` or defaults to Auto. Direct-only enables local mDNS announcements as described in the [transport contract](../src/network/chat/README.md). Changing mode or relays rebuilds the endpoint using the same device secret. Once binding succeeds, the runtime closes the old incoming queue to new admissions and publishes all accepted messages still buffered there. Cleanup errors are reported without reverting an applied change.
+The session serializes mode and relay edits. A launch override keeps subsequent mode selections temporary. Relay changes persist even under an override. The session checks both saved and active modes before removing the last enabled relay. Saving direct-only enables local mDNS announcements on future launches without an override as described in the [transport contract](../src/network/chat/README.md).
+
+Before binding a replacement, the session checks for external edits and saves any changed policy. A failed write before replacement leaves chat unchanged. A failed parent sync requires a matching visible document and successful retry. The session reports the retry or stops chat with a recovery error if durability remains uncertain. A crash between save and bind leaves the visible document as the next launch policy.
+
+A failed bind keeps the previous endpoint. The session restores the exact prior bytes only if the saved candidate is still current. A failed restoration reports both failures. External changes or a failed restoration block settings edits until recovery and restart. Dismissing the warning leaves saved state unverified. Shutdown still returns the recovery error after closing the endpoint, even if the TUI exited during binding. Before restarting, verify the mode and relays while stopped. A direct-only mode left on disk can repeat LAN announcements.
+
+A successful bind keeps the same device identity and contact grants. The session closes the old incoming queue to new admissions, publishes accepted messages still buffered there and retires the old endpoint. Cleanup errors appear alongside the applied policy without reverting it. Diagnostics record edit outcomes and active mode without including relay URLs or raw settings errors.
 
 An authenticated inbound handshake checks the allowlist under the session registry lock. Removal revokes access before detaching the session. A cleanup failure cannot restore the removed contact in memory or during a later endpoint rebuild.
-
-A relay change that would leave a relay-using mode with no enabled relay is refused at the point of the change, before it is persisted. Configuration, the live endpoint, and the display therefore cannot disagree about whether a relay is available.
 
 The current chat is online-only. It has no offline mailbox, durable message history, automatic re-delivery of messages with unknown outcomes, read receipt, presence exchange, multi-device synchronisation or file transfer. Connection recovery never re-sends a message whose outcome is unknown.
 

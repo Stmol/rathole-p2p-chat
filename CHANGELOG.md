@@ -12,6 +12,11 @@
 
 - Each profile now has a persistent local Nostr account. Run `rathole account` to print its public `npub` offline, or open **Contacts → My identity** with `x` to see it alongside the Iroh peer ID used for chat.
 
+### Changed
+
+- The Relays tab now saves transport mode and relay choices together in each profile's `config.toml`. Saving Direct only repeats LAN multicast announcements of your public peer ID, local addresses and UDP port on subsequent launches. With `RATHOLE_IROH_PATH_MODE` set, mode changes last only until exit. Relay edits still persist.
+- Preview settings with `rathole relays`. The TUI imports existing `relays.toml` v2 choices once, including empty and disabled lists. Older clients may use stale settings. Enabled rows control this device's home relay choices. A disabled relay may still be contacted to reach a peer.
+
 ### Fixed
 
 - Owner startup now rejects corrupt signed device lists and lists for another account or primary device. An expired invitation can still be renewed.

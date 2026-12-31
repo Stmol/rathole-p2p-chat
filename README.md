@@ -10,7 +10,7 @@ The first client is a Rust terminal application. Future compatible clients may b
 - Contacts are local and one-way. Adding a contact stores an ID locally; it does not prove that the peer is online or reachable.
 - Two running clients can exchange 1:1 text online through the Iroh chat transport.
 - Each contact session reconnects on its own. A failed connection attempt or a lost connection schedules a bounded, jittered retry, and the session recovers without a restart once the peer becomes reachable again.
-- The Relays tab controls the transport mode and saved relay list. Changing either rebuilds the endpoint with the same peer ID and re-establishes contact sessions. The runtime mode lasts until exit. Startup uses `RATHOLE_IROH_PATH_MODE` or defaults to `auto`.
+- The Relays tab saves your chat transport mode and relay list per profile. Changing either rebuilds the endpoint with the same peer ID and re-establishes contact sessions. A [launch override](#transport-modes) keeps mode changes temporary.
 - `Delivered` means the remote Rathole runtime accepted the message. It is not a read receipt and does not make the message durable.
 - `Unconfirmed` means no valid receipt arrived. The other person may still see the text. Rathole never resends it automatically.
 - Messages, drafts, delivery states, unread counts, and connection state are in memory and disappear on restart. There is no offline delivery, re-delivery of messages with unknown outcomes, durable history, presence, multi-device sync, or file transfer yet.
@@ -168,13 +168,29 @@ The domain mapping and the latest signed profile must agree.
 
 ### Transport modes
 
+Run `rathole relays` to preview the mode and relay list without opening credentials, writing files or starting the network. The output shows configuration only. To change it, focus the sidebar, press `2` for Relays and `x` for actions. Use `j`/`k` to select an action and `Enter` to apply it.
+
+The TUI and `rathole relays` use the same order of precedence. Neither command has a mode or chat relay flag.
+
+1. `RATHOLE_IROH_PATH_MODE` overrides the mode for this launch. Mode changes made during that session are temporary, even if the override matches the saved mode. Relay edits still persist. Invalid overrides stop startup and inspection.
+2. Without an override, the profile's `config.toml` supplies the mode. Successful mode edits become the new default.
+3. Before first use, the mode defaults to `auto`. The first TUI launch adopts the profile's existing `relays.toml` v2 list, including disabled entries and empty lists, or seeds the built-in set if no list exists. The old file stays untouched.
+
+An override never bypasses validation of the saved settings. Edit files only while the client is stopped. Saving in the TUI rewrites the document and drops comments. Older clients may use stale relay settings. See [storage paths and recovery](docs/development.md) before downgrading.
+
+Enabled rows are candidates for **this device's home relay**. Disabling a relay does not block it. Rathole may still contact it to reach a peer who uses it as their home relay.
+
 The built-in relay set is bootstrap configuration, not an authority. The public relays operated by n0 are intended for development and testing; a production deployment should configure its own relays from the Relays tab.
 
 Relay configuration is public. Use an HTTP(S) or WebSocket URL with a host and an optional public path. Credentials, queries and fragments are rejected, including in stored entries. Remove those components from existing relay settings before starting the new client.
 
 - `auto` — relays plus direct peer-to-peer paths. Iroh picks the best usable path and falls back to a relay. This is the default.
 - `relay-only` — direct IP transports are removed, so all traffic goes through a relay and hole punching is disabled.
-- `direct-only` disables relays and enables local mDNS discovery. Other devices on the multicast network can see the public peer ID, local addresses and UDP port, including devices outside your contacts. Discovery does not grant chat access. A firewall, a network filter or multicast isolation can prevent a direct connection. For relay fallback, select Auto on both clients. Auto and relay-only do not advertise via mDNS.
+- `direct-only` disables chat relays. Traffic can still go beyond the LAN. Local mDNS discovery advertises your public peer ID, local addresses and UDP port to devices on the multicast network, including devices outside your contacts. **Saving this mode repeats the announcement on each launch without an override.** Discovery does not grant chat access. A firewall, network filter or multicast isolation can prevent a direct connection. For relay fallback, select Auto on both clients. Auto and relay-only do not advertise via mDNS.
+
+Auto and relay-only require an enabled relay. If none are enabled, edit the configuration offline or explicitly launch with `RATHOLE_IROH_PATH_MODE=direct-only rathole` to add or enable one. To disable the last relay, first save Direct only in a session without an override.
+
+If the settings file changes externally or a failed edit cannot be rolled back, the Relays tab shows the running policy and blocks further edits. Dismissing the warning leaves the block in place. Quit and verify or restore `config.toml` before restarting. The saved mode may now enable LAN announcements.
 
 ## Alpha release for testers
 

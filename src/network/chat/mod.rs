@@ -62,11 +62,16 @@ pub(crate) fn parse_public_relay_url(input: &str) -> Result<iroh::RelayUrl, Stri
     if !matches!(url.scheme(), "http" | "https" | "ws" | "wss") || url.host().is_none() {
         return Err("relay URL requires an HTTP(S) or WebSocket host".into());
     }
-    if !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
+    // URL normalization erases empty userinfo, including after extra slashes.
+    let authority = input
+        .split_once(':')
+        .expect("parsed URL has a scheme")
+        .1
+        .trim_start_matches(['/', '\\'])
+        .split(['/', '\\', '?', '#'])
+        .next()
+        .expect("split always yields the first segment");
+    if authority.contains('@') || url.query().is_some() || url.fragment().is_some() {
         return Err("public relay URLs cannot contain credentials, a query or a fragment".into());
     }
     Ok(iroh::RelayUrl::from(url))
@@ -311,7 +316,7 @@ impl IrohPathMode {
             "relay-only" => Ok(Self::RelayOnly),
             "direct-only" => Ok(Self::DirectOnly),
             _ => Err(format!(
-                "invalid {PATH_MODE_ENV} value {value:?}; expected auto, relay-only, or direct-only"
+                "invalid {PATH_MODE_ENV} value; expected auto, relay-only, or direct-only"
             )),
         }
     }

@@ -157,4 +157,12 @@ pub(crate) struct DetailsState {
 pub(crate) struct OverlayState {
     /// Modal/menu state rendered above the base panels.
     pub overlay: Option<Overlay>,
+    /// An asynchronous failure must leave any newly opened editor intact.
+    pub settings_error: Option<SettingsError>,
+}
+
+#[derive(Debug)]
+pub(crate) struct SettingsError {
+    pub message: String,
+    pub scroll: u16,
 }

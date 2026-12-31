@@ -37,6 +37,7 @@ pub const BUILT_IN_RELAY_SET_VERSION: u8 = 1;
 /// field is rejected rather than completed with a default: a silently defaulted
 /// `enabled` would revive a relay the user deliberately switched off.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct RelayServer {
     /// Relay URL in the textual form Iroh accepts.
     pub url: String,

@@ -19,7 +19,7 @@ use crate::tui::{
     action::SidebarTab,
     components::props::SidebarProps,
     config::SidebarConfig,
-    model::{fit_peer_id, short_peer_id},
+    model::{TransportMode, fit_peer_id, short_peer_id},
     theme::{UiTheme, panel_block_with_theme},
 };
 
@@ -172,6 +172,23 @@ fn render_relays(
     config: &SidebarConfig,
     theme: &UiTheme,
 ) {
+    let area = if let TransportMode::Blocked(active) = props.transport_mode {
+        let warning = format!(
+            "Active: {}\n{}",
+            active.as_str(),
+            super::relay_policy::BLOCKED
+        );
+        let rows = u16::try_from(warning.lines().count()).expect("static settings warning");
+        let [banner, rows] =
+            Layout::vertical([Constraint::Length(rows), Constraint::Min(1)]).areas(area);
+        frame.render_widget(
+            Paragraph::new(warning).style(Style::new().fg(theme.amber)),
+            banner,
+        );
+        rows
+    } else {
+        area
+    };
     if props.relays.is_empty() {
         frame.render_widget(
             Paragraph::new("No relays configured")
@@ -284,6 +301,7 @@ mod tests {
     fn empty_contacts_explain_how_to_add_a_peer() {
         let text = render_sidebar_props(
             SidebarProps {
+                transport_mode: TransportMode::Saved(crate::network::chat::IrohPathMode::Auto),
                 focused: true,
                 tab: SidebarTab::Contacts,
                 contacts: &[],
@@ -305,6 +323,7 @@ mod tests {
     fn empty_contacts_wrap_when_sidebar_is_narrow() {
         let text = render_sidebar_props(
             SidebarProps {
+                transport_mode: TransportMode::Saved(crate::network::chat::IrohPathMode::Auto),
                 focused: true,
                 tab: SidebarTab::Contacts,
                 contacts: &[],
@@ -332,6 +351,7 @@ mod tests {
     fn empty_relays_explain_they_are_unconfigured() {
         let text = render_sidebar_props(
             SidebarProps {
+                transport_mode: TransportMode::Saved(crate::network::chat::IrohPathMode::Auto),
                 focused: false,
                 tab: SidebarTab::Relays,
                 contacts: &[],
@@ -361,6 +381,7 @@ mod tests {
                 tab: SidebarTab::Relays,
                 contacts: &[],
                 relays: &relays,
+                transport_mode: TransportMode::Saved(crate::network::chat::IrohPathMode::Auto),
                 selected: 0,
                 connecting_frame: 0,
             },
@@ -377,6 +398,7 @@ mod tests {
         let contact = ContactView::from_peer_id(peer_id_for_test(4));
         let text = render_sidebar_props(
             SidebarProps {
+                transport_mode: TransportMode::Saved(crate::network::chat::IrohPathMode::Auto),
                 focused: true,
                 tab: SidebarTab::Contacts,
                 contacts: std::slice::from_ref(&contact),
@@ -407,6 +429,7 @@ mod tests {
                 focused: true,
                 tab: SidebarTab::Contacts,
                 contacts: &contacts,
+                transport_mode: TransportMode::Saved(crate::network::chat::IrohPathMode::Auto),
                 relays: &[],
                 selected: 1,
                 connecting_frame: 0,
@@ -438,6 +461,7 @@ mod tests {
                     focused: true,
                     tab: SidebarTab::Contacts,
                     contacts: &contacts[..count],
+                    transport_mode: TransportMode::Saved(crate::network::chat::IrohPathMode::Auto),
                     relays: &[],
                     selected: 0,
                     connecting_frame: 0,
@@ -458,6 +482,7 @@ mod tests {
         contact.unread_count = 2;
         let text = render_sidebar_props(
             SidebarProps {
+                transport_mode: TransportMode::Saved(crate::network::chat::IrohPathMode::Auto),
                 focused: true,
                 tab: SidebarTab::Contacts,
                 contacts: std::slice::from_ref(&contact),
@@ -506,6 +531,7 @@ mod tests {
     fn tabs_join_labels_and_superscript_shortcuts() {
         let text = render_sidebar_props(
             SidebarProps {
+                transport_mode: TransportMode::Saved(crate::network::chat::IrohPathMode::Auto),
                 focused: true,
                 tab: SidebarTab::Contacts,
                 contacts: &[],
@@ -530,6 +556,7 @@ mod tests {
                 SidebarProps {
                     focused: true,
                     tab,
+                    transport_mode: TransportMode::Saved(crate::network::chat::IrohPathMode::Auto),
                     contacts: &[],
                     relays: &[],
                     selected: 0,

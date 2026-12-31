@@ -22,12 +22,12 @@ use std::{
 
 use crate::logging::{self, LogFields};
 use anyhow::Result;
-use crossterm::event::{self, Event, KeyEventKind};
+use crossterm::event;
 use ratatui::{Terminal, backend::CrosstermBackend};
 use tokio::sync::mpsc::error::TrySendError;
 
 pub(crate) use app::{TuiApp, UiCommand, UiEffect};
-pub(crate) use model::{ContactView, DeliveryState, RelayView, TuiData};
+pub(crate) use model::{ContactView, DeliveryState, RelayView, TransportMode, TuiData};
 
 /// Runs the terminal UI until the application requests quit.
 ///
@@ -77,37 +77,30 @@ fn run_loop(
 
     while !app.should_quit {
         drain_commands(&mut app, &command_rx);
+        // A fatal session error must leave the alternate screen before
+        // session.shutdown().await reports the recovery instructions.
+        if effect_tx.is_closed() {
+            break;
+        }
         let now = Instant::now();
         if now >= next_connecting_frame {
             app.advance_connecting_animation();
             next_connecting_frame = now + connecting_frame_interval;
         }
-        let mut details_scroll = None;
-        terminal.draw(|frame| details_scroll = ui::render(frame, &app))?;
-        if let Some(offset) = details_scroll {
-            app.set_details_scroll(offset);
-        }
+        let mut rendered = ui::RenderedFrame::Resize;
+        terminal.draw(|frame| rendered = ui::render(frame, &app))?;
+        let input = rendered.input_context(&mut app);
         let timeout = next_blink
             .saturating_duration_since(Instant::now())
             .min(next_connecting_frame.saturating_duration_since(Instant::now()))
             .min(Duration::from_millis(50));
         if event::poll(timeout)? {
-            match event::read()? {
-                Event::Key(key) if key.kind == KeyEventKind::Press => {
-                    let action = input::action_for_key(app.input_context(), key);
-                    app.update(action);
-                    dispatch_effect(&mut app, &effect_tx);
-                    drain_commands(&mut app, &command_rx);
-                    next_blink = Instant::now() + blink_interval;
-                }
-                Event::Paste(text) => {
-                    app.update(action::Action::Paste(text));
-                    dispatch_effect(&mut app, &effect_tx);
-                    drain_commands(&mut app, &command_rx);
-                    next_blink = Instant::now() + blink_interval;
-                }
-                Event::Resize(_, _) => {}
-                _ => {}
+            let action = input::action_for_event(input, event::read()?);
+            if action != action::Action::Noop {
+                app.update(action);
+                dispatch_effect(&mut app, &effect_tx);
+                drain_commands(&mut app, &command_rx);
+                next_blink = Instant::now() + blink_interval;
             }
         } else if Instant::now() >= next_blink {
             app.toggle_cursor_blink();

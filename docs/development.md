@@ -89,6 +89,8 @@ The development profile stores its identity and contacts under:
 ~/.config/rathole/roster.json
 ~/.config/rathole/friends.json
 ~/.config/rathole/contacts.toml
+~/.config/rathole/dev/config.toml
+~/.config/rathole/config.initialized
 ```
 
 `device.key` contains exactly 32 raw bytes. On Unix it is created with owner-only `0600` permissions. It is intentionally unencrypted. Never copy, share, commit, or synchronize it. Development derives a separate Nostr key in memory using HKDF-SHA256 with no salt and info `rathole/dev/nostr-account/v1`. Anyone with this file controls both development identities. Use disposable accounts only.
@@ -108,6 +110,43 @@ HOME="$dev_home" RATHOLE_STORAGE_PROFILE=dev target/debug/rathole invite create
 Development logs created by `just dev` remain under `target/debug/rathole-logs/`.
 
 Each launch writes two diagnostic files: the application JSONL log and, next to it, the Iroh trace (`.trace.log`) described in [`diagnostics.md`](diagnostics.md). The normal profile uses the platform-specific Rathole data directory for contacts and both log files. The application prints the exact paths before entering the TUI.
+
+## Chat settings and recovery
+
+The normal profile stores `config.toml` in the platform Rathole configuration
+directory. Linux uses `$XDG_CONFIG_HOME/rathole` (default
+`~/.config/rathole`), macOS uses
+`~/Library/Application Support/org.rathole.Rathole` and Windows uses
+`%APPDATA%\rathole\Rathole\config`. Development always uses
+`~/.config/rathole/dev/config.toml`, regardless of XDG overrides.
+The existing profile data directory holds `profile.lock`, the optional
+legacy `relays.toml` and the one-byte `config.initialized` marker.
+For normal Linux profiles this is `$XDG_DATA_HOME/rathole` (default
+`~/.local/share/rathole`). Keep configuration and data roots paired.
+Never share one settings file across independent locks.
+Use a real settings directory and regular files for the configuration,
+legacy settings and marker. Symbolic links are rejected at these paths,
+as are hard-linked files on Unix.
+
+On first chat startup, the profile owner imports a complete v2 relay
+file if present, otherwise seeds the shipped set. A present v1 settings
+file always takes precedence. Startup verifies the saved document before
+recording adoption with ASCII `1` and no newline. An interrupted launch
+can finish this step on restart. Inspection with `rathole relays` writes
+nothing. Edit settings only while stopped. Live saves rewrite the whole
+document and discard comments. They sync a temporary file before atomic
+replacement and sync its parent on Unix, where new settings directories
+use mode `0700` and files use `0600`. A crash after replacement and
+before binding makes the visible document the next launch policy.
+
+If settings disappear after adoption, restore a verified current
+`config.toml` while stopped. For damaged evidence, restore the verified
+marker and matching settings together. Never remove the marker to force
+re-import. Losing both files can make a profile look unused. The client
+leaves legacy bytes untouched, so older binaries can revive stale relay
+choices and ignore the saved mode. Before a downgrade, reconcile legacy
+settings and launch mode offline. Never run both generations against the
+same active profile.
 
 ## Offline invitations
 

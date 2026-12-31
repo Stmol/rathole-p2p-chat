@@ -11,12 +11,38 @@ use ratatui::{
 
 use super::{
     app::TuiApp,
-    components::{render_chat, render_details, render_footer, render_overlay, render_sidebar},
+    components::{
+        overlay::render_settings_error, render_chat, render_details, render_footer, render_overlay,
+        render_sidebar,
+    },
     layout::{LayoutMode, calculate_layout_with_spec},
 };
 
+/// Only a frame that actually displayed the controls authorizes input to them.
+pub(super) enum RenderedFrame {
+    Resize,
+    Interactive { scroll: Option<u16> },
+}
+
+impl RenderedFrame {
+    pub(super) fn input_context(
+        self,
+        app: &mut TuiApp,
+    ) -> Option<super::components::props::InputContext> {
+        match self {
+            Self::Resize => None,
+            Self::Interactive { scroll } => {
+                if let Some(offset) = scroll {
+                    app.set_rendered_scroll(offset);
+                }
+                Some(app.input_context())
+            }
+        }
+    }
+}
+
 /// Renders one complete TUI frame from an immutable application snapshot.
-pub fn render(frame: &mut Frame, app: &TuiApp) -> Option<u16> {
+pub(super) fn render(frame: &mut Frame, app: &TuiApp) -> RenderedFrame {
     let config = app.config();
     frame.render_widget(
         Block::new().style(Style::new().bg(config.theme.canvas)),
@@ -33,7 +59,7 @@ pub fn render(frame: &mut Frame, app: &TuiApp) -> Option<u16> {
             .centered(),
             frame.area(),
         );
-        return None;
+        return RenderedFrame::Resize;
     }
     if let Some(area) = layout.list {
         render_sidebar(
@@ -65,6 +91,17 @@ pub fn render(frame: &mut Frame, app: &TuiApp) -> Option<u16> {
             &config.theme,
         );
     }
+    if let Some(error) = app.settings_error() {
+        return RenderedFrame::Interactive {
+            scroll: Some(render_settings_error(
+                frame,
+                frame.area(),
+                error,
+                &config.overlay,
+                &config.theme,
+            )),
+        };
+    }
     if app.overlay_open() {
         render_overlay(
             frame,
@@ -74,7 +111,7 @@ pub fn render(frame: &mut Frame, app: &TuiApp) -> Option<u16> {
             &config.theme,
         );
     }
-    scroll
+    RenderedFrame::Interactive { scroll }
 }
 
 #[cfg(test)]
@@ -122,9 +159,9 @@ mod tests {
         app.update(Action::FocusPrevious);
         let mut terminal = Terminal::new(TestBackend::new(120, 12)).unwrap();
         let mut draw = |app: &mut TuiApp| {
-            let mut offset = None;
+            let mut offset = RenderedFrame::Resize;
             terminal.draw(|frame| offset = render(frame, app)).unwrap();
-            app.set_details_scroll(offset.expect("details visible"));
+            offset.input_context(app).expect("details visible");
             terminal
                 .backend()
                 .buffer()
@@ -155,6 +192,82 @@ mod tests {
             draw(&mut app);
         }
         assert!(draw(&mut app).contains("Verified account"));
+    }
+
+    #[test]
+    fn resize_prompt_never_dispatches_hidden_mode_changes_or_paste() {
+        use crate::tui::{UiEffect, input::action_for_event};
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        let mut app = TuiApp::demo();
+        let mut send = |width, event| {
+            let mut terminal = Terminal::new(TestBackend::new(width, 12)).unwrap();
+            let mut rendered = RenderedFrame::Resize;
+            terminal
+                .draw(|frame| rendered = render(frame, &app))
+                .unwrap();
+            let action = action_for_event(rendered.input_context(&mut app), event);
+            app.update(action.clone());
+            (action, app.take_effect())
+        };
+        let key = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+        for ch in "2xjj".chars() {
+            assert_eq!(send(39, key(KeyCode::Char(ch))), (Action::Noop, None));
+        }
+        assert_eq!(
+            send(39, Event::Paste("hidden".into())),
+            (Action::Noop, None)
+        );
+        for ch in "2xjj".chars() {
+            send(40, key(KeyCode::Char(ch)));
+        }
+        assert_eq!(send(39, key(KeyCode::Enter)), (Action::Noop, None));
+        assert!(matches!(
+            send(40, key(KeyCode::Enter)).1,
+            Some(UiEffect::SetTransportMode(
+                crate::network::chat::IrohPathMode::DirectOnly
+            ))
+        ));
+        assert_eq!(send(39, key(KeyCode::Char('q'))).0, Action::Quit);
+    }
+
+    #[test]
+    fn blocked_settings_stay_read_only_after_dismissal() {
+        use crate::tui::{UiCommand, action::SidebarTab};
+        for add_dialog in [false, true] {
+            let mut app = TuiApp::demo();
+            app.update(Action::SelectSidebarTab(SidebarTab::Relays));
+            app.update(Action::OpenContextMenu);
+            if add_dialog {
+                app.update(Action::Navigate(3));
+                app.update(Action::Activate);
+                app.update(Action::Paste("https://relay.example".into()));
+            } else {
+                app.update(Action::Navigate(2));
+            }
+            app.apply_command(UiCommand::SettingsBlocked("Rollback failed".into()));
+            app.update(Action::CloseOverlay);
+            assert!(!app.overlay_open());
+            app.update(Action::Activate);
+            assert!(app.take_effect().is_none());
+            for width in [40, 120] {
+                let text = render_text(&app, width, 12);
+                for phrase in [
+                    "Active: auto",
+                    "Saved mode unknown",
+                    "Edits blocked",
+                    "Recover and restart",
+                ] {
+                    assert!(text.contains(phrase), "{text}");
+                }
+            }
+            app.update(Action::OpenContextMenu);
+            let text = render_text(&app, 120, 24);
+            assert!(text.contains("Saved mode unknown"), "{text}");
+            assert!(!text.contains("saved auto"));
+            assert!(!text.contains("edits save"));
+            app.update(Action::Activate);
+            assert!(app.take_effect().is_none());
+        }
     }
 
     #[test]

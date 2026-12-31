@@ -6,7 +6,7 @@
 
 use ratatui::{
     Frame,
-    layout::{Constraint, Rect},
+    layout::{Constraint, Layout, Rect},
     style::{Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
@@ -16,9 +16,15 @@ use crate::domain::identity::{AccountId, PeerId};
 use crate::network::chat::IrohPathMode;
 use crate::tui::{
     action::{Panel, SidebarTab},
-    components::{editor::TextEditor, props::OverlayProps},
+    components::{
+        details::render_document,
+        editor::TextEditor,
+        props::OverlayProps,
+        relay_policy::{HOME_RELAYS, mode_notice, notice},
+        state::SettingsError,
+    },
     config::OverlayConfig,
-    model::{ContactId, fit_peer_id},
+    model::{ContactId, TransportMode, fit_peer_id},
     theme::UiTheme,
 };
 
@@ -87,6 +93,27 @@ pub(crate) enum Overlay {
     },
 }
 
+impl Overlay {
+    /// The active tab can change while a command is in flight.
+    pub(crate) fn edits_settings(&self) -> bool {
+        let edits = |action: &MenuAction| {
+            matches!(
+                action,
+                MenuAction::SetTransportMode(_)
+                    | MenuAction::AddRelay
+                    | MenuAction::ToggleRelay(_)
+                    | MenuAction::RemoveRelay(_)
+            )
+        };
+        match self {
+            Self::Context(menu) => menu.actions.iter().any(|(action, _, _)| edits(action)),
+            Self::Confirm { action, .. } => edits(action),
+            Self::AddRelay { .. } => true,
+            Self::Identity { .. } | Self::AddContact { .. } => false,
+        }
+    }
+}
+
 /// Renders the active overlay over the base TUI frame.
 pub fn render_overlay(
     frame: &mut Frame,
@@ -135,12 +162,40 @@ pub fn render_overlay(
     }
 }
 
-/// Disclose local discovery before the user selects direct-only transport.
+pub(crate) fn render_settings_error(
+    frame: &mut Frame,
+    area: Rect,
+    error: &SettingsError,
+    config: &OverlayConfig,
+    theme: &UiTheme,
+) -> u16 {
+    let rect = area.centered(
+        Constraint::Length(config.settings_width),
+        Constraint::Length(config.settings_height),
+    );
+    frame.render_widget(Clear, rect);
+    let block = Block::bordered()
+        .title(" Settings warning ")
+        .title_bottom(" j/k Scroll  Esc Close ")
+        .style(Style::new().fg(theme.text).bg(theme.panel))
+        .border_style(Style::new().fg(theme.amber));
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    render_document(
+        frame,
+        inner,
+        error.message.as_str().into(),
+        error.scroll,
+        theme,
+    )
+}
+
+/// Leave space for the current-mode marker at the compact minimum width.
 pub(crate) fn transport_menu_label(mode: IrohPathMode) -> &'static str {
     match mode {
-        IrohPathMode::Auto => "Transport: auto",
-        IrohPathMode::RelayOnly => "Transport: relay only",
-        IrohPathMode::DirectOnly => mode.display_label(),
+        IrohPathMode::Auto => "Auto",
+        IrohPathMode::RelayOnly => "Relay only",
+        IrohPathMode::DirectOnly => "Direct only",
     }
 }
 
@@ -156,7 +211,7 @@ fn render_context(
     let title = match props.focus {
         Panel::List | Panel::Details => match props.sidebar_tab {
             SidebarTab::Contacts => "Contact actions",
-            SidebarTab::Relays => "Relay actions",
+            SidebarTab::Relays => "Relays",
         },
         Panel::Chat => "Chat actions",
     };
@@ -203,19 +258,53 @@ fn render_context(
             u16::try_from(item.width()).expect("static menu label fits terminal coordinates");
         width.max(columns.saturating_add(2))
     });
-    let rect = modal_rect(
-        area,
-        width,
-        (menu.actions.len() as u16).saturating_add(config.menu_chrome_height),
-    );
-    frame.render_widget(Clear, rect);
-    let block = Block::new()
-        .borders(Borders::ALL)
-        .title(format!(" {title} "))
+    let block = Block::bordered()
         .style(Style::new().fg(theme.text).bg(theme.panel))
         .border_style(Style::new().fg(theme.blue));
-    let inner = block.inner(rect);
-    frame.render_widget(block, rect);
+    let count = u16::try_from(items.len()).expect("bounded menu");
+    let list = if props.sidebar_tab == SidebarTab::Relays && props.focus != Panel::Chat {
+        let (saved, scope) = match props.transport_mode {
+            TransportMode::Saved(mode) => (mode, " Mode and relay edits save "),
+            TransportMode::Temporary { saved, .. } => (saved, " Temporary mode · Relays save "),
+            TransportMode::Blocked(_) => {
+                unreachable!("blocked settings cannot open the relay menu")
+            }
+        };
+        let width = config.settings_width.min(area.width);
+        let text = if matches!(
+            menu.actions[menu.selected].0,
+            MenuAction::SetTransportMode(_)
+        ) {
+            mode_notice(props.transport_mode)
+        } else {
+            HOME_RELAYS.to_owned()
+        };
+        let (notice, rows) = notice(&text, width.saturating_sub(2).max(1));
+        let height = count + rows + 2;
+        let gap = config
+            .vertical_padding
+            .min(area.height.saturating_sub(height));
+        let rect = area.centered(Constraint::Length(width), Constraint::Length(height + gap));
+        let [list, _, help] = Layout::vertical([
+            Constraint::Min(1),
+            Constraint::Length(gap),
+            Constraint::Length(rows),
+        ])
+        .areas(block.inner(rect));
+        let block = block
+            .title(format!(" {title} · saved {} ", saved.as_str()))
+            .title_bottom(Line::styled(scope, theme.green));
+        frame.render_widget(Clear, rect);
+        frame.render_widget(block, rect);
+        frame.render_widget(notice.style(Style::new().fg(theme.amber)), help);
+        list
+    } else {
+        let rect = modal_rect(area, width, count.saturating_add(config.menu_chrome_height));
+        let inner = block.inner(rect);
+        frame.render_widget(Clear, rect);
+        frame.render_widget(block.title(format!(" {title} ")), rect);
+        inner
+    };
     let mut state = ListState::default().with_selected(Some(menu.selected));
     frame.render_stateful_widget(
         List::new(items).highlight_style(
@@ -224,7 +313,7 @@ fn render_context(
                 .fg(theme.text)
                 .add_modifier(Modifier::BOLD),
         ),
-        inner,
+        list,
         &mut state,
     );
 }
@@ -255,8 +344,11 @@ fn render_text_entry(
 ) {
     let draft = editor.text();
     let cursor = editor.cursor();
-    let height = if error.is_some() { 9 } else { 8 };
-    let rect = modal_rect(area, config.confirmation_width.max(56), height);
+    let height = if error.is_some() { 10 } else { 8 };
+    let rect = area.centered(
+        Constraint::Length(config.confirmation_width.max(56)),
+        Constraint::Length(height),
+    );
     frame.render_widget(Clear, rect);
     let block = Block::new()
         .borders(Borders::ALL)
@@ -287,7 +379,9 @@ fn render_text_entry(
     }
 
     frame.render_widget(
-        Paragraph::new(lines).style(Style::new().bg(theme.panel)),
+        Paragraph::new(lines)
+            .style(Style::new().bg(theme.panel))
+            .wrap(Wrap { trim: false }),
         inner,
     );
 }
@@ -472,6 +566,130 @@ mod tests {
     };
 
     #[test]
+    fn relay_menu_discloses_restart_policy_before_selection_even_when_the_list_scrolls() {
+        for (transport_mode, scope, restart) in [
+            (
+                TransportMode::Saved(IrohPathMode::Auto),
+                "Mode and relay edits save",
+                "If saved, this repeats on restart.",
+            ),
+            (
+                TransportMode::Temporary {
+                    active: IrohPathMode::Auto,
+                    saved: IrohPathMode::Auto,
+                },
+                "Temporary mode",
+                "No announcement on normal restart.",
+            ),
+            (
+                TransportMode::Temporary {
+                    active: IrohPathMode::Auto,
+                    saved: IrohPathMode::DirectOnly,
+                },
+                "Temporary mode",
+                "Saved mode repeats this on restart.",
+            ),
+        ] {
+            for (width, height) in [(120, 30), (40, 12), (32, 10)] {
+                let overlay = Overlay::Context(ContextMenu {
+                    actions: vec![
+                        (
+                            MenuAction::SetTransportMode(IrohPathMode::Auto),
+                            "Auto",
+                            false,
+                        ),
+                        (
+                            MenuAction::SetTransportMode(IrohPathMode::RelayOnly),
+                            "Relay only",
+                            true,
+                        ),
+                        (
+                            MenuAction::SetTransportMode(IrohPathMode::DirectOnly),
+                            "Direct only",
+                            true,
+                        ),
+                        (MenuAction::AddRelay, "Add relay", true),
+                        (
+                            MenuAction::ToggleRelay(String::new()),
+                            "Disable relay",
+                            true,
+                        ),
+                        (
+                            MenuAction::RemoveRelay(String::new()),
+                            "Remove relay",
+                            false,
+                        ),
+                    ],
+                    selected: 2,
+                });
+                let text = render_overlay_text(
+                    OverlayProps {
+                        focus: Panel::List,
+                        sidebar_tab: SidebarTab::Relays,
+                        transport_mode,
+                        overlay: Some(&overlay),
+                    },
+                    width,
+                    height,
+                );
+                let words = text
+                    .replace('│', " ")
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                for phrase in [
+                    scope,
+                    "LAN multicast",
+                    "public peer ID, local addresses and UDP port",
+                    "disables chat relays",
+                    "beyond the LAN",
+                    restart,
+                ] {
+                    assert!(words.contains(phrase), "missing {phrase} in {text}");
+                }
+                assert!(text.contains("Direct only "), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn settings_error_scrolls_to_the_last_recovery_instruction() {
+        let mut error = SettingsError {
+            message: format!(
+                "Could not restore settings. {} Restart required.",
+                "Directory sync failed. ".repeat(20)
+            ),
+            scroll: 0,
+        };
+        for (width, height) in [(40, 12), (120, 30)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            for scroll in [0, 100] {
+                error.scroll = scroll;
+                let mut actual = 0;
+                terminal
+                    .draw(|frame| {
+                        actual = render_settings_error(
+                            frame,
+                            frame.area(),
+                            &error,
+                            &UiConfig::default().overlay,
+                            &UiTheme::default(),
+                        );
+                    })
+                    .unwrap();
+                let text = buffer_to_string(terminal.backend().buffer());
+                assert!(text.contains("Esc Close"));
+                if scroll == 0 {
+                    assert!(text.contains("Could not restore settings."));
+                } else {
+                    assert!(actual < scroll);
+                    assert!(text.contains("required."), "{text}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn context_menu_keeps_lan_discovery_and_current_mode_visible() {
         let overlay = Overlay::Context(ContextMenu {
             actions: vec![(
@@ -485,13 +703,14 @@ mod tests {
             OverlayProps {
                 focus: Panel::List,
                 sidebar_tab: SidebarTab::Relays,
+                transport_mode: TransportMode::Saved(IrohPathMode::DirectOnly),
                 overlay: Some(&overlay),
             },
             48,
             16,
         );
         assert!(
-            text.contains("Direct only (LAN discovery) (current mode)"),
+            text.contains("Direct only (current mode)") && text.contains("LAN multicast"),
             "{text}"
         );
     }
@@ -506,6 +725,7 @@ mod tests {
             OverlayProps {
                 focus: Panel::List,
                 sidebar_tab: SidebarTab::Contacts,
+                transport_mode: TransportMode::Saved(IrohPathMode::Auto),
                 overlay: Some(&overlay),
             },
             80,
@@ -529,6 +749,7 @@ mod tests {
                 OverlayProps {
                     focus: Panel::List,
                     sidebar_tab: SidebarTab::Contacts,
+                    transport_mode: TransportMode::Saved(IrohPathMode::Auto),
                     overlay: Some(&overlay),
                 },
                 width,
@@ -563,6 +784,7 @@ mod tests {
             OverlayProps {
                 focus: Panel::List,
                 sidebar_tab: SidebarTab::Contacts,
+                transport_mode: TransportMode::Saved(IrohPathMode::Auto),
                 overlay: Some(&overlay),
             },
             80,
@@ -589,6 +811,7 @@ mod tests {
             OverlayProps {
                 focus: Panel::List,
                 sidebar_tab: SidebarTab::Contacts,
+                transport_mode: TransportMode::Saved(IrohPathMode::Auto),
                 overlay: Some(&cancel_selected),
             },
             80,
@@ -612,6 +835,7 @@ mod tests {
             OverlayProps {
                 focus: Panel::List,
                 sidebar_tab: SidebarTab::Contacts,
+                transport_mode: TransportMode::Saved(IrohPathMode::Auto),
                 overlay: Some(&confirm_selected),
             },
             80,

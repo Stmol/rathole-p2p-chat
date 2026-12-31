@@ -4,25 +4,38 @@
 //! [`Action`]. It never mutates data, opens overlays, sends messages, or checks
 //! transport state; those decisions stay in `TuiApp` and the session bridge.
 
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use super::{
     action::{Action, ChatMode, Panel, SidebarTab},
     components::props::InputContext,
 };
 
+/// A resize prompt has no visible input target, even for bracketed paste.
+/// Every resize event causes a fresh draw before the next event is read.
+pub(super) fn action_for_event(context: Option<InputContext>, event: Event) -> Action {
+    match event {
+        Event::Key(key) if key.kind == KeyEventKind::Press => {
+            if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+                return Action::Quit;
+            }
+            match context {
+                Some(context) => action_for_key(context, key),
+                None if key.code == KeyCode::Char('q') => Action::Quit,
+                None => Action::Noop,
+            }
+        }
+        Event::Paste(text) if context.is_some() => Action::Paste(text),
+        _ => Action::Noop,
+    }
+}
+
 /// Maps one key press to an application action for the current UI context.
 ///
-/// Control-C remains a global quit action. Modal overlays trap navigation, chat
+/// Modal overlays trap navigation, chat
 /// insert mode owns printable characters, and all other keys use the focused
 /// panel's normal command map.
-pub fn action_for_key(context: InputContext, key: KeyEvent) -> Action {
-    if key.kind != KeyEventKind::Press {
-        return Action::Noop;
-    }
-    if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
-        return Action::Quit;
-    }
+fn action_for_key(context: InputContext, key: KeyEvent) -> Action {
     if context.overlay_open {
         if context.overlay_text_entry {
             return overlay_text_action(key);
@@ -308,9 +321,9 @@ mod tests {
         let context = context(Panel::List, ChatMode::Normal, true, false);
         assert_eq!(action_for_key(context, key(KeyCode::Tab)), Action::Noop);
         assert_eq!(
-            action_for_key(
-                context,
-                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)
+            action_for_event(
+                Some(context),
+                Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL))
             ),
             Action::Quit
         );

@@ -16,16 +16,17 @@ use zeroize::Zeroizing;
 
 use crate::{
     cli::{Cli, Command},
-    domain::relay::built_in_relays,
+    domain::relay::{RelayServer, RelaySource},
     logging::{self, LogFields, Logger},
     network::chat::{ChatTransportConfig, IrohPathMode, PATH_MODE_ENV},
     network::identity::{generate_secret, peer_id_from_secret, restore_secret},
     storage::{
-        ContactRepository, ProfileLock, RelayRepository, STORAGE_PROFILE_ENV, StorageProfile,
-        TomlRelayRepository, account, friends::FriendRepository,
+        ContactRepository, ProfileLock, STORAGE_PROFILE_ENV, StorageProfile, account,
+        friends::FriendRepository,
+        settings::{SettingsPaths, SettingsSource},
     },
     tracing_log,
-    tui::{self, RelayView, TuiData},
+    tui::{self, RelayView, TransportMode, TuiData},
 };
 
 use chat_session::{ChatSession, ChatSessionStartup};
@@ -38,13 +39,45 @@ fn write_report(
     output.flush()
 }
 
+fn optional_env(name: &str) -> Result<Option<String>> {
+    match env::var(name) {
+        Ok(value) => Ok(Some(value)),
+        Err(env::VarError::NotPresent) => Ok(None),
+        Err(env::VarError::NotUnicode(_)) => anyhow::bail!("{name} must be Unicode"),
+    }
+}
+
 fn storage_profile() -> Result<StorageProfile> {
-    let value = match env::var(STORAGE_PROFILE_ENV) {
-        Ok(value) => Some(value),
-        Err(env::VarError::NotPresent) => None,
-        Err(env::VarError::NotUnicode(_)) => anyhow::bail!("{STORAGE_PROFILE_ENV} must be Unicode"),
-    };
-    StorageProfile::from_env_value(value.as_deref())
+    StorageProfile::from_env_value(optional_env(STORAGE_PROFILE_ENV)?.as_deref())
+}
+
+fn launch_configuration(
+    profile: StorageProfile,
+    directory: &std::path::Path,
+) -> Result<(SettingsPaths, Option<IrohPathMode>)> {
+    let paths = SettingsPaths::new(profile, directory)?;
+    let temporary = optional_env(PATH_MODE_ENV)?
+        .as_deref()
+        .map(IrohPathMode::parse)
+        .transpose()
+        .map_err(anyhow::Error::msg)?;
+    Ok((paths, temporary))
+}
+
+fn launch_mode(temporary: Option<IrohPathMode>, saved: IrohPathMode) -> TransportMode {
+    match temporary {
+        Some(active) => TransportMode::Temporary { active, saved },
+        None => TransportMode::Saved(saved),
+    }
+}
+
+fn check_launch(mode: IrohPathMode, relays: &[RelayServer]) -> Result<()> {
+    anyhow::ensure!(
+        !mode.uses_relay() || relays.iter().any(|relay| relay.enabled),
+        "{} requires an enabled relay. Enable one in config.toml or launch with {PATH_MODE_ENV}=direct-only (announces your peer ID, local addresses and UDP port on the LAN).",
+        mode.as_str()
+    );
+    Ok(())
 }
 
 fn exclusive_profile() -> Result<(ProfileLock, PathBuf, StorageProfile)> {
@@ -82,16 +115,21 @@ pub async fn run(cli: Cli) -> Result<()> {
         None => {
             print!("Opening local profile…");
             std::io::stdout().flush()?;
-            let (
-                _profile_lock,
-                data_dir,
-                account::Identity {
-                    device,
-                    created,
-                    account_id,
-                    authority,
-                },
-            ) = exclusive_identity()?;
+            let (lock, data_dir, profile) = exclusive_profile()?;
+            let (paths, temporary) = launch_configuration(profile, &data_dir)?;
+            let lock = std::sync::Arc::new(lock);
+            let settings = paths.adopt(lock.clone())?;
+            let transport_mode = launch_mode(temporary, settings.settings().mode());
+            let path_mode = transport_mode.active();
+            let relays = settings.settings().relays();
+            check_launch(path_mode, relays)
+                .with_context(|| format!("cannot start with {:?}", settings.config_path()))?;
+            let account::Identity {
+                device,
+                created,
+                account_id,
+                authority,
+            } = bootstrap_identity(profile, &data_dir)?;
             drop(authority);
             let secret_key = restore_secret(device.as_ref())?;
             drop(device);
@@ -113,8 +151,6 @@ pub async fn run(cli: Cli) -> Result<()> {
                 "contacts_loaded",
                 LogFields::default().contacts(contacts.len()),
             );
-            let relay_repository = TomlRelayRepository::new(data_dir.join("relays.toml"));
-            let relays = load_relays(&relay_repository)?;
             logging::log_event(
                 "application",
                 "relays_loaded",
@@ -129,10 +165,6 @@ pub async fn run(cli: Cli) -> Result<()> {
                             .to_string(),
                     ),
             );
-            let path_mode = env::var(PATH_MODE_ENV)
-                .map(|value| IrohPathMode::parse(&value))
-                .unwrap_or(Ok(IrohPathMode::Auto))
-                .map_err(anyhow::Error::msg)?;
             let transport_config = ChatTransportConfig {
                 path_mode,
                 ..Default::default()
@@ -146,8 +178,8 @@ pub async fn run(cli: Cli) -> Result<()> {
                 peer_id,
                 account_id,
                 contacts.clone(),
-                relay_views(&relays),
-                path_mode,
+                relay_views(relays),
+                transport_mode,
             );
             let (effect_tx, effect_rx) = tokio::sync::mpsc::channel(64);
             let (command_tx, command_rx) = std::sync::mpsc::channel();
@@ -155,9 +187,9 @@ pub async fn run(cli: Cli) -> Result<()> {
                 ChatSessionStartup {
                     secret_key,
                     contacts,
-                    relays,
                     repository,
-                    relay_repository: Box::new(relay_repository),
+                    settings,
+                    temporary_mode: temporary.is_some(),
                     transport: transport_config,
                 },
                 effect_rx,
@@ -181,10 +213,12 @@ pub async fn run(cli: Cli) -> Result<()> {
                     "error"
                 }),
             );
-            tui_result?;
-            shutdown_result
+            match (tui_result, shutdown_result) {
+                (Err(ui), Err(session)) => Err(session.context(format!("TUI failed: {ui:#}"))),
+                (ui, session) => ui.and(session),
+            }
         }
-        Some(Command::Relays) => print_relays(cli_command_path_mode()?),
+        Some(Command::Relays) => print_relays(),
         Some(Command::Invite(command)) => invitations::run(command),
         Some(Command::Devices(command)) => invitations::devices(command),
         Some(Command::Discover(command)) => discovery::run(command).await,
@@ -210,92 +244,46 @@ pub async fn run(cli: Cli) -> Result<()> {
     }
 }
 
-/// Reports the local relay configuration and the configured transport mode.
-///
-/// This is a read-only inspection: unlike startup it never seeds or rewrites the
-/// configuration file, so running it cannot change what the TUI will use. When
-/// nothing is stored yet, the shipped set is reported as the set the next launch
-/// will seed.
-fn print_relays(path_mode: IrohPathMode) -> Result<()> {
-    let data_dir = storage_profile()?.data_dir()?;
-    let repository = TomlRelayRepository::new(data_dir.join("relays.toml"));
-    // A rejected file is reported as an error here exactly as it is at startup,
-    // so the inspection cannot describe a state the application would refuse to run in.
-    let stored = repository.load()?;
-    let (relays, origin) = if stored.is_empty() {
-        (built_in_relays(), "shipped defaults (not yet stored)")
-    } else {
-        (stored, "stored configuration")
+/// Inspection never takes a writer lock, opens credentials or completes adoption.
+fn print_relays() -> Result<()> {
+    let profile = storage_profile()?;
+    let (paths, temporary) = launch_configuration(profile, &profile.data_dir()?)?;
+    let (source, settings) = paths.inspect()?;
+    let origin = match source {
+        SettingsSource::Defaults => "shipped defaults (not yet stored)",
+        SettingsSource::Legacy => "legacy relays.toml (not yet adopted)",
+        SettingsSource::Current => "config.toml",
     };
-
-    println!("Transport mode: {}", path_mode.display_label());
-    println!("Relay configuration: {origin}");
-    println!("Configuration file: {}", repository.path().display());
-    if relays.is_empty() {
-        println!("No relays configured.");
-        return Ok(());
-    }
-    for relay in &relays {
-        let source = match relay.source {
-            crate::domain::relay::RelaySource::BuiltIn => "built-in",
-            crate::domain::relay::RelaySource::User => "user",
-        };
-        let state = if relay.enabled { "enabled" } else { "disabled" };
-        println!("  {state:<8} {source:<8} {}", relay.url);
-    }
-    println!();
-    println!(
-        "This reports configuration only. Per-relay reachability is not observed by this command or by the TUI yet."
-    );
-    Ok(())
-}
-
-/// Resolves the transport mode the next launch would use.
-///
-/// Shared by the command-line inspection so printed configuration matches the
-/// TUI's startup behaviour exactly, including the explicit error for an invalid
-/// environment value.
-fn cli_command_path_mode() -> Result<IrohPathMode> {
-    env::var(PATH_MODE_ENV)
-        .map(|value| IrohPathMode::parse(&value))
-        .unwrap_or(Ok(IrohPathMode::Auto))
-        .map_err(anyhow::Error::msg)
-}
-
-/// Loads the local relay configuration, seeding the shipped set when absent.
-///
-/// A first run, or a configuration file that has never been written, produces the
-/// relays shipped with this binary and persists them immediately so the user can
-/// see, disable, or extend them. A stored configuration is used verbatim, so
-/// disabling every relay survives a restart.
-///
-/// Both a rejected file and a failed write are hard errors. Continuing with a
-/// substituted set would silently contradict the stored configuration — a
-/// corrupt file would revive relays the user switched off — and a failed write
-/// would make this run's relay choices differ from the next run's without saying
-/// so.
-fn load_relays(repository: &TomlRelayRepository) -> Result<Vec<crate::domain::relay::RelayServer>> {
-    let stored = repository.load().with_context(|| {
-        format!(
-            "could not load relay configuration from {}",
-            repository.path().display()
-        )
-    })?;
-    if !stored.is_empty() {
-        return Ok(stored);
-    }
-    let built_in = built_in_relays();
-    repository.replace(&built_in).with_context(|| {
-        format!(
-            "could not store the shipped relay set in {}",
-            repository.path().display()
-        )
-    })?;
-    Ok(built_in)
+    let mode = launch_mode(temporary, settings.mode()).active();
+    write_report(std::io::stdout().lock(), |out| {
+        writeln!(out, "Transport mode: {} ({})", mode.display_label(), mode.as_str())?;
+        if temporary.is_some() {
+            writeln!(out, "Temporary override: {PATH_MODE_ENV}. Mode without override: {}", settings.mode().as_str())?;
+        }
+        writeln!(out, "Relay configuration: {origin}")?;
+        writeln!(out, "Configuration file: {:?}", paths.config_path())?;
+        if settings.relays().is_empty() {
+            writeln!(out, "No relays configured.")?;
+        }
+        for relay in settings.relays() {
+            let source = match relay.source {
+                RelaySource::BuiltIn => "built-in",
+                RelaySource::User => "user",
+            };
+            let state = if relay.enabled { "enabled" } else { "disabled" };
+            writeln!(out, "  {state:<8} {source:<8} {}", relay.url)?;
+        }
+        if let Err(error) = check_launch(mode, settings.relays()) {
+            writeln!(out, "Cannot start: {error}")?;
+        }
+        writeln!(out, "Configuration only. This command does not check reachability.")?;
+        writeln!(out, "Enabled rows are home relay candidates for this device. It may still contact a disabled relay to reach a peer using it as their home relay.")?;
+        writeln!(out, "Direct-only disables chat relaying but does not guarantee LAN isolation.")
+    }).context("could not write relay configuration report")
 }
 
 /// Converts relay configuration into the rows displayed by the TUI.
-fn relay_views(relays: &[crate::domain::relay::RelayServer]) -> Vec<RelayView> {
+fn relay_views(relays: &[RelayServer]) -> Vec<RelayView> {
     relays
         .iter()
         .enumerate()
