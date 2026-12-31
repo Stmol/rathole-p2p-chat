@@ -2,7 +2,16 @@
 
 ## [Unreleased]
 
-Reliability and transport-selection work for the alpha line.
+## [0.1.0-alpha.2] - 2026-12-31
+
+Rathole now reconnects automatically when a peer returns. You can also reconnect manually, switch transport modes and manage relays from the TUI.
+
+### Before testing
+
+- Extract the archive for your platform and run `rathole` in a terminal. The macOS build is universal and is not notarized.
+- Chat remains online-only and in memory. An `Unconfirmed` message may have arrived. Check with the recipient before sending it again.
+- Direct-only mode advertises your public peer ID, local addresses and UDP port on the local network. Use Auto for relay fallback.
+- If you tested a development build with a version 1 `relays.toml`, move that file aside before starting. Rathole creates a new file with the default relays. Re-add custom relays in the Relays tab.
 
 ### Added
 
@@ -10,7 +19,7 @@ Reliability and transport-selection work for the alpha line.
 - A bounded wait for relay readiness before a session's first dial. Iroh's `bind` returns before a relay has been selected, so the previous implementation dialed into a window where no relay path existed.
 - Explicit `Reconnect` action in the contact context menu, which attempts immediately and clears the accumulated backoff.
 - Recovery diagnostics in the contact details panel: attempt count, time to the next attempt, and the last dial error.
-- Runtime transport selection from the Relays tab, with three honest modes: `auto`, `relay-only`, and `direct-only`. Changing the mode rebuilds the endpoint with the same peer ID and re-establishes contact sessions.
+- The Relays tab lets you switch between `auto`, `relay-only` and `direct-only`. Changing the mode rebuilds the endpoint with the same peer ID and re-establishes contact sessions.
 - Local relay configuration: the shipped relay set, per-relay enable flags, and user-added relays are stored in `relays.toml` and applied as the endpoint's relay map.
 - `RATHOLE_IROH_PATH_MODE` accepts `direct-only` in addition to `auto` and `relay-only`. Existing values keep their meaning.
 - `just run-direct` (alias `rd`) for a direct-only diagnostic run.
@@ -22,7 +31,6 @@ Reliability and transport-selection work for the alpha line.
 - Direct-only now announces the public peer ID, local addresses and port via mDNS to the multicast LAN. The menu discloses discovery before selection. Auto and relay-only do not enable these announcements.
 - A session follows the transport's own selection. When Iroh moves the selected path to a retained candidate, that connection becomes the session's primary without a new handshake, without leaving `Connected`, and without resetting the session duration. Closing the primary promotes a live candidate instead of reporting a disconnection.
 - Recovery starts if the session has neither a selected path nor incoming QUIC frame progress on the primary for more than fifteen seconds.
-- An explicit user reconnect now retires a live primary and attempts immediately. Previously the request was ignored while any primary existed.
 - Home-relay health is observed and logged. One task per transport folds Iroh's relay status into an app-owned value and records one `relay_health_changed` event per transition, so a relay flap no longer appears only in the trace file. A stalled-path record reports whether the relay was unhealthy during that connection.
 - A delivery with outgoing traffic and no received bytes on one selected path for ten seconds triggers recovery. Received data and changes of path reset the observation window.
 - A message that was admitted but has not started its exchange waits for the next connection while the session is reconnecting, instead of failing as soon as the primary is momentarily absent.
@@ -36,7 +44,7 @@ Reliability and transport-selection work for the alpha line.
 - A delivery whose outcome is unknown — `TimedOut`, `Transport(_)`, or `PathStalled` — retires the connection it used, so the next message is not written into a connection whose state is unknown. Deterministic failures, such as a protocol rejection or a validation error, never retire a connection.
 - The relay details panel reports configuration and the active transport mode. It no longer shows an unverified per-relay connection status.
 - Failing dials and lost connections are no longer terminal for a contact session.
-- `relays.toml` is at document version 2 and requires every field explicitly. Relay configuration is an internal surface with no compatibility promise, so a document whose version or shape does not match is rejected with the file path and the reason instead of being migrated, repaired, or completed with defaults. **A `relays.toml` written by an earlier build is rejected; delete it and the shipped set is stored again on the next start.**
+- `relays.toml` uses document version 2 and requires every field. If the file is incompatible, startup reports its path and the reason.
 - A relay change that would leave a relay-using mode with no enabled relay is refused, naming the mode, instead of silently substituting another relay set.
 - The chat transport documentation no longer claims that a relay-backed connection is immediately usable for delivery. A relay path is ready for message admission, but a selected relay path is not evidence that the relay is currently forwarding data; an impaired relay path surfaces as a delivery timeout because a message with an unknown outcome is never re-sent.
 - The direct-path candidate is retained for the full minute while the primary is not direct, and for a ten-second grace window while the primary reports a direct path, because such a snapshot may belong to a connection Iroh is abandoning. A candidate younger than the grace window is no longer released as redundant.
@@ -49,7 +57,6 @@ Reliability and transport-selection work for the alpha line.
 ### Fixed
 
 - The TUI now attempts to restore the screen, cursor, paste mode and raw mode even when startup fails or a panic unwinds. Cleanup errors no longer prevent later restoration steps.
-
 - Two clients that both failed their single startup dial could remain permanently disconnected, because neither side ever dialed again and recovery depended entirely on the remote peer.
 - Simultaneous dials no longer cause both clients to close each other's primary after ten seconds. One side waits for the other to select the surviving connection. A close during delivery preserves a live alternative for the next text. The interrupted text is never replayed.
 - A restarted peer can replace a stale connection even while it still reports a route. Outbound dials wait for QUIC handshake confirmation within the existing time limit. A working connection can survive a temporary lack of route selection after the peer changes UDP ports.

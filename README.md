@@ -28,9 +28,7 @@ Relay configuration is public. Use an HTTP(S) or WebSocket URL with a host and a
 
 ## Alpha release for testers
 
-Download the alpha release archive from [GitHub Releases](https://github.com/Stmol/ratrole-p2p-chat/releases).
-
-For `v0.1.0-alpha.1`, choose the archive for your platform:
+Download [Rathole v0.1.0-alpha.2](https://github.com/Stmol/rathole-p2p-chat/releases/tag/v0.1.0-alpha.2) and choose the archive for your platform:
 
 - `universal-apple-darwin` for Intel and Apple Silicon Macs.
 - `x86_64-unknown-linux-gnu` for 64-bit Linux.

@@ -1,6 +1,6 @@
 [package]
 name = "rathole"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 edition = "2024"
 rust-version = "1.91"
 description = "A decentralised, multi-client communication foundation"
