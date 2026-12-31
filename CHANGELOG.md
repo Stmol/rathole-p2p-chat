@@ -14,9 +14,11 @@
 
 ### Changed
 
+- **Profile compatibility.** Chat startup upgrades `config.toml` to v2 with [separate Nostr preferences](docs/development.md#nostr-preferences). Existing databases upgrade to SQLite schema v3 for discovery evidence and per-relay publication decisions. Earlier readers cannot open the upgraded files. Publication stays off until explicitly approved. The multi-relay service has no TUI controls yet. CLI discovery still uses only the specified relay and never schedules retries.
+
 - Each verified contact now has one conversation, draft and unread count across approved devices. Each manual send targets one connected device. A missing approval is shown separately from uncertain delivery. Use **Next device** to inspect, reconnect or remove one device, or **Remove contact** to revoke all its devices.
 
-- Existing SQLite profiles upgrade once to schema v2. Each friend keeps a stable local identity across device changes. Current permissions and removals carry over, and independent devices stay separate. Clients that only support schema v1 cannot reopen the upgraded database.
+- Each friend keeps a stable local identity across device changes. Current permissions and removals carry over, and independent devices stay separate.
 
 - **One-way profile upgrade.** The first operation that opens your identity verifies and moves public account data, signed device lists and local contact permissions into `rathole.db`. Original public files remain in `legacy-backup/`. Older clients cannot open the migrated account. See [profile recovery](docs/development.md#profile-migration-and-recovery) before upgrading.
 - The Relays tab now saves transport mode and relay choices together in each profile's `config.toml`. Saving Direct only repeats LAN multicast announcements of your public peer ID, local addresses and UDP port on subsequent launches. With `RATHOLE_IROH_PATH_MODE` set, mode changes last only until exit. Relay edits still persist.

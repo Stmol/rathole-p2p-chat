@@ -152,7 +152,7 @@ fn each_role_preserves_history_and_distinct_grants() {
 fn failed_rewrite_and_ambiguous_commit_reconcile_the_actual_database() {
     for (phase, message) in [
         ("rewrite", "verified intact SQLite v1"),
-        ("committed", "verified complete SQLite v2"),
+        ("committed", "verified complete SQLite v3"),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let profile = ProfileLock::acquire(dir.path()).unwrap();
@@ -167,6 +167,92 @@ fn failed_rewrite_and_ambiguous_commit_reconcile_the_actual_database() {
         assert_eq!(projection(&path).unwrap(), source);
         assert_eq!(required(&path).unwrap(), phase == "rewrite");
     }
+}
+
+fn v2_fixture(path: &Path) -> Snapshot {
+    let db = schema::connect(path, schema::Access::Create).unwrap();
+    schema::install_v2(&db, &owner()).unwrap();
+    let peer = peer_id_from_secret(&generate_secret());
+    let signed = test_roster(
+        &Keys::generate(),
+        &[&generate_secret(), &generate_secret()],
+        &[],
+        100,
+    )
+    .into_verified(Timestamp::from_secs(100))
+    .unwrap();
+    db.execute(
+        "INSERT INTO approvals(account,event) VALUES(?1,?2)",
+        params![signed.account().npub(), signed.json()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO contacts(id,alias,account) VALUES(7,'Local',NULL),(20,'Team',?1)",
+        [signed.account().npub()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO grants(peer,id,contact) VALUES(?1,31,7),(?2,41,20)",
+        params![peer.as_str(), signed.primary().as_str()],
+    )
+    .unwrap();
+    db.execute("INSERT INTO counters(id,contact,grant) VALUES(1,27,90)", [])
+        .unwrap();
+    snapshot::read_v2(&db).unwrap()
+}
+
+#[test]
+fn v2_upgrade_preserves_aliases_counters_and_partial_grants_without_consent() {
+    for phase in [None, Some("rewrite"), Some("committed")] {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = ProfileLock::acquire(dir.path()).unwrap();
+        let guard = IdentityLock::acquire(dir.path()).unwrap();
+        let path = dir.path().join("store.db");
+        let original = v2_fixture(&path);
+        assert_eq!(original.discovery, Default::default());
+        FAILURE.set(phase);
+        let attempt = || {
+            adopted(&path, &profile, &guard, |local| {
+                assert_eq!(local, &original.local);
+                Ok(())
+            })
+        };
+        let result = attempt();
+        match phase {
+            None => drop(result.unwrap()),
+            Some("rewrite") => {
+                assert!(
+                    format!("{:#}", result.err().unwrap()).contains("verified intact SQLite v2")
+                );
+                assert_eq!(
+                    snapshot::read_v2(&connect(&path).unwrap()).unwrap(),
+                    original
+                );
+                drop(attempt().unwrap());
+            }
+            Some(_) => assert!(
+                format!("{:#}", result.err().unwrap()).contains("verified complete SQLite v3")
+            ),
+        }
+        assert_eq!(Repository::open(&path).unwrap().load().unwrap(), original);
+    }
+}
+
+#[test]
+fn v2_alias_change_in_credential_window_blocks_upgrade() {
+    let dir = tempfile::tempdir().unwrap();
+    let profile = ProfileLock::acquire(dir.path()).unwrap();
+    let guard = IdentityLock::acquire(dir.path()).unwrap();
+    let path = dir.path().join("store.db");
+    let original = v2_fixture(&path);
+    let result = adopted(&path, &profile, &guard, |_| {
+        connect(&path)?.execute("UPDATE contacts SET alias='Renamed' WHERE id=7", [])?;
+        Ok(())
+    });
+    assert!(format!("{:#}", result.err().unwrap()).contains("decisions changed before upgrade"));
+    let retained = snapshot::read_v2(&connect(&path).unwrap()).unwrap();
+    assert_ne!(retained, original);
+    assert_eq!(retained.projection(), original.projection());
 }
 
 #[test]

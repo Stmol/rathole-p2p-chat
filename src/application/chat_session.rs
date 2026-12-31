@@ -1854,7 +1854,7 @@ mod tests {
         let principal = snapshot.owner(&primary).unwrap();
         let other = snapshot.owner(&secondary).unwrap();
         let mut contacts = Contacts::from_snapshot(&snapshot);
-        let mut book = ContactBook::new(lock.into(), snapshot);
+        let mut book = ContactBook::new(StorageProfile::DevFile, lock.into(), snapshot);
         let pair = connect_pair(alice, bob.clone(), principal).await;
         let transport = &pair.alice.transport;
         transport.replace_contacts(contacts.peers()).await.unwrap();
@@ -1946,7 +1946,7 @@ mod tests {
         let mut startup = startup_for_test(
             secret,
             Contacts::from_snapshot(&snapshot),
-            ContactBook::new(lock.into(), snapshot),
+            ContactBook::new(StorageProfile::DevFile, lock.into(), snapshot),
         );
         startup.transport.dial_timeout = Duration::from_secs(5);
         let (effects, rx) = mpsc::channel(8);

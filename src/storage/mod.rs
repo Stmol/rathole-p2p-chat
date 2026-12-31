@@ -81,6 +81,10 @@ pub(crate) struct ProfileLock {
 }
 
 impl ProfileLock {
+    pub(crate) fn settings(&self, profile: StorageProfile) -> Result<settings::SettingsPaths> {
+        settings::SettingsPaths::new(profile, &self.directory)
+    }
+
     pub(crate) fn acquire(directory: &Path) -> Result<Self> {
         let file = open_lock(directory, "profile.lock")?;
         file.try_lock().with_context(|| {

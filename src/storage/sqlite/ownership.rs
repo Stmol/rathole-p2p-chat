@@ -189,6 +189,10 @@ fn set_alias(db: &Connection, id: ContactId, alias: Option<&str>) -> Result<()> 
 
 fn retire_independent(db: &Connection, contact: ContactId) -> Result<()> {
     db.execute(
+        "DELETE FROM discovery_bindings WHERE contact=?1 AND NOT EXISTS (SELECT 1 FROM grants WHERE contact=?1)",
+        [contact.get()],
+    )?;
+    db.execute(
         "DELETE FROM contacts WHERE id=?1 AND account IS NULL",
         [contact.get()],
     )?;
@@ -199,6 +203,7 @@ fn conversion_match<'a>(
     snapshot: &Snapshot,
     event: &'a VerifiedInvitation,
 ) -> Result<(&'a PeerId, Grant)> {
+    snapshot.discovery.evidence.check_roster(event)?;
     ensure!(
         !matches!(snapshot.local.role, super::Role::Pending(_)),
         "pending identity cannot convert contacts"

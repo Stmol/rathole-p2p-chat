@@ -4,7 +4,7 @@
 //! [`chat`] owns the authenticated, framed chat transport and its lifecycle.
 
 pub mod chat;
-pub(crate) mod discovery;
+pub mod discovery;
 pub mod identity;
 pub(crate) mod nip05;
 

@@ -8,9 +8,9 @@
 use std::{
     collections::HashMap,
     net::{IpAddr, SocketAddr},
-    time::Duration,
 };
 
+use super::discovery::DEADLINE;
 use anyhow::{Context, Result, ensure};
 use nostr::key::PublicKey;
 use rustls::RootCertStore;
@@ -19,15 +19,13 @@ use serde::{
     de::{Error, MapAccess, Visitor},
 };
 use tokio::{net::lookup_host, time::timeout};
-use url::Host;
 
 use crate::domain::identity::AccountId;
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
-const DEADLINE: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Identifier(String);
@@ -37,6 +35,12 @@ impl Identifier {
         let (local, domain) = text
             .split_once('@')
             .context("NIP-05 requires name@domain")?;
+        // A 32-byte NIP-19 nsec has the same encoded length as an npub.
+        // Preserve shorter CLI local names which merely share the prefix.
+        ensure!(
+            local.len() < AccountId::NPUB_LEN || !crate::domain::profile::has_secret_prefix(local),
+            "expected a public identifier"
+        );
         ensure!(
             local.len() <= 64
                 && local.split('.').all(|part| !part.is_empty()
@@ -46,21 +50,7 @@ impl Identifier {
             "invalid NIP-05 local name"
         );
         ensure!(
-            domain.len() <= 253
-                && domain.contains('.')
-                && domain
-                    .split('.')
-                    .all(|label| (1..=63).contains(&label.len())
-                        && !label.starts_with('-')
-                        && !label.ends_with('-')
-                        && label.bytes().all(|byte| byte.is_ascii_lowercase()
-                            || byte.is_ascii_digit()
-                            || byte == b'-'))
-                && matches!(Host::parse(domain), Ok(Host::Domain(parsed)) if parsed == domain)
-                && ![".localhost", ".local", ".onion", ".home.arpa"]
-                    .iter()
-                    .any(|suffix| domain.ends_with(suffix))
-                && domain != "home.arpa",
+            crate::domain::nostr::is_public_domain(domain),
             "invalid NIP-05 public domain"
         );
         Ok(Self(text.to_owned()))
@@ -79,11 +69,12 @@ impl Identifier {
     pub(crate) async fn resolve(&self) -> Result<AccountId> {
         timeout(DEADLINE, async {
             let (_, domain) = self.parts();
-            let absolute = format!("{domain}.");
-            let answers = lookup_host((absolute.as_str(), 443))
-                .await
-                .context("NIP-05 DNS lookup failed")?;
-            self.fetch(Destination::public(answers)?).await
+            self.fetch(
+                Destination::resolve(domain, 443)
+                    .await
+                    .context("NIP-05 DNS lookup failed")?,
+            )
+            .await
         })
         .await
         .context("NIP-05 lookup timed out")?
@@ -124,19 +115,24 @@ impl Identifier {
     }
 }
 
-struct Destination {
-    addresses: Vec<SocketAddr>,
-    roots: RootCertStore,
+pub(super) struct Destination {
+    pub(super) addresses: Vec<SocketAddr>,
+    pub(super) roots: RootCertStore,
 }
 
 impl Destination {
+    pub(super) async fn resolve(domain: &str, port: u16) -> Result<Self> {
+        let absolute = format!("{domain}.");
+        Self::public(lookup_host((absolute.as_str(), port)).await?)
+    }
+
     fn public(answers: impl Iterator<Item = SocketAddr>) -> Result<Self> {
         let addresses = answers.collect::<Vec<_>>();
-        ensure!(!addresses.is_empty(), "NIP-05 DNS returned no addresses");
+        ensure!(!addresses.is_empty(), "DNS returned no addresses");
         for address in &addresses {
             ensure!(
                 public_ip(address.ip()),
-                "NIP-05 DNS returned non-public address {}",
+                "DNS returned non-public address {}",
                 address.ip()
             );
         }

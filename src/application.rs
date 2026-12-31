@@ -7,7 +7,7 @@
 
 mod chat_session;
 pub mod contacts;
-mod discovery;
+pub mod discovery;
 mod invitations;
 
 use std::{env, io::Write, path::PathBuf};
@@ -135,10 +135,13 @@ pub async fn run(cli: Cli) -> Result<()> {
                 LogFields::default().detail("created", created.to_string()),
             );
             println!();
-            let snapshot = database.load()?;
+            // A stopped profile can be edited outside the application's settings
+            // service. Disable removed targets before the next live edit.
+            let policy = settings.settings().nostr();
+            let snapshot = database.restrict_publication(policy, policy)?;
             drop(database);
             let contacts = chat_session::contacts::Contacts::from_snapshot(&snapshot);
-            let repository = contacts::ContactBook::new(lock, snapshot);
+            let repository = contacts::ContactBook::new(profile, lock, snapshot);
             logging::log_event(
                 "application",
                 "contacts_loaded",
@@ -245,7 +248,7 @@ fn print_relays() -> Result<()> {
     let origin = match source {
         SettingsSource::Defaults => "shipped defaults (not yet stored)",
         SettingsSource::Legacy => "legacy relays.toml (not yet adopted)",
-        SettingsSource::Current => "config.toml",
+        SettingsSource::VersionOne | SettingsSource::Current => "config.toml",
     };
     let mode = launch_mode(temporary, settings.mode()).active();
     write_report(std::io::stdout().lock(), |out| {

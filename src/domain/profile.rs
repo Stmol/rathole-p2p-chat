@@ -1,0 +1,151 @@
+//! Strict public subset of NIP-19. Parsing does no I/O and authorises no
+//! lookup. A hint is never a substitute for an authenticated account.
+
+use anyhow::{Result, anyhow, ensure};
+use nostr::{
+    nips::nip19::{FromBech32, Nip19Profile, ToBech32},
+    types::url::RelayUrl,
+};
+
+use super::{
+    identity::AccountId,
+    nostr::{MAX_RELAYS, RelayHint},
+};
+
+const MAX_PROFILE_BYTES: usize = 4096;
+
+/// Check before displaying search input or passing it to a name resolver.
+pub fn has_secret_prefix(text: &str) -> bool {
+    ["nsec1", "ncryptsec1"].iter().any(|prefix| {
+        text.get(..prefix.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+    })
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PublicProfile {
+    account: AccountId,
+    hints: Vec<RelayHint>,
+}
+
+impl PublicProfile {
+    pub fn parse(text: &str) -> Result<Self> {
+        ensure!(
+            text.len() <= MAX_PROFILE_BYTES,
+            "public profile exceeds {MAX_PROFILE_BYTES} bytes"
+        );
+        if text.starts_with("npub1") {
+            return Ok(Self {
+                account: AccountId::parse_npub(text)?,
+                hints: vec![],
+            });
+        }
+        ensure!(
+            text.starts_with("nprofile1"),
+            "expected a public npub or nprofile"
+        );
+        let profile = Nip19Profile::from_bech32(text).map_err(|_| anyhow!("invalid nprofile"))?;
+        // The codec skips duplicate keys, unknown TLVs and malformed URLs
+        // and can replace invalid UTF-8. Require exact canonical bytes before
+        // trusting even one field, including the key.
+        ensure!(
+            profile.to_bech32().is_ok_and(|encoded| encoded == text),
+            "noncanonical nprofile"
+        );
+        ensure!(
+            profile.relays.len() <= MAX_RELAYS,
+            "too many nprofile hints"
+        );
+        let hints = profile
+            .relays
+            .iter()
+            .map(|url| RelayHint::parse(url.as_str()))
+            .collect::<Result<Vec<_>>>()?;
+        Self::selected(AccountId::from_public_key(profile.public_key)?, &hints)
+    }
+
+    pub fn account(&self) -> AccountId {
+        self.account
+    }
+    pub fn hints(&self) -> &[RelayHint] {
+        &self.hints
+    }
+
+    pub(crate) fn selected(account: AccountId, hints: &[RelayHint]) -> Result<Self> {
+        ensure!(hints.len() <= MAX_RELAYS, "too many nprofile hints");
+        for (index, hint) in hints.iter().enumerate() {
+            ensure!(
+                !hints[..index].contains(hint),
+                "duplicate nprofile hint at index {index}"
+            );
+        }
+        Ok(Self {
+            account,
+            hints: hints.to_vec(),
+        })
+    }
+
+    pub(crate) fn encode(&self) -> Result<String> {
+        if self.hints.is_empty() {
+            return Ok(self.account.npub());
+        }
+        let relays = self
+            .hints
+            .iter()
+            .map(|hint| {
+                RelayUrl::parse(hint.relay().as_str())
+                    .map_err(|_| anyhow!("unsupported NIP-19 relay"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let encoded = Nip19Profile::new(self.account.public_key(), relays)
+            .to_bech32()
+            .map_err(|_| anyhow!("cannot encode selected nprofile"))?;
+        ensure!(
+            Self::parse(&encoded)? == *self,
+            "encoded nprofile differs from preview"
+        );
+        Ok(encoded)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn official_nip19_vector_preserves_account_and_order() {
+        // https://github.com/nostr-protocol/nips/blob/master/19.md#examples
+        let profile = PublicProfile::parse("nprofile1qqsrhuxx8l9ex335q7he0f09aej04zpazpl0ne2cgukyawd24mayt8gpp4mhxue69uhhytnc9e3k7mgpz4mhxue69uhkg6nzv9ejuumpv34kytnrdaksjlyr9p").unwrap();
+        assert_eq!(
+            profile.account().hex(),
+            "3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d"
+        );
+        assert_eq!(
+            profile
+                .hints()
+                .iter()
+                .map(|hint| hint.relay().as_str())
+                .collect::<Vec<_>>(),
+            ["wss://r.x.com/", "wss://djbas.sadkb.com/"]
+        );
+    }
+
+    #[test]
+    fn rejects_lossy_tlv_decoding_and_never_echoes_input() {
+        // Official public key followed by duplicate key, unknown field,
+        // invalid UTF-8, empty relay and truncated value, with valid checksums.
+        for input in [
+            "nprofile1qqsrhuxx8l9ex335q7he0f09aej04zpazpl0ne2cgukyawd24mayt8gqyqalp33lewf5vdq847t6te0wvnags0gs0mu72kz8938tn24wlfze68e3ux3",
+            "nprofile1qqsrhuxx8l9ex335q7he0f09aej04zpazpl0ne2cgukyawd24mayt8trqqxrva70",
+            "nprofile1qqsrhuxx8l9ex335q7he0f09aej04zpazpl0ne2cgukyawd24mayt8gpq8lsfplutk",
+            "nprofile1qqsrhuxx8l9ex335q7he0f09aej04zpazpl0ne2cgukyawd24mayt8gpqqcndacp",
+            "nprofile1qqsrhuxx8l9ex335q7he0f09aej04zpazpl0ne2cgukyawd24mayt8gpq5qqj9sqar",
+            "nsec1SECRET",
+            "ncryptsec1SECRET",
+            &"x".repeat(MAX_PROFILE_BYTES + 1),
+        ] {
+            let error = PublicProfile::parse(input).unwrap_err();
+            assert!(!format!("{error:#?}").contains(input));
+        }
+    }
+}

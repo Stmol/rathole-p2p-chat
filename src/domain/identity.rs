@@ -62,6 +62,10 @@ impl AccountId {
             .to_bech32()
             .expect("a validated 32-byte public key fits NIP-19")
     }
+
+    pub(super) fn public_key(self) -> nostr::key::PublicKey {
+        self.0
+    }
 }
 
 #[cfg(test)]

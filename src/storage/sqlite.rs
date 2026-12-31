@@ -1,4 +1,4 @@
-//! Public storage for adopted profiles, independent of discovery and credentials.
+//! Public storage for adopted profiles, independent of credentials and transport.
 //!
 //! Supply an existing private directory (Unix mode 0700) and a new filename
 //! to [Repository::create]. Creation commits schema, version and public identity
@@ -13,6 +13,8 @@
 //! committed decisions before taking action. Never retry automatically.
 
 mod decisions;
+pub mod discovery;
+pub(crate) mod evidence;
 mod ownership;
 pub(super) mod schema;
 mod snapshot;
@@ -102,6 +104,9 @@ pub struct Approval {
 }
 
 impl Approval {
+    pub(crate) fn verified(&self) -> &VerifiedInvitation {
+        &self.event
+    }
     /// Signed primary, even when its local grant was removed.
     pub(crate) fn primary(&self) -> &PeerId {
         self.event.primary()
@@ -143,6 +148,7 @@ pub struct Snapshot {
     identities: BTreeMap<ContactId, LocalContact>,
     permissions: BTreeMap<PeerId, Grant>,
     counters: (i64, i64),
+    pub(crate) discovery: discovery::State,
 }
 
 impl Snapshot {

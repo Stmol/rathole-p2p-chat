@@ -142,13 +142,16 @@ use mode `0600`.
    `profile-migration.json` as a completion record. Keep it and the marker
    with the database. Relay settings and `config.initialized` stay separate.
 
-**Existing SQLite profiles** upgrade once to schema v2. Fresh profiles
-start at v2. The `sqlite-v1` marker still records the original switch to
+**Existing SQLite profiles** upgrade to schema v3. Fresh profiles
+start at v3. The `sqlite-v1` marker still records the original switch to
 SQLite and stays unchanged. Rathole finishes any interrupted adoption
-before upgrading the installed database. Under both locks it verifies
-the v1 decisions and credentials, assigns local contact and grant IDs in
-one transaction and reopens the database to check the result. Independent
-devices stay independent, including those in an old signed roster.
+before upgrading the installed database. Under both locks it verifies the
+old schema, decisions and credentials. It assigns local contact and grant
+IDs for v1 or preserves every existing v2 ID, counter and alias. The same
+transaction creates empty discovery tables with no bindings or consent.
+Rathole reopens the database and compares the complete result before use.
+Independent devices stay independent, including those in an old signed
+roster. The settings file upgrades independently.
 
 **After interruption**, stop other instances and restart the same current
 client with the same profile. For pending devices, repeat the original
@@ -157,11 +160,11 @@ verification. If Rathole reports changed sources, conflicting artifacts or
 an incomplete database, leave the files in place. Never promote staging
 files manually, delete journals or clear markers to force a new import.
 
-If an upgrade error reports an intact v1 database, restarting retries
-the upgrade. If the error reports a verified complete v2 database after
+If an upgrade error reports an intact v1 or v2 database, restarting retries
+the upgrade. If the error reports a verified complete v3 database after
 an uncertain commit, restarting continues with that database. If neither
 state can be verified, keep the profile offline and follow the recovery
-instructions below. A v1 client cannot open v2.
+instructions below. Older clients cannot open v3.
 
 **After adoption**, a missing database, inconsistent evidence or lost
 credentials stops startup. With all clients stopped, restore only a verified
@@ -170,7 +173,8 @@ current, transactionally consistent database snapshot and its matching
 Check the account and `rathole devices list` before resuming chat. If
 current state cannot be established, keep the profile offline. The
 one-time legacy backup omits subsequent withdrawals and removals. An
-older snapshot can silently reinstate access. Never copy `device.key` or
+older snapshot can silently reinstate access or publication consent.
+Never copy `device.key` or
 an entire profile, or run an older binary against a migrated profile.
 
 ## Chat settings and recovery
@@ -190,9 +194,13 @@ Use a real settings directory and regular files for the configuration,
 legacy settings and marker. Symbolic links are rejected at these paths,
 as are hard-linked files on Unix.
 
-On first chat startup, the profile owner imports a complete v2 relay
-file if present, otherwise seeds the shipped set. A present v1 settings
-file always takes precedence. Startup verifies the saved document before
+On first chat startup, the profile owner imports a complete legacy
+`relays.toml` v2 if present, otherwise seeds the shipped set. A present
+`config.toml` always takes precedence. Inspection previews a strict v1
+configuration with the initial Nostr preferences in memory. Under the
+profile lock, adoption atomically upgrades v1 to v2, preserving the saved
+Iroh policy and any existing marker. Restart resumes from the visible
+version. Older clients cannot read v2. Startup verifies the saved document before
 recording adoption with ASCII `1` and no newline. An interrupted launch
 can finish this step on restart. Inspection with `rathole relays` writes
 nothing. Edit settings only while stopped. Live saves rewrite the whole
@@ -207,6 +215,46 @@ marker and matching settings together. Never remove the marker to force
 re-import. Losing both files can make a profile look unused. The client
 leaves legacy relay bytes untouched. Older clients may read stale relay
 choices and cannot safely use a migrated profile.
+
+### Nostr preferences
+
+Version 2 requires a separate `network.nostr` table with a byte-sized
+`built_in_version` and up to eight unique root URLs, including disabled
+rows. An empty array disables configured discovery. The following example
+uses a single local test relay.
+
+```toml
+[network.nostr]
+built_in_version = 1
+relays = [
+  { url = "ws://127.0.0.1:7777", source = "user", search = true, publish = false }
+]
+```
+
+Each row requires a source (`built_in` or `user`) and two independent
+booleans. A search discloses the requested public key to the selected
+operators. Setting `publish` makes a relay eligible for separate owner
+approval. Neither flag approves sharing its URL. Only WSS or literal
+loopback WS is allowed. Omit credentials, paths, query and fragment.
+Explicitly configured private destinations are allowed. Existing v2 lists
+are never supplemented with shipped defaults. Iroh edits preserve them.
+
+Initial search uses `wss://relay.primal.net/`, `wss://relay.snort.social/`
+and `wss://relay.nostr.net/`. Each completed one public-example query
+without a roster. Only Primal previously acknowledged publication and
+returned actual signed rosters on two Macs. It is the only initial
+publication candidate. Publication starts off. These observations do
+not predict availability. Startup does no probing.
+
+The application accepts a canonical bare npub or a lowercase NIP-19
+nprofile up to 4096 bytes within the codec's Bech32 limit. The supported
+profile has one leading public key and up to eight distinct ASCII WSS
+root hints. Fields must round-trip exactly through the codec. Unknown,
+malformed, private or routed fields reject the profile. Parsing makes no
+network requests. Additional hints need request-specific approval and
+public DNS checks. Sharing defaults to the bare npub. Preparing an
+optional profile checks DNS for the explicitly selected hints only.
+Approval must match the previewed account and ordered selection.
 
 ## Offline invitations
 
@@ -245,11 +293,77 @@ account signature covers the roster. Renewal within the same second
 returns the stored event. A roster mutation waits one second if needed to
 advance the revision. Clock rollback fails visibly.
 
+## Profile-backed discovery
+
+The application previews configured search destinations and any additional
+approved hints before dispatch. Previewing a hint performs no DNS lookup.
+Only public WSS root names qualify. The connector checks every DNS answer,
+connects to a checked address and keeps the original TLS hostname. Each
+selected operator learns the queried public key. An address search also
+discloses the local name to its domain over HTTPS.
+
+The detached search holds no database transaction. Concurrent roster
+subscriptions and optional kind 0 subscriptions share one ten-second
+deadline with HTTPS and DNS. Results distinguish complete, empty, unavailable,
+incomplete and invalid subscriptions. Cancellation closes sockets and
+invalidates pending reviews. The contact book applies current results under
+the profile lock. It requires matching EOSE for each winning event and
+rejects conflicting latest signatures, invalid signed state and any roster
+that drops a known withdrawal. An identical complete copy can confirm an
+event seen on an interrupted subscription. No result guarantees global
+freshness.
+
+SQLite keeps the latest authenticated events, competing IDs and necessary
+predecessors separately from grants. The profile limit is 2,048 evidence
+rows. Before network access the client checks for 64 free rows per selected
+subscription so even conflicting responses fit. The full eight-relay search
+by name requires 1,024 free rows. Explicit approvals, conversions and device
+link updates check retained roster history. Discovery alone never unlinks
+a device. Named approvals check signed profile history.
+A storage failure or exceeded limit prevents review. Never delete
+evidence to bypass a conflict. Obtain a newer, consistent signed event.
+An address binding retains its signed profile and belongs only to an active
+verified contact. A failed refresh leaves the association unverified. A
+changed HTTPS assignment removes it without querying the replacement key.
+Removing the last grant clears the association. Discovery cannot grant
+access or restore a removed endpoint.
+
+### Publication and recovery
+
+The application service starts with publication off. Only the primary
+can review and approve the exact signed roster, selected destinations and
+retry choice. Publication links the account to active and withdrawn device
+IDs. Others can keep copies even after opt-out. A private invitation or
+membership change never queues a publication. A changed roster invalidates
+the previous consent. The final 24 hours of the seven-day import window
+show renewal due. Expiry prevents new publication and imports while
+existing grants stay in force.
+
+The contact book reserves each attempt in SQLite before connecting. The
+detached sender checks owner credentials, the current signed event, relay
+eligibility, reservation and time again after the handshake. Only a
+committed positive OK for that relay and event confirms an attempt. Status
+is complete for all confirmations, partial for some and unconfirmed for
+none. On a write error the book reopens and verifies the result. A crash
+can consume an attempt without recording a confirmation.
+
+With explicit retry consent, the next service call can retry an interrupted
+or transiently failed submission after five seconds, then once more after
+30 seconds. A refusal or invalid reply stops retries. Restart preserves
+the budget and schedule. Removing a destination withdraws permission before
+the settings write, so even a failed edit can require fresh consent.
+Re-enabling a destination never restores that permission. The service has
+no automatic startup worker or TUI controls yet.
+
+`rathole discover publish --relay <url>` is a separate one-shot operation.
+It sends only to the specified URL and stores neither that route nor a
+retry job. Only an explicit `--nip05` can also publish a name profile.
+
 ## Testing account discovery
 
 Use isolated development profiles and local services. Plain `ws://` is
 restricted to canonical loopback IP literals for testing. Otherwise use
-`wss://`. The client accepts one explicit URL and rejects embedded
+`wss://`. The CLI accepts one explicit URL and rejects embedded
 credentials, empty userinfo and fragments. An at sign in a path or
 query is valid, as in `wss://relay.example/@alice` or
 `ws://127.0.0.1/?name=a@b`. Each exchange allows ten seconds, 64 inbound
@@ -258,7 +372,10 @@ completes a query. Only a positive OK for the signed event ID confirms
 submission. The canonical roster limit remains 16 KiB.
 
 NIP-05 accepts 1–64 lowercase ASCII letters, digits, periods, underscores
-and hyphens before the at sign, with no empty dot-separated segment. Use
+and hyphens before the at sign, with no empty dot-separated segment.
+The CLI rejects local names starting with `nsec1` or `ncryptsec1` at
+63 characters or longer to avoid disclosing a secret. Profile-backed
+search rejects those prefixes at any length. Use
 a public lowercase ASCII DNS domain of up to 253 characters. The HTTPS
 client resolves once, pins the checked public addresses, validates the
 hostname and ignores proxy settings, redirects and relay hints. It caps

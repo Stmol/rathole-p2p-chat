@@ -26,6 +26,7 @@ const INITIALIZED: &[u8] = b"1";
 pub(crate) enum SettingsSource {
     Defaults,
     Legacy,
+    VersionOne,
     Current,
 }
 
@@ -89,10 +90,13 @@ impl SettingsPaths {
     pub(crate) fn inspect(&self) -> Result<(SettingsSource, Settings)> {
         let initialized = self.initialized()?;
         if let Some(bytes) = self.read_config()? {
-            return Ok((
-                SettingsSource::Current,
-                Settings::decode(&self.config, &bytes)?,
-            ));
+            let (version, settings) = Settings::decode_versioned(&self.config, &bytes)?;
+            let source = if version == 1 {
+                SettingsSource::VersionOne
+            } else {
+                SettingsSource::Current
+            };
+            return Ok((source, settings));
         }
         ensure!(
             !initialized,
@@ -259,6 +263,10 @@ impl SettingsStore {
         &mut self,
         candidate: Settings,
     ) -> Result<(PreviousSettings, Option<String>)> {
+        ensure!(
+            candidate.nostr() == self.settings().nostr(),
+            "Nostr changes require publication consent reconciliation"
+        );
         let bytes = candidate.encode()?;
         self.replace(PreviousSettings {
             policy: candidate,
@@ -266,7 +274,34 @@ impl SettingsStore {
         })
     }
 
+    /// Withdraw consent before replacement. A crash may require new approval
+    /// but cannot leave a removed destination eligible after re-enabling it.
+    pub(crate) fn save_nostr(
+        &mut self,
+        next: crate::domain::nostr::NostrPolicy,
+    ) -> Result<Option<String>> {
+        self.verify_current()?;
+        let mut policy = self.settings().clone();
+        policy.nostr = next;
+        let bytes = policy.encode()?;
+        super::account::reopen(&self._lock)?
+            .restrict_publication(self.settings().nostr(), policy.nostr())
+            .context(
+                "could not reconcile publication permissions, fresh consent may be required",
+            )?;
+        if self.settings().nostr() == policy.nostr() {
+            return Ok(None);
+        }
+        self.replace(PreviousSettings { policy, bytes })
+            .map(|(_, warning)| warning)
+            .context("could not save Nostr policy, fresh publication consent may be required")
+    }
+
     pub(crate) fn restore(&mut self, previous: PreviousSettings) -> Result<Option<String>> {
+        ensure!(
+            previous.policy.nostr() == self.settings().nostr(),
+            "cannot roll back another Nostr policy"
+        );
         self.replace(previous).map(|(_, warning)| warning)
     }
 

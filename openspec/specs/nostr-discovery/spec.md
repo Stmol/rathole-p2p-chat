@@ -8,17 +8,17 @@ Let account owners publish signed device information voluntarily so others can f
 
 ### Requirement: Explicit publication
 
-Only the primary SHALL publish a renewed, signed roster on explicit request to a selected relay. The client SHALL explain disclosure of current and withdrawn IDs and report success only after matching positive relay acknowledgement.
+Only the primary SHALL publish a renewed, signed roster after explaining disclosure of current and withdrawn IDs and retention by others. Consent SHALL cover the exact signed event and selected relays. Publication starts off. Only a matching positive acknowledgement SHALL confirm a relay's acceptance.
 
 #### Scenario: Publish an account
 
 - **WHEN** the owner runs `rathole discover publish --relay <url>`
-- **THEN** the client sends the signed roster without profile metadata and checks the relay's acknowledgement for that event ID
+- **THEN** the client sends the signed roster without profile metadata only to that relay, checks the acknowledgement for that event ID and schedules no retries
 
 #### Scenario: No automatic publishing
 
-- **WHEN** a user starts chat, creates an invitation or changes device membership
-- **THEN** the client makes no discovery requests and publishes nothing to Nostr
+- **WHEN** a user starts chat, creates an invitation or changes device membership without a separate publication request
+- **THEN** those actions initiate no new publication or relay lookup and never queue a private invitation
 
 #### Scenario: Unauthorised or incomplete publication
 
@@ -32,7 +32,7 @@ Only the primary SHALL publish a renewed, signed roster on explicit request to a
 
 ### Requirement: Verified relay lookup
 
-Discovery SHALL use only the selected WSS relay, with plaintext WS permitted solely for literal loopback IPs. The client SHALL bound network work and require complete matching subscription results, valid event signatures and a fresh signed roster for the requested account and exact Rathole scope.
+Discovery SHALL use only permitted WSS relays with plaintext WS restricted to literal loopback IPs. Explicit CLI operations SHALL use only the supplied relay. A reviewable roster SHALL require a matching complete subscription, verified author, ID, signature, exact Rathole scope, valid device consents, consistent revision and withdrawals and a current import window.
 
 #### Scenario: Find by npub
 
@@ -41,7 +41,7 @@ Discovery SHALL use only the selected WSS relay, with plaintext WS permitted sol
 
 #### Scenario: Reject unreliable results
 
-- **WHEN** responses are malformed, forged, conflicting, out of scope, incomplete or over limits, or the latest roster is missing, future dated or expired
+- **WHEN** responses to the single-relay command are malformed, forged, conflicting, out of scope, incomplete or over limits, or the latest roster is missing, future dated or expired
 - **THEN** the command fails without trusting an older result or granting permissions
 
 #### Scenario: Blocked DNS during shutdown
@@ -51,7 +51,7 @@ Discovery SHALL use only the selected WSS relay, with plaintext WS permitted sol
 
 ### Requirement: Domain identity verification
 
-A NIP-05 lookup SHALL require the canonical domain's HTTPS key mapping and a matching signed latest kind 0 profile from that key. The client SHALL reject unsafe destinations and redirects, use only validated addresses, ignore relay hints and bound responses and waiting time.
+A NIP-05 lookup SHALL require the canonical domain's HTTPS key mapping and a matching signed latest kind 0 profile from that key. The client SHALL reject unsafe destinations and redirects, use only validated addresses, ignore mapping relay hints and bound responses and waiting time. Only a matching EOSE can complete the profile subscription.
 
 #### Scenario: Find by verified name
 
@@ -61,7 +61,13 @@ A NIP-05 lookup SHALL require the canonical domain's HTTPS key mapping and a mat
 #### Scenario: Refuse unsafe or inconsistent names
 
 - **WHEN** an identifier is invalid, a DNS result is non-public, TLS verification fails, the server redirects or the mapping and profile do not agree
-- **THEN** discovery fails without using an alternate relay or granting access
+- **THEN** discovery fails without using an alternate relay outside the request or granting access
+
+#### Scenario: Incomplete profile evidence
+
+- **WHEN** a matching complete profile competes with a newer signed profile lacking EOSE or distinct signed profiles share the latest timestamp
+- **THEN** the address remains unverified even if the roster query completed
+- **AND** a malformed or mismatched latest signed profile cannot be replaced with an older match
 
 ### Requirement: Optional name publication
 
@@ -90,3 +96,84 @@ Every discovery command SHALL reject credentials including empty userinfo in the
 
 - **WHEN** the URL contains userinfo such as `wss://@relay.example` or `wss://user:pass@relay.example/@alice`
 - **THEN** validation fails before connection without echoing credentials
+
+### Requirement: Concurrent search and evidence
+
+Application searches SHALL disclose destinations before dispatch, query the selected bounded set concurrently under one deadline and wait for every source or that deadline. Each result SHALL distinguish complete, empty, unavailable, incomplete and invalid sources. Search SHALL never modify grants or depend on chat transport.
+
+#### Scenario: Insufficient evidence capacity
+
+- **WHEN** the current profile cannot retain up to 64 additional events per selected subscription within 2,048 evidence rows
+- **THEN** the request fails before network access so an overflow cannot discard a signed conflict and permit a replay
+
+#### Scenario: Withdrawal before disconnect
+
+- **WHEN** A completes R1 and B supplies a verified R2 withdrawing a device before disconnecting without matching EOSE
+- **THEN** neither revision is reviewable until a complete subscription supplies R2 or a valid successor preserving the withdrawal, including across subsequent searches
+
+#### Scenario: Signed conflict or invalid state
+
+- **WHEN** distinct signed rosters share a revision or a newer authenticated in-scope event has invalid content, consent, timing or withdrawal continuity
+- **THEN** the client reports the conflict or error and refuses the disputed state and older fallback even if the source failed later
+- **AND** accepted local evidence and removals remain authoritative for grants
+
+#### Scenario: Forged newer claim
+
+- **WHEN** A completes R1 while B supplies a forged higher revision or another author's event
+- **THEN** the client identifies B's failure without advancing history, fabricating a conflict or blocking otherwise eligible R1
+
+#### Scenario: Partial availability
+
+- **WHEN** one source completes with the latest valid event and another times out without stronger evidence
+- **THEN** review becomes available with the incomplete source identified when the window closes
+- **AND** if all sources fail, existing authorised chat continues and no review is offered
+
+### Requirement: Address reassignment
+
+Address refresh SHALL preserve the pinned account, conversation, alias and grants. Only a valid changed HTTPS key mapping SHALL establish reassignment. Rechecking SHALL never follow a replacement key automatically.
+
+#### Scenario: Recheck through an outage
+
+- **WHEN** HTTPS times out and a later check verifies the same mapping and signed latest profile
+- **THEN** the binding survives with verification unavailable until successful verification restores the verified state
+
+#### Scenario: Reassigned name
+
+- **WHEN** verified HTTPS now maps the bound name to another key
+- **THEN** the client removes the binding and badge durably and returns a notification for the original contact before looking up any replacement
+- **AND** use of the new key requires separate review
+
+### Requirement: Controlled profile sharing
+
+Application services SHALL accept bounded npub, nprofile and NIP-05 input without echoing private keys. Untrusted hints SHALL require safe public destination checks and separate approval outside the permitted search set. Sharing SHALL default to bare npub and require explicit approval of the previewed public URLs for nprofile.
+
+#### Scenario: Preview and export
+
+- **WHEN** settings include one approved public hint, a private relay and a token-bearing URL
+- **THEN** decoding the optional export reproduces exactly the previewed account and only that approved hint
+- **AND** search and publication permissions alone include no hints
+
+#### Scenario: Untrusted destinations
+
+- **WHEN** a profile suggests an additional public relay or a destination resolving to any non-public address
+- **THEN** the public relay receives no search without permission and the unsafe destination is never contacted through the hint
+
+### Requirement: Scoped publication lifecycle
+
+The primary SHALL send identical approved roster bytes to each selected relay and report complete, partial or unconfirmed publication. Only explicitly authorised bounded retries SHALL survive restart. The client SHALL expose impending renewal and expiry without renewing automatically or expiring existing grants.
+
+#### Scenario: Partial acknowledgement
+
+- **WHEN** only A acknowledges the current event and B fails
+- **THEN** the result is partial and only B can be retried under the existing consent
+- **AND** zero confirmations remain unconfirmed and all confirmations mean complete
+
+#### Scenario: Superseded retry
+
+- **WHEN** R1 is scheduled and R2 withdraws a device before restart
+- **THEN** R1 is never retried, a late OK for R1 cannot confirm R2 or another relay and R2 requires its own consent
+
+#### Scenario: Lost eligibility
+
+- **WHEN** primary authority, consent, relay selection, event currency, retry budget or freshness is lost
+- **THEN** subsequent attempts stop including after restart and disabling publication does not claim deletion of remote copies

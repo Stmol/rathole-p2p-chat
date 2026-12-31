@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use anyhow::{Context, Result, ensure};
 use rusqlite::Connection;
 
-use super::{Approval, LocalIdentity, Projection, Role, Snapshot, ownership, schema};
+use super::{Approval, LocalIdentity, Projection, Role, Snapshot, discovery, ownership, schema};
 use crate::{
     domain::contact::{Alias, ContactId, ContactKind, Grant, GrantId, LocalContact},
     domain::identity::AccountId,
@@ -111,6 +111,17 @@ fn projection(db: &Connection, grants_query: &str) -> Result<Projection> {
 
 pub(super) fn read(db: &Connection) -> Result<Snapshot> {
     schema::verify(db)?;
+    let mut snapshot = contacts(db)?;
+    snapshot.discovery = discovery::read(db, &snapshot)?;
+    Ok(snapshot)
+}
+
+pub(super) fn read_v2(db: &Connection) -> Result<Snapshot> {
+    schema::verify_v2(db)?;
+    contacts(db)
+}
+
+fn contacts(db: &Connection) -> Result<Snapshot> {
     let Projection {
         local,
         devices,
@@ -205,6 +216,7 @@ pub(super) fn read(db: &Connection) -> Result<Snapshot> {
         identities,
         permissions,
         counters,
+        discovery: discovery::State::default(),
     })
 }
 

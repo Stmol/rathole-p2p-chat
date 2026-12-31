@@ -17,11 +17,18 @@ fn account() -> AccountId {
 
 #[test]
 fn identifiers_cannot_change_url_authority_or_query() {
-    for valid in ["_@example.com", "a.b-c_d@sub-1.example.com"] {
+    for valid in [
+        "_@example.com",
+        "a.b-c_d@sub-1.example.com",
+        "nsec1alice@example.com",
+    ] {
         assert_eq!(Identifier::parse(valid).unwrap().as_str(), valid);
     }
     for invalid in [
         "alice",
+        &format!("nsec1{}@example.test", "q".repeat(58)),
+        &format!("nsec1{}x@example.test", "q".repeat(58)),
+        &format!("ncryptsec1{}@example.test", "q".repeat(53)),
         "@example.com",
         ".x@example.com",
         "a..b@example.com",
@@ -120,34 +127,43 @@ impl Identifier {
         let body = serde_json::json!({"names":{(local): account.hex()}, "relays":{(account.hex()):["ws://127.0.0.1"]}});
         self.exchange(domain, "200 OK", &body.to_string()).await
     }
+}
 
+pub(in crate::network) async fn tls_fixture(
+    certificate_name: &str,
+) -> Result<(TlsAcceptor, TcpListener, Destination)> {
+    let mut ca = CertificateParams::new(Vec::new())?;
+    ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca_key = KeyPair::generate()?;
+    let mut roots = RootCertStore::empty();
+    roots.add(ca.self_signed(&ca_key)?.der().clone())?;
+    let key = KeyPair::generate()?;
+    let certificate = CertificateParams::new(vec![certificate_name.to_owned()])?
+        .signed_by(&key, &Issuer::new(ca, ca_key))?;
+    let server_config = ServerConfig::builder_with_provider(iroh::tls::default_provider())
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![certificate.der().clone()],
+            PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+        )?;
+    let acceptor = TlsAcceptor::from(std::sync::Arc::new(server_config));
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let destination = Destination {
+        addresses: vec![listener.local_addr()?],
+        roots,
+    };
+    Ok((acceptor, listener, destination))
+}
+
+impl Identifier {
     async fn exchange(
         &self,
         certificate_name: &str,
         status: &str,
         body: &str,
     ) -> Result<AccountId> {
-        let mut ca = CertificateParams::new(Vec::new())?;
-        ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        let ca_key = KeyPair::generate()?;
-        let mut roots = RootCertStore::empty();
-        roots.add(ca.self_signed(&ca_key)?.der().clone())?;
-        let key = KeyPair::generate()?;
-        let certificate = CertificateParams::new(vec![certificate_name.to_owned()])?
-            .signed_by(&key, &Issuer::new(ca, ca_key))?;
-        let server_config = ServerConfig::builder_with_provider(iroh::tls::default_provider())
-            .with_safe_default_protocol_versions()?
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![certificate.der().clone()],
-                PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
-            )?;
-        let acceptor = TlsAcceptor::from(std::sync::Arc::new(server_config));
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-        let destination = Destination {
-            addresses: vec![listener.local_addr()?],
-            roots,
-        };
+        let (acceptor, listener, destination) = tls_fixture(certificate_name).await?;
         let (local, domain) = self.parts();
         let server = async {
             let (socket, _) = listener.accept().await.unwrap();

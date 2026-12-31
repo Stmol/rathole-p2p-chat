@@ -1,7 +1,7 @@
 use super::*;
 use crate::{domain::relay::RelaySource, network::chat::IrohPathMode};
 
-const CURRENT: &str = r#"version = 1
+const CURRENT: &str = r#"version = 2
 
 [network]
 mode = "auto"
@@ -11,6 +11,13 @@ built_in_version = 1
 relays = [
     { url = "https://use1-1.relay.n0.iroh.link.", source = "built_in", enabled = false },
     { url = "https://relay.example.org", source = "user", enabled = true }
+]
+
+[network.nostr]
+built_in_version = 28
+relays = [
+    { url = "wss://private.local", source = "user", search = false, publish = true },
+    { url = "ws://127.0.0.1:7777", source = "built_in", search = false, publish = false }
 ]
 "#;
 
@@ -111,7 +118,7 @@ fn invalid_schema_never_echoes_the_source() {
         CURRENT.replace("[network]", "[network]\nSECRET = 1"),
         CURRENT.replace("[network.iroh]", "[network.iroh]\nSECRET = 1"),
         CURRENT.replace("enabled = false", "enabled = false, SECRET = 1"),
-        CURRENT.replace("version = 1", "version = 9"),
+        CURRENT.replace("version = 2", "version = 9"),
         CURRENT.replace("auto", "SECRET"),
         CURRENT.replace("built_in_version = 1", "built_in_version = 256"),
         CURRENT.replace("enabled = false", "enabled = 'SECRET'"),
@@ -406,6 +413,9 @@ fn rollback_restores_exact_bytes_and_refuses_external_edits() {
         .with_policy(IrohPathMode::DirectOnly, vec![])
         .unwrap();
     let (previous, _) = store.save(candidate.clone()).unwrap();
+    assert!(store.settings().nostr().search().relays().is_empty());
+    assert_eq!(store.settings().nostr().built_in_version, 28);
+    assert_eq!(paths.inspect().unwrap().1.nostr(), store.settings().nostr());
     store.restore(previous).unwrap();
     assert_eq!(fs::read_to_string(&paths.config).unwrap(), original);
     let (previous, _) = store.save(candidate).unwrap();
@@ -415,4 +425,68 @@ fn rollback_restores_exact_bytes_and_refuses_external_edits() {
     fs::write(&paths.config, store.settings().encode().unwrap()).unwrap();
     fs::remove_file(&paths.marker).unwrap();
     assert!(store.verify_current().unwrap_err().is::<StaleSettings>());
+}
+
+#[test]
+fn v1_preview_preserves_bytes_and_upgrade_resumes_with_or_without_marker() {
+    for initialized in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let paths = paths(root.path());
+        fs::create_dir(paths.config.parent().unwrap()).unwrap();
+        let input = "version=1\n[network]\nmode='direct-only'\n[network.iroh]\nbuilt_in_version=81\nrelays=[]";
+        fs::write(&paths.config, input).unwrap();
+        fs::write(&paths.legacy, "broken").unwrap();
+        if initialized {
+            fs::write(&paths.marker, INITIALIZED).unwrap();
+        }
+        let (source, preview) = paths.inspect().unwrap();
+        assert_eq!(source, SettingsSource::VersionOne);
+        assert_eq!(preview.mode(), IrohPathMode::DirectOnly);
+        assert!(preview.relays().is_empty());
+        assert_eq!(preview.nostr(), Settings::shipped().unwrap().nostr());
+        assert_eq!(fs::read_to_string(&paths.config).unwrap(), input);
+        assert_eq!(paths.marker.exists(), initialized);
+        assert_eq!(adopt(root.path()).unwrap().settings(), &preview);
+        let bytes = fs::read(&paths.config).unwrap();
+        assert_eq!(bytes, preview.encode().unwrap());
+        assert_eq!(paths.inspect().unwrap().0, SettingsSource::Current);
+        assert_eq!(adopt(root.path()).unwrap().settings(), &preview);
+        assert_eq!(fs::read(paths.config).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn empty_discovery_is_authoritative_and_malformed_disabled_rows_are_rejected() {
+    let path = Path::new("config.toml");
+    let (transport, _) = CURRENT.split_once("[network.nostr]").unwrap();
+    let empty = format!("{transport}[network.nostr]\nbuilt_in_version=0\nrelays=[]");
+    let settings = Settings::decode(path, empty.as_bytes()).unwrap();
+    assert!(settings.nostr().rows().is_empty());
+    assert_eq!(
+        settings,
+        Settings::decode(path, &settings.encode().unwrap()).unwrap()
+    );
+    for text in [
+        transport.to_owned(),
+        CURRENT.replacen("version = 2", "version = 1", 1),
+        CURRENT.replace("search = false,", ""),
+        CURRENT.replace("publish = true", "publish = 1"),
+        CURRENT.replace("publish = true", "publish = true, SECRET = true"),
+        CURRENT.replace("built_in_version = 28", "built_in_version = -1"),
+        CURRENT.replace("wss://private.local", "wss://private.local/?SECRET"),
+        CURRENT.replace("wss://private.local", "wss://@SECRET.local"),
+        CURRENT.replace("wss://private.local", "wss://private.local/SECRET/.."),
+        CURRENT.replace("ws://127.0.0.1:7777", "wss://PRIVATE.local:443/"),
+        CURRENT.replace("ws://127.0.0.1:7777", "ws://SECRET.local"),
+        format!(
+            "{transport}[network.nostr]\nbuilt_in_version=0\nrelays=[['wss://SECRET.local','user',false,false]]"
+        ),
+    ] {
+        let error = Settings::decode_versioned(path, text.as_bytes()).unwrap_err();
+        let diagnostic = format!("{error:#?}");
+        assert!(
+            diagnostic.contains("config.toml") && !diagnostic.contains("SECRET"),
+            "{diagnostic}"
+        );
+    }
 }

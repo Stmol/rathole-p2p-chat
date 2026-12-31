@@ -92,6 +92,10 @@ async fn temporary_mode_can_repair_legacy_but_cannot_break_saved_auto() {
     assert_eq!(rows[0].url, url);
     let path = pair.alice.settings.config_path().to_owned();
     let bytes = fs::read(&path).unwrap();
+    assert_eq!(
+        visible_settings(&pair.alice.settings).nostr(),
+        &crate::domain::nostr::NostrPolicy::shipped()
+    );
     assert!(
         std::str::from_utf8(&bytes)
             .unwrap()
@@ -157,7 +161,7 @@ async fn failed_save_or_bind_preserves_live_policy_and_exact_previous_bytes() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("dev/config.toml");
     fs::create_dir(path.parent().unwrap()).unwrap();
-    let previous = "# keep\nversion=1\n[network]\nmode='auto'\n[network.iroh]\nbuilt_in_version=12\nrelays=[{url='https://x.example.org',source='user',enabled=true}]";
+    let previous = "# keep\nversion=2\n[network]\nmode='auto'\n[network.iroh]\nbuilt_in_version=12\nrelays=[{url='https://x.example.org',source='user',enabled=true}]\n[network.nostr]\nbuilt_in_version=4\nrelays=[]";
     fs::write(&path, previous).unwrap();
     let mut pair = Fixture::start(settings_in(directory.path()), None).await;
     let old = pair.alice.transport.endpoint().clone();

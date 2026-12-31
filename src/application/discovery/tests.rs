@@ -16,19 +16,19 @@ async fn mapping(account: AccountId) -> Mapping {
     Mapping { name, account }
 }
 
-struct LocalRelay {
-    listener: TcpListener,
+pub(super) struct LocalRelay {
+    pub(super) listener: TcpListener,
     account: AccountId,
 }
 
 impl LocalRelay {
-    async fn start(account: AccountId) -> (Self, Relay) {
+    pub(super) async fn start(account: AccountId) -> (Self, Relay) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let relay = Relay::parse(&format!("ws://{}", listener.local_addr().unwrap())).unwrap();
         (Self { listener, account }, relay)
     }
 
-    async fn request(
+    pub(super) async fn request(
         &self,
     ) -> (
         tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
@@ -62,7 +62,7 @@ impl LocalRelay {
             .unwrap();
     }
 
-    async fn write(&self, kind: Kind, accept: bool) -> Event {
+    pub(super) async fn write(&self, kind: Kind, accept: bool) -> Event {
         let (mut ws, message) = self.request().await;
         assert_eq!(message[0], "EVENT");
         let event: Event = serde_json::from_value(message[1].clone()).unwrap();
@@ -123,13 +123,14 @@ async fn domain_publication_lookup_and_explicit_grant_survive_restart() {
             .await
             .unwrap();
         assert_eq!(
-            verified.json(),
+            verified.roster.json(),
             Target::resolve(&account.npub())
                 .await
                 .unwrap()
                 .lookup(&relay, None)
                 .await
                 .unwrap()
+                .roster
                 .json()
         );
         assert!(!friend.path().join("rathole.db").exists());
@@ -139,7 +140,7 @@ async fn domain_publication_lookup_and_explicit_grant_survive_restart() {
                 .unwrap()
                 .1
         };
-        let approved = verified.confirm(account, Timestamp::now()).unwrap();
+        let approved = verified.roster.confirm(account, Timestamp::now()).unwrap();
         repository().accept(approved, |_, _| Ok(())).unwrap();
         let stored = repository().load().unwrap();
         let mut grants = stored.grants();
@@ -257,4 +258,42 @@ async fn named_publication_distinguishes_mapping_mismatch_and_partial_failure() 
     assert!(error.contains("roster publication unconfirmed"));
     let (identity, _) = account::bootstrap(StorageProfile::DevFile, &lock).unwrap();
     assert!(identity.authority.roster().is_some());
+}
+
+#[tokio::test]
+async fn named_cli_approval_cannot_ignore_a_newer_signed_profile() {
+    use crate::application::contacts::ContactBook;
+    let directory = tempfile::tempdir().unwrap();
+    let lock = ProfileLock::acquire(directory.path()).unwrap();
+    let mut book = ContactBook::open_locked(StorageProfile::DevFile, lock).unwrap();
+    let keys = nostr::key::Keys::generate();
+    let now = Timestamp::now();
+    let roster = VerifiedInvitation::issue(&keys, &iroh::SecretKey::generate(), now).unwrap();
+    let key = roster.account();
+    let (server, relay) = LocalRelay::start(key).await;
+    let profile = |name: &str, at| {
+        EventBuilder::new(Kind::Metadata, json!({"nip05":name}).to_string())
+            .custom_created_at(at)
+            .finalize(&keys)
+            .unwrap()
+    };
+    let latest = profile("other@example.test", now);
+    let known = Evidence::parse(key, &serde_json::to_string(&latest).unwrap()).unwrap();
+    book.offline(|db, snapshot| db.remember(snapshot, key, &[known]))
+        .unwrap();
+    let target = Target::Name(mapping(key).await);
+    let older = profile("amy@example.test", Timestamp::from_secs(now.as_secs() - 1));
+    let (found, ()) = tokio::join!(target.lookup(&relay, Some(key)), async {
+        server.read(Kind::Metadata, Some(&older)).await;
+        server.read(KIND, Some(roster.event())).await;
+    });
+    let found = found.unwrap();
+    let error = invitations::approve(
+        &mut book,
+        found.roster.confirm(key, now).unwrap(),
+        found.profile,
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("signed profile conflicts"));
+    assert_eq!(book.current().unwrap().grants().count(), 0);
 }

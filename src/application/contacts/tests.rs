@@ -8,7 +8,7 @@ use nostr::key::Keys;
 fn open(home: &tempfile::TempDir) -> ContactBook {
     let lock = ProfileLock::acquire(home.path()).unwrap();
     let (_, mut db) = account::bootstrap(StorageProfile::DevFile, &lock).unwrap();
-    ContactBook::new(lock.into(), db.load().unwrap())
+    ContactBook::new(StorageProfile::DevFile, lock.into(), db.load().unwrap())
 }
 
 fn add(book: &mut ContactBook, key: &SecretKey) -> Grant {

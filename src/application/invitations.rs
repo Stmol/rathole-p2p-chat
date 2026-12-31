@@ -27,7 +27,11 @@ pub(super) fn run(command: InviteCommand) -> Result<()> {
         InviteCommand::Inspect => inspect(VerifiedInvitation::read(std::io::stdin().lock())?),
         InviteCommand::Accept { expected_npub } => {
             let expected = AccountId::parse_npub(&expected_npub)?;
-            accept(VerifiedInvitation::read(std::io::stdin().lock())?, expected)
+            accept(
+                VerifiedInvitation::read(std::io::stdin().lock())?,
+                expected,
+                None,
+            )
         }
     }
 }
@@ -47,11 +51,38 @@ pub(super) fn inspect(invitation: VerifiedInvitation) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn accept(invitation: VerifiedInvitation, expected: AccountId) -> Result<()> {
+pub(super) fn accept(
+    invitation: VerifiedInvitation,
+    expected: AccountId,
+    profile: Option<crate::network::discovery::evidence::Evidence>,
+) -> Result<()> {
     let invitation = invitation.confirm(expected, Timestamp::now())?;
     let mut book = ContactBook::open()?;
-    book.offline(|repository, _| {
+    approve(&mut book, invitation, profile)?;
+    write_report(std::io::stdout().lock(), |output| {
+        writeln!(output, "Approved {}", expected.npub())
+    })
+    .with_context(|| {
+        format!(
+            "approved {} but could not write confirmation",
+            expected.npub()
+        )
+    })
+}
+
+pub(super) fn approve(
+    book: &mut ContactBook,
+    invitation: crate::invitation::ConfirmedInvitation,
+    profile: Option<crate::network::discovery::evidence::Evidence>,
+) -> Result<()> {
+    book.offline(|repository, snapshot| {
         repository.accept(invitation, |updated, restored| {
+            if let Some(proof) = profile {
+                snapshot
+                    .discovery
+                    .evidence
+                    .check_profile(updated.account(), &proof)?;
+            }
             let mut output = std::io::stderr().lock();
             writeln!(output, "{APPROVAL_NOTICE}")?;
             show_devices(updated, &mut output)?;
@@ -65,15 +96,6 @@ pub(super) fn accept(invitation: VerifiedInvitation, expected: AccountId) -> Res
             output.flush()?;
             Ok(())
         })
-    })?;
-    write_report(std::io::stdout().lock(), |output| {
-        writeln!(output, "Approved {}", expected.npub())
-    })
-    .with_context(|| {
-        format!(
-            "approved {} but could not write confirmation",
-            expected.npub()
-        )
     })
 }
 

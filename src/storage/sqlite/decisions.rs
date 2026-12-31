@@ -37,6 +37,7 @@ impl Repository {
     ) -> Result<Snapshot> {
         let expected = self.load()?;
         let next = invitation.into_verified(now())?;
+        expected.discovery.evidence.check_roster(&next)?;
         let account = next.account();
         ensure!(
             account != expected.local.account && !next.peers().contains(&expected.local.peer),
@@ -172,6 +173,7 @@ impl Repository {
                 "identity changed before roster update"
             );
             if matches!(next.role, Role::Linked(_)) {
+                current.discovery.evidence.check_roster(event)?;
                 event.check_window(Timestamp::now())?;
             }
             if let Some(json) = prior {
@@ -181,6 +183,8 @@ impl Repository {
                 }
                 event.ensure_successor(&prior)?;
             }
+            // A new signed roster never inherits a previous release decision.
+            super::discovery::invalidate(db)?;
             schema::save_identity(db, &next)
         })
         .map(drop)

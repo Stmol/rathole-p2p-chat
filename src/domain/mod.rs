@@ -8,4 +8,6 @@
 pub mod connection;
 pub mod contact;
 pub mod identity;
+pub mod nostr;
+pub mod profile;
 pub mod relay;

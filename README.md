@@ -22,7 +22,10 @@ The first client is a Rust terminal application. Future compatible clients may b
 that opens your identity moves public account data and contacts into
 `rathole.db`. Rathole verifies existing permissions and saves the original
 public files in `legacy-backup/`. Older clients cannot open the migrated
-account. Keep using the current client and see
+account. Existing SQLite profiles upgrade to schema v3. Chat startup
+also upgrades `config.toml` to version 2. Clients limited to SQLite
+schema v2 or TOML v1 cannot read the corresponding upgraded file.
+Keep using the current client and see
 [profile migration and recovery](docs/development.md#profile-migration-and-recovery)
 if startup fails.
 
@@ -119,11 +122,19 @@ repeat `rathole devices request "$owner_npub"` with the same owner.
 Use private invitations unless you want anyone to find your device list.
 **Publishing publicly links your npub to all current and withdrawn device
 IDs.** Recipients can copy that information indefinitely. An expired
-invitation can still reveal those links. Publication is always manual.
+invitation can still reveal those links. Publication starts off.
 
-Set `relay` to a trusted Nostr relay's `wss://` URL. Rathole has no default
-discovery relay. The Relays tab configures Iroh chat transport separately.
+Set `relay` to a trusted Nostr relay's `wss://` URL. Each CLI command
+uses only the Nostr relay you specify. Publishing from the CLI is a
+one-time request with no scheduled retries.
 Close the TUI to publish or add a friend. Only the primary can publish.
+
+The [multi-relay discovery service](docs/development.md#profile-backed-discovery)
+can compare signed responses and track publication per relay. Its
+[Nostr preferences](docs/development.md#nostr-preferences) apply only
+to that service. Selecting a relay grants no permission to publish
+or share its URL. The TUI has no discovery controls yet. Its Relays tab
+configures Iroh chat transport.
 
 ```sh
 rathole discover publish --relay "$relay"

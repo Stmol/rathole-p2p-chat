@@ -6,22 +6,27 @@ use crate::{
     domain::{
         contact::{Alias, ContactId, Grant, LocalContact},
         identity::{AccountId, PeerId},
+        nostr::Relay,
     },
     invitation::VerifiedInvitation,
     storage::{
-        ProfileLock, account,
+        ProfileLock, StorageProfile, account,
         sqlite::{Conversion, Edit, Repository, Snapshot, UncertainCommit},
     },
 };
 use anyhow::{Context, Result};
 use nostr::types::Timestamp;
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 #[cfg(test)]
 mod tests;
 
 pub struct ContactBook {
-    lock: Arc<ProfileLock>,
+    pub(super) profile: StorageProfile,
+    pub(super) lock: Arc<ProfileLock>,
+    pub(super) publications: tokio::sync::watch::Sender<()>,
+    pub(super) submissions: BTreeMap<Relay, tokio::sync::watch::Sender<()>>,
+    pub(super) lookup: tokio::sync::watch::Sender<()>,
     snapshot: Option<Snapshot>,
 }
 
@@ -36,14 +41,25 @@ pub(crate) enum WriteFailure {
 impl ContactBook {
     /// Open the selected profile offline. A running chat already owns its book.
     pub fn open() -> Result<Self> {
-        let (lock, mut database, identity) = super::exclusive_identity()?;
-        drop(identity);
-        Ok(Self::new(lock.into(), database.load()?))
+        let (lock, _, profile) = super::exclusive_profile()?;
+        Self::open_locked(profile, lock)
     }
 
-    pub(super) fn new(lock: Arc<ProfileLock>, snapshot: Snapshot) -> Self {
+    pub(super) fn open_locked(profile: StorageProfile, lock: ProfileLock) -> Result<Self> {
+        let (identity, mut database) = account::bootstrap(profile, &lock)?;
+        drop(identity);
+        // Offline approval and opt-out must remain available when config.toml
+        // is damaged. Publication operations reconcile policy before use.
+        Ok(Self::new(profile, lock.into(), database.load()?))
+    }
+
+    pub(super) fn new(profile: StorageProfile, lock: Arc<ProfileLock>, snapshot: Snapshot) -> Self {
         Self {
+            profile,
             lock,
+            publications: tokio::sync::watch::Sender::new(()),
+            submissions: BTreeMap::new(),
+            lookup: tokio::sync::watch::Sender::new(()),
             snapshot: Some(snapshot),
         }
     }
@@ -90,7 +106,7 @@ impl ContactBook {
         match self.write(operation) {
             Ok(None) => Ok(()),
             Ok(Some(error)) => {
-                Err(error.context("contact change verified as committed after write failure"))
+                Err(error.context("profile change verified as committed after write failure"))
             }
             Err(WriteFailure::Unchanged(error) | WriteFailure::Stop(error)) => Err(error),
         }
@@ -111,7 +127,7 @@ impl ContactBook {
         let attempt = account::reopen(&self.lock).and_then(|mut db| operation(&mut db, &prior));
         match attempt {
             Ok(committed) => {
-                self.snapshot = Some(committed);
+                self.install_snapshot(&prior, committed);
                 Ok(None)
             }
             Err(error) => {
@@ -130,7 +146,7 @@ impl ContactBook {
                     .downcast_ref::<UncertainCommit>()
                     .is_some_and(|failure| failure.proposed == actual)
                 {
-                    self.snapshot = Some(actual);
+                    self.install_snapshot(&prior, actual);
                     return Ok(Some(error));
                 }
                 Err(WriteFailure::Stop(error.context(
@@ -138,6 +154,13 @@ impl ContactBook {
                 )))
             }
         }
+    }
+
+    fn install_snapshot(&mut self, prior: &Snapshot, next: Snapshot) {
+        if prior.discovery.evidence.bindings != next.discovery.evidence.bindings {
+            self.cancel_lookup();
+        }
+        self.snapshot = Some(next);
     }
 }
 

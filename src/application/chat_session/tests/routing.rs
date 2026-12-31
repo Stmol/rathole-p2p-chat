@@ -215,7 +215,7 @@ async fn three_profiles(secondary_approves: bool) {
     let second = snapshot.owner(&secondary).unwrap();
     assert_eq!(first.contact, second.contact);
     let contacts = Contacts::from_snapshot(&snapshot);
-    let book = ContactBook::new(alice_lock.into(), snapshot);
+    let book = ContactBook::new(profile, alice_lock.into(), snapshot);
     let startup = startup_with_relays_for_test(alice_key, vec![], book, IrohPathMode::DirectOnly);
     let (_effects, effects) = mpsc::channel(8);
     let (tx, commands) = std::sync::mpsc::channel();

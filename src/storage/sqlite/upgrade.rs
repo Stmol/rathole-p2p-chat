@@ -1,4 +1,4 @@
-//! Schema conversion is separate from adoption. A v1 candidate stays byte
+//! Schema conversion is separate from adoption. An older candidate stays byte
 //! identical until its recorded digest is retired. Only the holder of both
 //! profile locks can request conversion of an adopted file.
 
@@ -18,21 +18,25 @@ fn connect(path: &Path) -> Result<Connection> {
 
 #[cfg(test)]
 pub(in crate::storage) fn required(path: &Path) -> Result<bool> {
-    schema::legacy(&connect(path)?)
+    Ok(schema::version(&connect(path)?)? != schema::VERSION)
 }
 
 pub(in crate::storage) fn current(path: &Path) -> Result<Option<Repository>> {
     let db = connect(path)?;
-    if schema::legacy(&db)? {
+    if matches!(schema::version(&db)?, schema::LEGACY | schema::V2_VERSION) {
         return Ok(None);
     }
     Repository::verified_connection(db).map(Some)
 }
 
-/// A v2 candidate can be left by interrupted import before the digest is
+/// A candidate can be left by interrupted import before the digest is
 /// recorded. Legacy inputs contain no aliases or prior ID allocation.
 fn initial_projection(candidate: Snapshot) -> Result<Projection> {
     use crate::domain::contact::ContactKind;
+    ensure!(
+        candidate.discovery == Default::default(),
+        "unexpected discovery history in migration candidate"
+    );
     let contacts = candidate
         .approvals
         .iter()
@@ -61,35 +65,75 @@ fn initial_projection(candidate: Snapshot) -> Result<Projection> {
     Ok(candidate.projection())
 }
 
-/// Candidates can be either version. This operation never converts one.
+/// Candidates can predate the current version. This never converts one.
 pub(in crate::storage) fn projection(path: &Path) -> Result<Projection> {
     let mut db = connect(path)?;
     let tx = db.transaction()?;
-    let decisions = if schema::legacy(&tx)? {
-        snapshot::read_v1(&tx)?
-    } else {
-        initial_projection(snapshot::read(&tx)?)?
+    let decisions = match schema::version(&tx)? {
+        schema::LEGACY => snapshot::read_v1(&tx)?,
+        schema::V2_VERSION => initial_projection(snapshot::read_v2(&tx)?)?,
+        schema::VERSION => initial_projection(snapshot::read(&tx)?)?,
+        version => anyhow::bail!("unsupported SQLite schema version {version}"),
     };
     tx.commit()?;
     Ok(decisions)
 }
 
-fn convert(
-    db: &mut Connection,
-    source: &Projection,
-    proposed: &mut Option<Snapshot>,
-) -> Result<()> {
+/// v2 already assigns durable identities. Comparing only the v1 projection
+/// would miss a changed alias, allocation counter or replacement grant.
+#[derive(PartialEq, Eq)]
+enum Source {
+    V1(Projection),
+    V2(Box<Snapshot>),
+}
+
+impl Source {
+    fn read(db: &Connection) -> Result<Self> {
+        match schema::version(db)? {
+            schema::LEGACY => Ok(Self::V1(snapshot::read_v1(db)?)),
+            schema::V2_VERSION => Ok(Self::V2(Box::new(snapshot::read_v2(db)?))),
+            version => anyhow::bail!("unexpected SQLite upgrade source version {version}"),
+        }
+    }
+
+    fn local(&self) -> &LocalIdentity {
+        match self {
+            Self::V1(source) => &source.local,
+            Self::V2(source) => &source.local,
+        }
+    }
+}
+
+fn convert(db: &mut Connection, source: &Source, proposed: &mut Option<Snapshot>) -> Result<()> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let write = || -> Result<Snapshot> {
         ensure!(
-            snapshot::read_v1(&tx)? == *source,
-            "SQLite v1 decisions changed before upgrade"
+            Source::read(&tx)? == *source,
+            "SQLite decisions changed before upgrade"
         );
-        tx.execute_batch("DROP TABLE grants; DROP TABLE approvals; DROP TABLE local;")?;
-        schema::install(&tx, &source.local)?;
+        let next = match source {
+            Source::V1(source) => {
+                tx.execute_batch("DROP TABLE grants; DROP TABLE approvals; DROP TABLE local;")?;
+                schema::install(&tx, &source.local)?;
+                snapshot::populate(&tx, source)?
+            }
+            Source::V2(source) => {
+                schema::add_discovery(&tx)?;
+                let upgraded = snapshot::read(&tx)?;
+                ensure!(
+                    &upgraded == source.as_ref(),
+                    "discovery upgrade changed existing SQLite decisions"
+                );
+                upgraded
+            }
+        };
+        ensure!(
+            next.discovery == Default::default(),
+            "upgrade created unexpected discovery decisions"
+        );
         #[cfg(test)]
         tests::interrupt(&tx, "rewrite")?;
-        snapshot::populate(&tx, source)
+        Ok(next)
     };
     match write() {
         Ok(next) => {
@@ -108,15 +152,20 @@ fn convert(
     }
 }
 
-fn reconcile(path: &Path, source: &Projection, proposed: Option<&Snapshot>) -> Result<Repository> {
+fn reconcile(path: &Path, source: &Source, proposed: Option<&Snapshot>) -> Result<Repository> {
     let Some(mut repository) = current(path)? else {
+        let mut db = connect(path)?;
+        let tx = db.transaction()?;
         ensure!(
-            projection(path)? == *source,
-            "SQLite v1 decisions changed after failed upgrade"
+            Source::read(&tx)? == *source,
+            "SQLite decisions changed after failed upgrade"
         );
-        anyhow::bail!("verified intact SQLite v1 after rollback; restart to retry upgrade")
+        let version = schema::version(&tx)?;
+        tx.commit()?;
+        anyhow::bail!("verified intact SQLite v{version} after rollback; restart to retry upgrade")
     };
-    let expected = proposed.context("unexpected SQLite v2 without completed upgrade")?;
+    let expected =
+        proposed.context("unexpected current SQLite schema without completed upgrade")?;
     ensure!(
         repository.load()? == *expected,
         "reopened SQLite upgrade differs from verified decisions"
@@ -136,9 +185,9 @@ pub(in crate::storage) fn adopted(
     );
     let mut db = connect(path)?;
     let tx = db.transaction()?;
-    let source = snapshot::read_v1(&tx)?;
+    let source = Source::read(&tx)?;
     tx.commit()?;
-    verify(&source.local)?;
+    verify(source.local())?;
     #[cfg(test)]
     crate::storage::migration::checkpoint("upgrade")?;
     let mut proposed = None;
@@ -148,7 +197,7 @@ pub(in crate::storage) fn adopted(
     match (result, reopened) {
         (Ok(()), verified) => verified,
         (Err(error), Ok(_)) => Err(error)
-            .context("verified complete SQLite v2 after uncertain commit; restart to continue"),
+            .context("verified complete SQLite v3 after uncertain commit; restart to continue"),
         (Err(error), Err(check)) => Err(error).context(format!("SQLite upgrade failed: {check:#}")),
     }
 }

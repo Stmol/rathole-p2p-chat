@@ -6,11 +6,11 @@ use std::{fs, path::Path, time::Duration};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, MAIN_DB, OpenFlags, limits::Limit, params};
 
-use super::{LocalIdentity, Role};
-use crate::invitation::MAX_EVENT_BYTES;
+use super::{LocalIdentity, Role, discovery};
 
-const VERSION: i64 = 2;
-const LEGACY: i64 = 1;
+pub(super) const VERSION: i64 = 3;
+pub(super) const V2_VERSION: i64 = 2;
+pub(super) const LEGACY: i64 = 1;
 pub(in crate::storage) const SIDECARS: [&str; 3] = ["-journal", "-wal", "-shm"];
 
 // The v1 manifest also identifies candidates that predate the schema upgrade.
@@ -87,11 +87,22 @@ pub(super) fn install_v1(db: &Connection, local: &LocalIdentity) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn install(db: &Connection, local: &LocalIdentity) -> Result<()> {
+pub(super) fn install_v2(db: &Connection, local: &LocalIdentity) -> Result<()> {
     for (_, definition) in TABLES {
         db.execute(definition, [])?;
     }
     save_identity(db, local)?;
+    db.pragma_update(None, "user_version", V2_VERSION)?;
+    Ok(())
+}
+
+pub(super) fn install(db: &Connection, local: &LocalIdentity) -> Result<()> {
+    install_v2(db, local)?;
+    add_discovery(db)
+}
+
+pub(super) fn add_discovery(db: &Connection) -> Result<()> {
+    discovery::install(db)?;
     db.pragma_update(None, "user_version", VERSION)?;
     Ok(())
 }
@@ -111,20 +122,22 @@ pub(super) fn save_identity(db: &Connection, local: &LocalIdentity) -> Result<()
 }
 
 pub(super) fn verify(db: &Connection) -> Result<()> {
-    verify_schema(db, VERSION, &TABLES, &INDEXES)
+    let mut tables = Vec::from(TABLES);
+    tables.extend(discovery::TABLES);
+    tables.sort_unstable_by_key(|row| row.0);
+    verify_schema(db, VERSION, &tables, &INDEXES)
+}
+
+pub(super) fn verify_v2(db: &Connection) -> Result<()> {
+    verify_schema(db, V2_VERSION, &TABLES, &INDEXES)
 }
 
 pub(super) fn verify_v1(db: &Connection) -> Result<()> {
     verify_schema(db, LEGACY, &V1, &[])
 }
 
-pub(super) fn legacy(db: &Connection) -> Result<bool> {
-    let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    match version {
-        LEGACY => Ok(true),
-        VERSION => Ok(false),
-        _ => anyhow::bail!("unsupported SQLite schema version {version}"),
-    }
+pub(super) fn version(db: &Connection) -> Result<i64> {
+    Ok(db.query_row("PRAGMA user_version", [], |row| row.get(0))?)
 }
 
 fn verify_schema(
@@ -133,7 +146,7 @@ fn verify_schema(
     tables: &[(&str, &str)],
     indexes: &[(&str, &str)],
 ) -> Result<()> {
-    let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    let version = version(db)?;
     ensure!(
         version == expected,
         "unsupported SQLite schema version {version}"
@@ -260,12 +273,9 @@ pub(super) fn connect(path: &Path, access: Access) -> Result<Connection> {
         !db.is_readonly(MAIN_DB)?,
         "SQLite database is read-only at {path:?}"
     );
-    // Bound SQLite's own row and string allocations, allowing space for
-    // columns alongside the signed document and SQLite record headers.
-    db.set_limit(
-        Limit::SQLITE_LIMIT_LENGTH,
-        i32::try_from(MAX_EVENT_BYTES * 2)?,
-    )?;
+    // Allow a 64 KiB discovery event plus row headers and identifying
+    // columns. Individual document decoders enforce tighter limits.
+    db.set_limit(Limit::SQLITE_LIMIT_LENGTH, 128 * 1024)?;
     db.execute_batch(
         "PRAGMA trusted_schema = OFF; PRAGMA foreign_keys = ON; PRAGMA synchronous = EXTRA;",
     )?;

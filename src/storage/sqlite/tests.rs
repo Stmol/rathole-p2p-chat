@@ -77,6 +77,36 @@ impl Repository {
 }
 
 #[test]
+fn linked_device_cannot_replay_or_renew_past_a_discovered_withdrawal() {
+    let dir = directory();
+    let path = dir.path().join("store.db");
+    let keys = Keys::generate();
+    let primary = SecretKey::generate();
+    let secondary = SecretKey::generate();
+    let peer = peer_id_from_secret(&secondary);
+    let now = Timestamp::now().as_secs();
+    let first = roster(&keys, &[&primary, &secondary], &[], now - 2);
+    let account = first.account();
+    let local = LocalIdentity::new(account, peer.clone(), Role::Linked(first.json())).unwrap();
+    let mut repo = Repository::create(&path, &local).unwrap();
+    let withdrawn = roster(&keys, &[&primary], &[peer], now);
+    let evidence =
+        crate::network::discovery::evidence::Evidence::parse(account, &withdrawn.json()).unwrap();
+    let prior = repo.load().unwrap();
+    let recorded = repo.remember(&prior, account, &[evidence]).unwrap();
+    assert_eq!(recorded.local, local);
+    drop(repo);
+
+    let mut repo = Repository::open(&path).unwrap();
+    for revision in [now - 2, now - 1] {
+        let stale = test_roster(&keys, &[&primary, &secondary], &[], revision);
+        let error = repo.link(&local, stale).unwrap_err();
+        assert!(error.to_string().contains("retained discovery evidence"));
+        assert_eq!(repo.load().unwrap(), recorded);
+    }
+}
+
+#[test]
 fn sqlite_sidecars_cannot_be_database_names() {
     let dir = directory();
     let original = dir.path().join("store.db");
@@ -109,7 +139,7 @@ fn private_creation_and_reopen_enforce_sqlite_policy() {
         };
         let db = repo.connection.as_ref().unwrap();
         let integer = |sql| db.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
-        assert_eq!(integer("PRAGMA user_version"), 2);
+        assert_eq!(integer("PRAGMA user_version"), 3);
         assert_eq!(integer("PRAGMA foreign_keys"), 1);
         assert_eq!(integer("PRAGMA synchronous"), 3);
         assert_eq!(integer("PRAGMA busy_timeout"), 0);

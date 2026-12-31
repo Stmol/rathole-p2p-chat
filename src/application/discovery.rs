@@ -1,5 +1,9 @@
-//! Explicit Nostr operations. Lookup never opens a local profile. Publishing
+//! Explicit Nostr operations. CLI lookup never opens a local profile. CLI publishing
 //! holds the same exclusive lock as offline roster issuance through relay OK.
+
+pub mod lookup;
+pub mod publication;
+pub mod sharing;
 
 use std::io::Write;
 
@@ -12,10 +16,10 @@ use nostr::{
 use super::{exclusive_identity, invitations};
 use crate::{
     cli::DiscoverCommand,
-    domain::identity::AccountId,
+    domain::{identity::AccountId, nostr::Relay},
     invitation::{Change, VerifiedInvitation},
     network::{
-        discovery::{Profile, Relay},
+        discovery::{DEADLINE, Profile, evidence::Evidence},
         nip05::Identifier,
     },
     storage::{account::Identity, sqlite::Repository},
@@ -56,12 +60,7 @@ pub(super) async fn run(command: DiscoverCommand) -> Result<()> {
         }
         DiscoverCommand::Lookup { identifier, relay } => {
             let relay = Relay::parse(&relay)?;
-            invitations::inspect(
-                Target::resolve(&identifier)
-                    .await?
-                    .lookup(&relay, None)
-                    .await?,
-            )
+            invitations::inspect(lookup_one(&identifier, &relay, None).await?.roster)
         }
         DiscoverCommand::Add {
             identifier,
@@ -70,10 +69,31 @@ pub(super) async fn run(command: DiscoverCommand) -> Result<()> {
         } => {
             let relay = Relay::parse(&relay)?;
             let expected = AccountId::parse_npub(&expected_npub)?;
-            let target = Target::resolve(&identifier).await?;
-            invitations::accept(target.lookup(&relay, Some(expected)).await?, expected)
+            let found = lookup_one(&identifier, &relay, Some(expected)).await?;
+            invitations::accept(found.roster, expected, found.profile)
         }
     }
+}
+
+#[derive(Debug)]
+struct Lookup {
+    roster: VerifiedInvitation,
+    profile: Option<Evidence>,
+}
+
+async fn lookup_one(
+    identifier: &str,
+    relay: &Relay,
+    expected: Option<AccountId>,
+) -> Result<Lookup> {
+    tokio::time::timeout(DEADLINE, async {
+        Target::resolve(identifier)
+            .await?
+            .lookup(relay, expected)
+            .await
+    })
+    .await
+    .context("discovery deadline exceeded")?
 }
 
 enum Target {
@@ -90,11 +110,7 @@ impl Target {
         }
     }
 
-    async fn lookup(
-        self,
-        relay: &Relay,
-        expected: Option<AccountId>,
-    ) -> Result<VerifiedInvitation> {
+    async fn lookup(self, relay: &Relay, expected: Option<AccountId>) -> Result<Lookup> {
         let account = match &self {
             Self::Key(key) => *key,
             Self::Name(mapping) => mapping.account,
@@ -105,13 +121,19 @@ impl Target {
                 "discovery key does not match expected npub"
             );
         }
-        if let Self::Name(mapping) = self {
-            ensure!(
-                matches!(mapping.profile(relay).await?, Profile::Matching),
-                "missing signed NIP-05 profile on the selected relay"
-            );
-        }
-        relay.roster(account).await
+        let profile = match self {
+            Self::Name(mapping) => match mapping.profile(relay).await? {
+                Profile::Matching(proof) => Some(proof),
+                Profile::Missing => {
+                    anyhow::bail!("missing signed NIP-05 profile on the selected relay")
+                }
+            },
+            Self::Key(_) => None,
+        };
+        Ok(Lookup {
+            roster: relay.roster(account).await?,
+            profile,
+        })
     }
 }
 
@@ -139,7 +161,7 @@ async fn publish(
             "domain mapping does not match local account"
         );
         match mapping.profile(relay).await? {
-            Profile::Matching => None,
+            Profile::Matching(_) => None,
             Profile::Missing => {
                 writeln!(
                     std::io::stderr().lock(),
@@ -154,7 +176,7 @@ async fn publish(
     };
     writeln!(
         std::io::stderr().lock(),
-        "Publishing {} exposes all active and withdrawn device IDs publicly.",
+        "Publishing {} exposes all active and withdrawn device IDs publicly. Others may retain copies.",
         identity.account_id.npub()
     )?;
     let roster = invitations::issue(repository, identity, Change::Renew, Timestamp::now())?;

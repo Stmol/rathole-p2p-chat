@@ -196,3 +196,246 @@ async fn verifies_complete_roster_history_and_rejects_bad_snapshots() {
         task.await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn approved_wss_uses_pinned_socket_and_original_hostname() {
+    let hint = RelayHint::parse("wss://relay.test").unwrap();
+    for host in ["relay.test", "wrong.test"] {
+        let (tls, listener, destination) = crate::network::nip05::tests::tls_fixture(host)
+            .await
+            .unwrap();
+        let server = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            let handshake = tls.accept(socket).await;
+            if host == "wrong.test" {
+                assert!(handshake.is_err());
+                return;
+            }
+            let stream = handshake.unwrap();
+            assert_eq!(stream.get_ref().1.server_name(), Some("relay.test"));
+            accept_hdr_async(stream, |req: &Request, response| {
+                assert_eq!(req.headers()["host"], "relay.test");
+                Ok(response)
+            })
+            .await
+            .unwrap();
+        };
+        let (client, ()) = tokio::join!(handshake(hint.relay(), destination), server);
+        assert_eq!(client.is_ok(), host == "relay.test");
+    }
+}
+
+async fn query_pair(
+    account: AccountId,
+    first: Vec<String>,
+    second: Vec<String>,
+    kind: Kind,
+) -> Observations {
+    let (a, server_a) = server(first).await;
+    let (b, server_b) = server(second).await;
+    let deadline = Instant::now() + DEADLINE;
+    let (a, b) = tokio::join!(
+        subscribe(&a, account, kind, deadline),
+        subscribe(&b, account, kind, deadline)
+    );
+    server_a.await.unwrap();
+    server_b.await.unwrap();
+    Observations {
+        account,
+        subscriptions: vec![a, b],
+    }
+}
+
+#[tokio::test]
+async fn stronger_signed_evidence_survives_bad_tails_and_requires_a_complete_successor() {
+    use crate::{invitation::test_roster, network::identity::peer_id_from_secret};
+    let keys = Keys::generate();
+    let account = AccountId::from_public_key(keys.public_key()).unwrap();
+    let primary = iroh::SecretKey::generate();
+    let secondary = iroh::SecretKey::generate();
+    let now = Timestamp::from_secs(500);
+    let initial = test_roster(&keys, &[&primary, &secondary], &[], 100)
+        .into_verified(now)
+        .unwrap();
+    let withdrawal = |revision| {
+        test_roster(
+            &keys,
+            &[&primary],
+            &[peer_id_from_secret(&secondary)],
+            revision,
+        )
+        .into_verified(Timestamp::from_secs(revision))
+        .unwrap()
+    };
+    let r2 = withdrawal(200);
+    let r3 = withdrawal(300);
+    let first = vec![reply(initial.event()), eose()];
+    for tail in [
+        vec![],
+        vec!["bad".into()],
+        vec![json!(["EOSE", "wrong"]).to_string()],
+    ] {
+        for reverse in [false, true] {
+            let mut second = vec![reply(r2.event())];
+            second.extend(tail.clone());
+            let mut observations = query_pair(account, first.clone(), second, KIND).await;
+            if reverse {
+                observations.subscriptions.reverse();
+            }
+            let result = observations.select(None, &[], None, now).unwrap();
+            assert!(result.roster.is_err());
+            assert!(result.sources.iter().any(|s| matches!(
+                s.status,
+                SourceStatus::Incomplete(_) | SourceStatus::Invalid(_)
+            )));
+            for (event, accepted) in [(&initial, false), (&r2, true), (&r3, true)] {
+                let next = query_pair(
+                    account,
+                    vec![reply(event.event()), eose()],
+                    vec![reply(r2.event())],
+                    KIND,
+                )
+                .await;
+                assert_eq!(
+                    next.select(None, &result.barriers, None, now)
+                        .unwrap()
+                        .roster
+                        .is_ok(),
+                    accepted
+                );
+            }
+        }
+    }
+    let sign = |body: String| {
+        EventBuilder::new(KIND, body)
+            .tag(Tag::identifier(IDENTIFIER))
+            .custom_created_at(Timestamp::from_secs(200))
+            .finalize(&keys)
+            .unwrap()
+    };
+    let content: Value = serde_json::from_str(&r2.event().content).unwrap();
+    let invalid_consent = r2.event().content.replace(
+        content["devices"][0]["consent"].as_str().unwrap(),
+        &"00".repeat(64),
+    );
+    let invalid_consent = sign(invalid_consent);
+    assert!(
+        VerifiedInvitation::parse(&serde_json::to_string(&invalid_consent).unwrap())
+            .unwrap_err()
+            .to_string()
+            .contains("consent")
+    );
+    let mut forged = r2.event().clone();
+    forged.content.push(' ');
+    let other = VerifiedInvitation::issue(&Keys::generate(), &primary, now).unwrap();
+    for (event, accepted) in [
+        (forged, true),
+        (other.event().clone(), true),
+        (sign("{}".into()), false),
+        (invalid_consent, false),
+        (withdrawal(501).event().clone(), false),
+    ] {
+        let result = query_pair(account, first.clone(), vec![reply(&event)], KIND)
+            .await
+            .select(None, &[], None, now)
+            .unwrap();
+        assert_eq!(result.roster.is_ok(), accepted);
+        if accepted {
+            assert!(matches!(result.sources[1].status, SourceStatus::Invalid(_)));
+        }
+    }
+    let reset = VerifiedInvitation::issue(&keys, &primary, Timestamp::from_secs(300)).unwrap();
+    let result = query_pair(
+        account,
+        vec![reply(reset.event()), eose()],
+        vec![eose()],
+        KIND,
+    )
+    .await
+    .select(Some(&r2), &[], None, now)
+    .unwrap();
+    assert!(result.roster.is_err());
+    let conflict = query_pair(
+        account,
+        vec![reply(reset.event()), eose()],
+        vec![reply(r3.event())],
+        KIND,
+    )
+    .await
+    .select(None, &[], None, now)
+    .unwrap();
+    assert!(conflict.roster.is_err());
+    assert_eq!(conflict.barriers.len(), 2);
+}
+
+#[tokio::test]
+async fn a_name_requires_unique_latest_signed_metadata_and_its_own_complete_source() {
+    let keys = Keys::generate();
+    let account = AccountId::from_public_key(keys.public_key()).unwrap();
+    let name = crate::network::nip05::Identifier::parse("amy@example.test").unwrap();
+    let profile = |revision, identifier: &str| {
+        EventBuilder::new(Kind::Metadata, json!({"nip05":identifier}).to_string())
+            .custom_created_at(Timestamp::from_secs(revision))
+            .finalize(&keys)
+            .unwrap()
+    };
+    let current = profile(100, name.as_str());
+    for (other, complete, accepted) in [
+        (current.clone(), false, true),
+        (profile(100, "other"), true, false),
+        (profile(101, "other"), true, false),
+        (profile(101, name.as_str()), false, false),
+        (profile(101, name.as_str()), true, true),
+    ] {
+        let mut second = vec![reply(&other)];
+        if complete {
+            second.push(eose())
+        }
+        let observations = query_pair(
+            account,
+            vec![reply(&current), eose()],
+            second,
+            Kind::Metadata,
+        )
+        .await;
+        let result = observations
+            .select(None, &[], Some(&name), Timestamp::from_secs(101))
+            .unwrap();
+        assert_eq!(matches!(result.profile, Ok(Profile::Matching(_))), accepted);
+    }
+}
+
+#[tokio::test]
+async fn deadline_drops_socket_but_keeps_authenticated_events() {
+    let keys = Keys::generate();
+    let now = Timestamp::now();
+    let roster = VerifiedInvitation::issue(&keys, &iroh::SecretKey::generate(), now).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay = Relay::parse(&format!("ws://{}", listener.local_addr().unwrap())).unwrap();
+    let key = roster.account();
+    let client =
+        tokio::spawn(async move { subscribe(&relay, key, KIND, Instant::now() + DEADLINE).await });
+    let mut server = tokio_tungstenite::accept_async(listener.accept().await.unwrap().0)
+        .await
+        .unwrap();
+    server.next().await.unwrap().unwrap();
+    server
+        .send(Message::text(reply(roster.event())))
+        .await
+        .unwrap();
+    // A pong proves the subscription already consumed the preceding event.
+    server
+        .send(Message::Ping(Default::default()))
+        .await
+        .unwrap();
+    assert!(matches!(server.next().await, Some(Ok(Message::Pong(_)))));
+    tokio::time::pause();
+    tokio::time::advance(DEADLINE).await;
+    let subscription = client.await.unwrap();
+    assert!(matches!(
+        subscription.source.status,
+        SourceStatus::Incomplete(_)
+    ));
+    assert_eq!(subscription.events[0].event().id, roster.event().id);
+    assert!(!matches!(server.next().await, Some(Ok(_))));
+}
