@@ -171,6 +171,7 @@ impl TuiApp {
         Self::new(
             TuiData {
                 own_peer_id: peer_id_from_secret(&iroh::SecretKey::from_bytes(&[1; 32])),
+                own_account_id: crate::tui::tests::account_id(),
                 contacts: Vec::new(),
                 relays: Vec::new(),
                 transport_mode: IrohPathMode::Auto,
@@ -200,10 +201,18 @@ impl TuiApp {
         });
     }
 
-    pub(crate) fn show_first_run_identity(&mut self) {
-        self.overlay.overlay = Some(Overlay::FirstRunIdentity {
+    pub(crate) fn show_identity(&mut self) {
+        self.overlay.overlay = Some(Overlay::Identity {
             peer_id: self.data.own_peer_id.clone(),
+            account_id: self.data.own_account_id,
         });
+    }
+
+    fn copy_own_peer_id(&mut self) {
+        self.pending_effect = Some(UiEffect::CopyText(
+            self.data.own_peer_id.as_str().to_owned(),
+        ));
+        self.overlay.overlay = None;
     }
 
     pub(crate) fn input_context(&self) -> InputContext {
@@ -528,6 +537,7 @@ impl TuiApp {
                         let removable = Self::menu_action_enabled(&self.data, &action);
                         actions.push((action, "Remove contact", removable));
                     }
+                    actions.push((MenuAction::ShowIdentity, "My identity", true));
                     Some(actions)
                 }
                 SidebarTab::Relays => {
@@ -587,7 +597,10 @@ impl TuiApp {
 
     fn menu_action_enabled(data: &TuiData, action: &MenuAction) -> bool {
         match action {
-            MenuAction::CopyOwnId | MenuAction::AddContact | MenuAction::AddRelay => true,
+            MenuAction::CopyOwnId
+            | MenuAction::ShowIdentity
+            | MenuAction::AddContact
+            | MenuAction::AddRelay => true,
             MenuAction::SetTransportMode(mode) => data.transport_mode != *mode,
             MenuAction::ToggleRelay(url) => data.relays.iter().any(|relay| &relay.url == url),
             MenuAction::Reconnect(id)
@@ -608,15 +621,6 @@ impl TuiApp {
     }
 
     fn update_overlay(&mut self, action: Action) {
-        if matches!(self.overlay.overlay, Some(Overlay::FirstRunIdentity { .. })) {
-            if action == Action::Activate
-                && let Some(Overlay::FirstRunIdentity { peer_id }) = self.overlay.overlay.take()
-            {
-                self.pending_effect = Some(UiEffect::CopyText(peer_id.as_str().to_owned()));
-            }
-            return;
-        }
-
         if matches!(self.overlay.overlay, Some(Overlay::AddContact { .. })) {
             self.update_add_contact(action);
             return;
@@ -641,18 +645,15 @@ impl TuiApp {
                 _ => {}
             },
             Action::Activate => match self.overlay.overlay.clone() {
+                Some(Overlay::Identity { .. }) => self.copy_own_peer_id(),
                 Some(Overlay::Context(menu)) => {
                     if let Some((action, _, _)) = menu.actions.get(menu.selected).cloned() {
                         if !Self::menu_action_enabled(&self.data, &action) {
                             return;
                         }
                         match action {
-                            MenuAction::CopyOwnId => {
-                                self.pending_effect = Some(UiEffect::CopyText(
-                                    self.data.own_peer_id.as_str().to_owned(),
-                                ));
-                                self.overlay.overlay = None;
-                            }
+                            MenuAction::CopyOwnId => self.copy_own_peer_id(),
+                            MenuAction::ShowIdentity => self.show_identity(),
                             MenuAction::AddContact => {
                                 self.open_add_contact();
                             }
@@ -858,7 +859,10 @@ impl TuiApp {
                 self.pending_effect = Some(UiEffect::RemoveRelay { url });
             }
             MenuAction::ClearChat(id) => self.apply_command(UiCommand::ClearChat(id)),
-            MenuAction::CopyOwnId | MenuAction::AddContact | MenuAction::AddRelay => {}
+            MenuAction::CopyOwnId
+            | MenuAction::ShowIdentity
+            | MenuAction::AddContact
+            | MenuAction::AddRelay => {}
         }
     }
 
@@ -1266,16 +1270,10 @@ mod tests {
     }
 
     fn app_with_own_peer_and_contacts(own: PeerId, contacts: Vec<ContactView>) -> TuiApp {
-        TuiApp::new(
-            TuiData {
-                own_peer_id: own,
-                contacts,
-                relays: Vec::new(),
-                transport_mode: IrohPathMode::Auto,
-                chats: Default::default(),
-            },
-            UiConfig::default(),
-        )
+        let mut app = TuiApp::demo();
+        app.data.own_peer_id = own;
+        app.data.contacts = contacts;
+        app
     }
 
     #[test]
@@ -1291,7 +1289,7 @@ mod tests {
                 .iter()
                 .map(|(_, label, _)| *label)
                 .collect::<Vec<_>>(),
-            vec!["Copy my ID", "Add contact"]
+            vec!["Copy my ID", "Add contact", "My identity"]
         );
     }
 
@@ -1361,20 +1359,28 @@ mod tests {
     }
 
     #[test]
-    fn first_bootstrap_requires_identity_acknowledgement() {
+    fn identity_can_be_reopened_and_dismissed_without_copying() {
         let own = peer_id_for_test(20);
         let mut app = app_with_own_peer(own.clone());
-        app.show_first_run_identity();
-        assert!(matches!(
-            app.overlay_props().overlay,
-            Some(Overlay::FirstRunIdentity { .. })
-        ));
+        app.show_identity();
+        let identity = Overlay::Identity {
+            peer_id: own.clone(),
+            account_id: app.data.own_account_id,
+        };
+        assert_eq!(app.overlay_props().overlay, Some(&identity));
         app.update(Action::Activate);
         assert!(!app.overlay_open());
         assert_eq!(
             app.take_effect(),
             Some(UiEffect::CopyText(own.as_str().to_owned()))
         );
+        app.update(Action::OpenContextMenu);
+        app.update(Action::Navigate(-1));
+        app.update(Action::Activate);
+        assert_eq!(app.overlay_props().overlay, Some(&identity));
+        app.update(Action::CloseOverlay);
+        assert!(!app.overlay_open());
+        assert_eq!(app.take_effect(), None);
     }
 
     #[test]
@@ -2170,11 +2176,11 @@ mod tests {
     #[test]
     fn first_run_allows_quit_before_acknowledgement() {
         let mut app = app_with_own_peer(peer_id_for_test(22));
-        app.show_first_run_identity();
+        app.show_identity();
         app.update(Action::Quit);
         assert!(matches!(
             app.overlay_props().overlay,
-            Some(Overlay::FirstRunIdentity { .. })
+            Some(Overlay::Identity { .. })
         ));
         assert!(app.should_quit);
     }

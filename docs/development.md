@@ -77,16 +77,22 @@ cargo test --locked --all-targets --all-features
 
 ## Development storage profile
 
-The normal profile uses the operating-system keychain for the device secret. `just dev` sets `RATHOLE_STORAGE_PROFILE=dev`, avoids the OS keychain, and uses a separate file-backed development identity.
+The normal profile stores independent Iroh device and Nostr account secrets in the operating-system keychain. `just dev` sets `RATHOLE_STORAGE_PROFILE=dev`, avoids the OS keychain, and uses a separate file-backed development identity.
 
 The development profile stores its identity and contacts under:
 
 ```text
 ~/.config/rathole/device.key
+~/.config/rathole/account.npub
+~/.config/rathole/identity.lock
 ~/.config/rathole/contacts.toml
 ```
 
-`device.key` contains exactly 32 raw bytes. On Unix it is created with owner-only `0600` permissions. It is intentionally not encrypted: never copy, share, commit, or synchronize it. Deleting the file creates a new development peer ID. Development logs created by `just dev` remain under `target/debug/rathole-logs/`.
+`device.key` contains exactly 32 raw bytes. On Unix it is created with owner-only `0600` permissions. It is intentionally unencrypted. Never copy, share, commit, or synchronize it. Development derives a separate Nostr key in memory using HKDF-SHA256 with no salt and info `rathole/dev/nostr-account/v1`. Anyone with this file controls both development identities. Use disposable accounts only.
+
+Both profiles lock `identity.lock` during bootstrap and pin the public account in `account.npub` in the profile directory. Missing or inconsistent account credentials stop startup. The public marker cannot recover a lost secret. To discard **both** development identities intentionally, stop all development clients and remove both development `device.key` and `account.npub`. This permanently changes the peer ID and account on next launch. Never delete the marker to bypass a mismatch on a valued identity.
+
+Development logs created by `just dev` remain under `target/debug/rathole-logs/`.
 
 Each launch writes two diagnostic files: the application JSONL log and, next to it, the Iroh trace (`.trace.log`) described in [`diagnostics.md`](diagnostics.md). The normal profile uses the platform-specific Rathole data directory for contacts and both log files. The application prints the exact paths before entering the TUI.
 

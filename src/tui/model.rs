@@ -10,7 +10,7 @@ use std::{collections::BTreeMap, time::Instant};
 use crate::domain::{
     connection::{ContactConnectionState, ContactRecovery, SelectedPath},
     contact::Contact,
-    identity::PeerId,
+    identity::{AccountId, PeerId},
     relay::RelaySource,
 };
 use crate::network::chat::IrohPathMode;
@@ -136,6 +136,8 @@ pub struct MessageView {
 pub struct TuiData {
     /// Local peer identity displayed and shared by the user.
     pub own_peer_id: PeerId,
+    /// Public Nostr identity, separate from the endpoint used for chat.
+    pub own_account_id: AccountId,
     /// Contact rows in local configuration order.
     pub contacts: Vec<ContactView>,
     /// Relay rows in local configuration order.
@@ -157,23 +159,14 @@ impl TuiData {
     /// session diagnostic starts empty because none of it is persisted.
     pub fn from_configuration(
         own_peer_id: PeerId,
+        own_account_id: AccountId,
         contacts: Vec<Contact>,
         relays: Vec<RelayView>,
         transport_mode: IrohPathMode,
     ) -> Self {
-        let mut data = Self::from_contacts(own_peer_id, contacts);
-        data.relays = relays;
-        data.transport_mode = transport_mode;
-        data
-    }
-
-    /// Builds a view with contacts only, used by previews and unit fixtures.
-    ///
-    /// The transport mode defaults to [`IrohPathMode::Auto`] and no relay rows are
-    /// present, matching an application state before configuration is applied.
-    pub fn from_contacts(own_peer_id: PeerId, contacts: Vec<Contact>) -> Self {
         Self {
             own_peer_id,
+            own_account_id,
             contacts: contacts
                 .into_iter()
                 .map(|contact| {
@@ -182,8 +175,8 @@ impl TuiData {
                     view
                 })
                 .collect(),
-            relays: Vec::new(),
-            transport_mode: IrohPathMode::Auto,
+            relays,
+            transport_mode,
             chats: BTreeMap::new(),
         }
     }
@@ -263,12 +256,20 @@ mod tests {
     }
 
     #[test]
-    fn from_contacts_marks_startup_contacts_as_connecting() {
+    fn from_configuration_marks_startup_contacts_as_connecting() {
         let own = peer_id_from_secret(&iroh::SecretKey::from_bytes(&[40; 32]));
         let peer = peer_id_from_secret(&iroh::SecretKey::from_bytes(&[41; 32]));
-        let data = TuiData::from_contacts(own.clone(), vec![Contact::new(peer.clone())]);
+        let account = crate::tui::tests::account_id();
+        let data = TuiData::from_configuration(
+            own.clone(),
+            account,
+            vec![Contact::new(peer.clone())],
+            Vec::new(),
+            IrohPathMode::Auto,
+        );
 
         assert_eq!(data.own_peer_id, own);
+        assert_eq!(data.own_account_id, account);
         assert_eq!(data.contacts.len(), 1);
         assert_eq!(data.contacts[0].peer_id, peer);
         assert_eq!(

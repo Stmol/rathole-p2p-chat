@@ -25,6 +25,8 @@ pub struct Cli {
 /// still direct the user to the TUI instead of executing a separate workflow.
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Initialise the local Nostr account if needed and print its public npub offline.
+    Account,
     /// Manage the local one-way contact list.
     Contacts,
     /// Inspect and manage relay configuration.

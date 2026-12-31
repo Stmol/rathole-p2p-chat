@@ -6,15 +6,27 @@ The first client is a Rust terminal application. Future compatible clients may b
 
 ## Current MVP
 
-- The Rust TUI uses this installation's Iroh `EndpointId` as its displayed peer ID.
+- Each profile has a local Nostr account and an Iroh peer ID for this installation. Use the Iroh peer ID to add contacts and chat.
 - Contacts are local and one-way. Adding a contact stores an ID locally; it does not prove that the peer is online or reachable.
 - Two running clients can exchange 1:1 text online through the Iroh chat transport.
 - Each contact session reconnects on its own. A failed connection attempt or a lost connection schedules a bounded, jittered retry, and the session recovers without a restart once the peer becomes reachable again.
 - The Relays tab controls the transport mode and saved relay list. Changing either rebuilds the endpoint with the same peer ID and re-establishes contact sessions. The runtime mode lasts until exit. Startup uses `RATHOLE_IROH_PATH_MODE` or defaults to `auto`.
 - `Delivered` means the remote Rathole runtime accepted the message. It is not a read receipt and does not make the message durable.
 - `Unconfirmed` means no valid receipt arrived. The other person may still see the text. Rathole never resends it automatically.
-- Messages, drafts, delivery states, unread counts, and connection state are in memory and disappear on restart. There is no offline delivery, re-delivery of messages with unknown outcomes, durable history, presence, multi-device sync, user account, or file transfer yet.
-- The normal profile stores the device secret in the operating-system keychain. Never copy or share that secret; use `just dev` for local testing.
+- Messages, drafts, delivery states, unread counts, and connection state are in memory and disappear on restart. There is no offline delivery, re-delivery of messages with unknown outcomes, durable history, presence, multi-device sync, or file transfer yet.
+- The normal profile stores separate account and device secrets in the operating-system keychain. Never copy or share either secret. Use `just dev` for local testing.
+
+### Local account (unreleased)
+
+The first launch of the TUI or `rathole account` creates a local Nostr account.
+Run `rathole account` to print its full public identifier (`npub`) offline.
+For the same profile as `just dev`, use `RATHOLE_STORAGE_PROFILE=dev cargo run -- account`.
+The development account depends on the development device key. The public
+identifier alone cannot restore a lost account.
+
+In the Contacts list, press `x` and choose **My identity** to see both IDs.
+Press `Enter` to copy the Iroh peer ID or `Esc` to close without copying.
+Creating an account does not publish it to Nostr or change existing contacts.
 
 ### Transport modes
 

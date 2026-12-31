@@ -7,21 +7,20 @@
 
 mod chat_session;
 
-use std::env;
+use std::{env, path::PathBuf};
 
 use anyhow::{Context, Result};
-use iroh::SecretKey;
 use zeroize::Zeroizing;
 
 use crate::{
     cli::{Cli, Command},
-    domain::{identity::PeerId, relay::built_in_relays},
+    domain::relay::built_in_relays,
     logging::{self, LogFields, Logger},
     network::chat::{ChatTransportConfig, IrohPathMode, PATH_MODE_ENV},
     network::identity::{generate_secret, peer_id_from_secret, restore_secret},
     storage::{
-        ContactRepository, DeviceKeyStore, RelayRepository, STORAGE_PROFILE_ENV, StorageProfile,
-        TomlContactRepository, TomlRelayRepository,
+        ContactRepository, RelayRepository, STORAGE_PROFILE_ENV, StorageProfile,
+        TomlContactRepository, TomlRelayRepository, account,
     },
     tracing_log,
     tui::{self, RelayView, TuiData},
@@ -29,52 +28,23 @@ use crate::{
 
 use chat_session::{ChatSession, ChatSessionStartup};
 
-/// Local identity produced by startup.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct BootstrapData {
-    /// Canonical local peer identity exposed by the current MVP.
-    pub peer_id: PeerId,
-    /// Whether this invocation created and persisted a new device identity.
-    pub created: bool,
+fn storage_profile() -> Result<StorageProfile> {
+    let value = match env::var(STORAGE_PROFILE_ENV) {
+        Ok(value) => Some(value),
+        Err(env::VarError::NotPresent) => None,
+        Err(env::VarError::NotUnicode(_)) => anyhow::bail!("{STORAGE_PROFILE_ENV} must be Unicode"),
+    };
+    StorageProfile::from_env_value(value.as_deref())
 }
 
-/// Loads an existing device secret or creates and persists a new one.
-///
-/// The returned [`BootstrapData`] describes the secret that the transport will
-/// use. New secret bytes stay wrapped in `Zeroizing` until they reach the key
-/// store; the Iroh key handed back to the caller is then owned by the session.
-fn bootstrap_identity<K: DeviceKeyStore + ?Sized>(
-    keys: &mut K,
-) -> Result<(BootstrapData, SecretKey)> {
-    if let Some(bytes) = keys.load()? {
-        let secret = restore_secret(bytes.as_ref())?;
-        return Ok((
-            BootstrapData {
-                peer_id: peer_id_from_secret(&secret),
-                created: false,
-            },
-            secret,
-        ));
-    }
-
-    let secret = generate_secret();
-    let bytes = Zeroizing::new(secret.to_bytes());
-    keys.save(&bytes)?;
-    Ok((
-        BootstrapData {
-            peer_id: peer_id_from_secret(&secret),
-            created: true,
-        },
-        secret,
-    ))
-}
-
-/// Bootstraps only the identity portion of startup.
-///
-/// Used by tests and callers that inspect first-run behavior without starting
-/// logging, storage repositories, or the TUI.
-pub fn bootstrap<K: DeviceKeyStore + ?Sized>(keys: &mut K) -> Result<BootstrapData> {
-    Ok(bootstrap_identity(keys)?.0)
+fn bootstrap_identity() -> Result<(PathBuf, account::Identity)> {
+    let profile = storage_profile()?;
+    let directory = profile.data_dir()?;
+    let identity = account::bootstrap(profile, &directory, || {
+        Zeroizing::new(generate_secret().to_bytes())
+    })
+    .with_context(|| format!("could not initialise identity in {}", directory.display()))?;
+    Ok((directory, identity))
 }
 
 /// Runs the selected CLI command, and for the default command the full TUI
@@ -90,19 +60,25 @@ pub async fn run(cli: Cli) -> Result<()> {
             print!("Creating your peer identity…");
             use std::io::Write;
             std::io::stdout().flush()?;
-            let profile_value = env::var(STORAGE_PROFILE_ENV).ok();
-            let storage_profile = StorageProfile::from_env_value(profile_value.as_deref())?;
-            let data_dir = storage_profile.data_dir()?;
-            let mut keys = storage_profile.device_key_store(&data_dir)?;
-            let (bootstrap, secret_key) = bootstrap_identity(keys.as_mut())?;
-            let logger = Logger::init(&data_dir, &bootstrap.peer_id)?;
+            let (
+                data_dir,
+                account::Identity {
+                    device,
+                    created,
+                    account_id,
+                },
+            ) = bootstrap_identity()?;
+            let secret_key = restore_secret(device.as_ref())?;
+            drop(device);
+            let peer_id = peer_id_from_secret(&secret_key);
+            let logger = Logger::init(&data_dir, &peer_id)?;
             let trace_path = tracing_log::init(logger.path())?;
             eprintln!("Rathole debug log: {}", logger.path().display());
             eprintln!("Rathole iroh trace: {}", trace_path.display());
             logging::log_event(
                 "application",
                 "identity_ready",
-                LogFields::default().detail("created", bootstrap.created.to_string()),
+                LogFields::default().detail("created", created.to_string()),
             );
             println!();
             let repository = TomlContactRepository::new(data_dir.join("contacts.toml"));
@@ -142,7 +118,8 @@ pub async fn run(cli: Cli) -> Result<()> {
                 LogFields::default().detail("path_mode", path_mode.as_str()),
             );
             let data = TuiData::from_configuration(
-                bootstrap.peer_id,
+                peer_id,
+                account_id,
                 contacts.clone(),
                 relay_views(&relays),
                 path_mode,
@@ -163,7 +140,7 @@ pub async fn run(cli: Cli) -> Result<()> {
             )
             .await?;
             logging::log_event("application", "chat_session_started", LogFields::default());
-            let tui_result = tui::run(data, effect_tx, command_rx, bootstrap.created);
+            let tui_result = tui::run(data, effect_tx, command_rx, created);
             logging::log_event(
                 "application",
                 "tui_finished",
@@ -183,10 +160,19 @@ pub async fn run(cli: Cli) -> Result<()> {
             shutdown_result
         }
         Some(Command::Relays) => print_relays(cli_command_path_mode()?),
-        Some(command) => {
+        Some(Command::Account) => {
+            let account = bootstrap_identity()?.1.account_id;
+            println!("{}", account.npub());
+            Ok(())
+        }
+        Some(command @ (Command::Contacts | Command::Identity)) => {
             println!(
                 "{} is not implemented yet; launch `rathole` to open the TUI.",
-                command_name(command)
+                if matches!(command, Command::Contacts) {
+                    "contacts"
+                } else {
+                    "identity"
+                }
             );
             Ok(())
         }
@@ -200,9 +186,7 @@ pub async fn run(cli: Cli) -> Result<()> {
 /// nothing is stored yet, the shipped set is reported as the set the next launch
 /// will seed.
 fn print_relays(path_mode: IrohPathMode) -> Result<()> {
-    let profile_value = env::var(STORAGE_PROFILE_ENV).ok();
-    let storage_profile = StorageProfile::from_env_value(profile_value.as_deref())?;
-    let data_dir = storage_profile.data_dir()?;
+    let data_dir = storage_profile()?.data_dir()?;
     let repository = TomlRelayRepository::new(data_dir.join("relays.toml"));
     // A rejected file is reported as an error here exactly as it is at startup,
     // so the inspection cannot describe a state the application would refuse to run in.
@@ -291,58 +275,4 @@ fn relay_views(relays: &[crate::domain::relay::RelayServer]) -> Vec<RelayView> {
             enabled: relay.enabled,
         })
         .collect()
-}
-
-fn command_name(command: Command) -> &'static str {
-    match command {
-        Command::Contacts => "contacts",
-        Command::Relays => "relays",
-        Command::Identity => "identity",
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::cell::RefCell;
-
-    #[derive(Default)]
-    struct MemoryKeyStore {
-        secret: RefCell<Option<Zeroizing<[u8; 32]>>>,
-    }
-
-    impl DeviceKeyStore for MemoryKeyStore {
-        fn load(&self) -> Result<Option<Zeroizing<[u8; 32]>>> {
-            Ok(self.secret.borrow().clone())
-        }
-
-        fn save(&self, secret: &Zeroizing<[u8; 32]>) -> Result<()> {
-            *self.secret.borrow_mut() = Some(secret.clone());
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn bootstrap_creates_once_then_reuses_the_same_peer_id() {
-        let mut keys = MemoryKeyStore::default();
-        let first = bootstrap(&mut keys).unwrap();
-        let second = bootstrap(&mut keys).unwrap();
-
-        assert!(first.created);
-        assert!(!second.created);
-        assert_eq!(first.peer_id, second.peer_id);
-    }
-
-    #[test]
-    fn bootstrap_with_file_store_reuses_the_same_peer_id() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut keys = crate::storage::FileDeviceKeyStore::new(directory.path().join("device.key"));
-
-        let first = bootstrap(&mut keys).unwrap();
-        let second = bootstrap(&mut keys).unwrap();
-
-        assert!(first.created);
-        assert!(!second.created);
-        assert_eq!(first.peer_id, second.peer_id);
-    }
 }

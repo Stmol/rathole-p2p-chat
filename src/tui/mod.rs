@@ -70,7 +70,7 @@ fn run_loop(
 
     let mut app = TuiApp::new(data, config::UiConfig::default());
     if created {
-        app.show_first_run_identity();
+        app.show_identity();
     }
 
     let blink_interval = Duration::from_millis(500);
@@ -191,6 +191,13 @@ mod tests {
         domain::connection::ContactConnectionState, network::identity::peer_id_from_secret,
         tui::action::Action,
     };
+
+    pub(super) fn account_id() -> crate::domain::identity::AccountId {
+        crate::domain::identity::AccountId::parse_npub(
+            "npub1uy8jwk0rr09dmnx3p5fnx7ggkq0ks59kh83j0nl4zlgzkq7uz8fs08laer",
+        )
+        .expect("valid demo account")
+    }
 
     fn submitting_app() -> TuiApp {
         let mut app = TuiApp::demo();

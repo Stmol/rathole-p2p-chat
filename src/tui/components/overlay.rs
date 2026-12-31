@@ -6,13 +6,13 @@
 
 use ratatui::{
     Frame,
-    layout::Rect,
+    layout::{Constraint, Rect},
     style::{Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
 };
 
-use crate::domain::identity::PeerId;
+use crate::domain::identity::{AccountId, PeerId};
 use crate::network::chat::IrohPathMode;
 use crate::tui::{
     action::{Panel, SidebarTab},
@@ -27,6 +27,7 @@ use crate::tui::{
 pub(crate) enum MenuAction {
     /// Copies the local peer identity to the clipboard.
     CopyOwnId,
+    ShowIdentity,
     AddContact,
     /// Requests a fresh connection, including when a live path appears stuck.
     Reconnect(ContactId),
@@ -71,10 +72,11 @@ pub(crate) enum Overlay {
         /// Validation message shown below the draft.
         error: Option<String>,
     },
-    /// First-run identity modal containing the complete local endpoint ID.
-    FirstRunIdentity {
+    /// Public identifiers displayed at startup and from the Contacts menu.
+    Identity {
         /// Local peer identity offered for copying.
         peer_id: PeerId,
+        account_id: AccountId,
     },
     /// Confirmation prompt for a state-changing or destructive menu action.
     Confirm {
@@ -125,9 +127,10 @@ pub fn render_overlay(
             config,
             theme,
         ),
-        Some(Overlay::FirstRunIdentity { peer_id }) => {
-            render_first_run(frame, area, peer_id, config, theme)
-        }
+        Some(Overlay::Identity {
+            peer_id,
+            account_id,
+        }) => render_identity(frame, area, peer_id, *account_id, config, theme),
         None => {}
     }
 }
@@ -185,6 +188,7 @@ fn render_context(
                     MenuAction::RemoveRelay(_) => "built-in",
                     MenuAction::SetTransportMode(_) => "current mode",
                     MenuAction::CopyOwnId
+                    | MenuAction::ShowIdentity
                     | MenuAction::AddContact
                     | MenuAction::AddRelay
                     | MenuAction::ToggleRelay(_) => "unavailable",
@@ -335,39 +339,39 @@ fn draft_line(draft: &str, cursor: usize, width: usize, theme: &UiTheme) -> Line
     }
 }
 
-/// Renders the first-run identity/share modal.
-fn render_first_run(
+/// Both identifiers are canonical ASCII. Reserve enough rows to wrap them
+/// without truncation even at the compact layout's minimum terminal size.
+fn render_identity(
     frame: &mut Frame,
     area: Rect,
     peer_id: &PeerId,
-    _config: &OverlayConfig,
+    account_id: AccountId,
+    config: &OverlayConfig,
     theme: &UiTheme,
 ) {
     let peer = peer_id.as_str();
-    let preferred_width = (peer.chars().count() as u16).saturating_add(4).max(44);
-    let rect = modal_rect(area, preferred_width, 8);
+    let account = account_id.npub();
+    let width = config.identity_width.min(area.width);
+    let columns = usize::from(width.saturating_sub(2).max(1));
+    let rows = peer.len().div_ceil(columns) + account.len().div_ceil(columns);
+    let height = u16::try_from(rows).expect("bounded public identifiers") + 4;
+    let rect = area.centered(Constraint::Length(width), Constraint::Length(height));
     frame.render_widget(Clear, rect);
     let block = Block::new()
         .borders(Borders::ALL)
-        .title(" Peer identity ")
+        .title(" My identity ")
+        .title_bottom(" Enter Copy peer ID  Esc Close ")
         .style(Style::new().fg(theme.text).bg(theme.panel))
         .border_style(Style::new().fg(theme.blue));
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
+    let id_style = Style::new().fg(theme.text).add_modifier(Modifier::BOLD);
     frame.render_widget(
         Paragraph::new(vec![
-            Line::from("Your peer identity was created"),
-            Line::from(""),
-            Line::from("Share this Iroh EndpointId with a peer:"),
-            Line::from(Span::styled(
-                peer.to_owned(),
-                Style::new().fg(theme.text).add_modifier(Modifier::BOLD),
-            )),
-            Line::from(""),
-            Line::from(Span::styled(
-                "Press Enter to copy and continue",
-                Style::new().fg(theme.muted),
-            )),
+            Line::styled("Nostr account", Style::new().fg(theme.muted)),
+            Line::styled(account, id_style),
+            Line::styled("Iroh peer ID for chat", Style::new().fg(theme.muted)),
+            Line::styled(peer, id_style),
         ])
         .style(Style::new().bg(theme.panel))
         .wrap(Wrap { trim: false }),
@@ -391,7 +395,7 @@ fn render_confirm(
         MenuAction::ToggleRelay(_) | MenuAction::SetTransportMode(_) => "Apply this change?",
         MenuAction::Reconnect(_) => "Reconnect now?",
         MenuAction::AddRelay => "Add this relay?",
-        MenuAction::CopyOwnId | MenuAction::AddContact => "Confirm?",
+        MenuAction::CopyOwnId | MenuAction::ShowIdentity | MenuAction::AddContact => "Confirm?",
     };
     let rect = modal_rect(area, config.confirmation_width, config.confirmation_height);
     frame.render_widget(Clear, rect);
@@ -513,28 +517,37 @@ mod tests {
     }
 
     #[test]
-    fn first_run_modal_shows_complete_peer_id() {
+    fn identity_shows_both_complete_public_ids_at_supported_sizes() {
         let peer_id = peer_id_from_secret(&iroh::SecretKey::from_bytes(&[20; 32]));
-        let overlay = Overlay::FirstRunIdentity {
+        let account_id = crate::tui::tests::account_id();
+        let overlay = Overlay::Identity {
             peer_id: peer_id.clone(),
+            account_id,
         };
-        let text = render_overlay_text(
-            OverlayProps {
-                focus: Panel::List,
-                sidebar_tab: SidebarTab::Contacts,
-                overlay: Some(&overlay),
-            },
-            120,
-            30,
-        );
-        assert!(text.contains("Your peer identity was created"));
-        let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
-        assert!(
-            compact.contains(peer_id.as_str()),
-            "complete peer id missing from:\n{text}"
-        );
-        assert!(text.contains("Press Enter to copy and continue"));
-        assert!(text.contains("Share this Iroh EndpointId with a peer"));
+        for (width, height) in [(120, 30), (40, 12), (32, 10)] {
+            let text = render_overlay_text(
+                OverlayProps {
+                    focus: Panel::List,
+                    sidebar_tab: SidebarTab::Contacts,
+                    overlay: Some(&overlay),
+                },
+                width,
+                height,
+            );
+            assert!(text.contains("Nostr account"));
+            assert!(text.contains("Iroh peer ID for chat"));
+            let compact: String = text.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+            assert!(
+                compact.contains(&account_id.npub()),
+                "missing npub in {text}"
+            );
+            assert!(
+                compact.contains(peer_id.as_str()),
+                "complete peer id missing from:\n{text}"
+            );
+            assert!(text.contains("Enter Copy peer ID"));
+            assert!(text.contains("Esc Close"));
+        }
     }
 
     #[test]

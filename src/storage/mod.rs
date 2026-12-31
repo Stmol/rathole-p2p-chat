@@ -1,15 +1,14 @@
 //! Persistence boundaries for device identity, contacts, and relay configuration.
 //!
-//! Storage exposes traits so application startup can use the OS keychain in
-//! production and a file-backed profile in development. The selected profile
-//! controls only where the device secret lives; contacts and relay configuration
-//! are always file-backed documents.
+//! Profiles select secret storage and account bootstrap policy. Contacts
+//! and relays are file-backed public configuration in both profiles.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use directories::{BaseDirs, ProjectDirs};
 
+pub(crate) mod account;
 pub mod contacts_toml;
 pub mod file;
 pub mod keyring;

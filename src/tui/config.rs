@@ -188,6 +188,8 @@ impl Default for FooterConfig {
 /// Overlay/modal dimensions and internal padding.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct OverlayConfig {
+    /// Preferred width for the public account and peer IDs.
+    pub identity_width: u16,
     /// Width of context menus.
     pub context_width: u16,
     /// Width of confirmation and add-contact modals.
@@ -205,6 +207,7 @@ impl OverlayConfig {
     /// Returns the compact modal dimension preset.
     fn compact() -> Self {
         Self {
+            identity_width: 66,
             context_width: 30,
             confirmation_width: 40,
             confirmation_height: 6,
@@ -217,6 +220,7 @@ impl OverlayConfig {
 impl Default for OverlayConfig {
     fn default() -> Self {
         Self {
+            identity_width: 68,
             context_width: 36,
             confirmation_width: 48,
             confirmation_height: 7,

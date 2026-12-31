@@ -20,24 +20,26 @@ The main boundaries are:
 - `src/cli.rs` parses command-line arguments.
 - `src/application.rs` bootstraps identity, storage, logging, the chat session, and the TUI.
 - `src/domain/` contains product concepts that do not depend on Ratatui, Crossterm, filesystem access, or Iroh runtime objects.
-- `src/storage/` owns the device-key, contact, and relay-configuration repositories. The device key is the only secret stored there; contacts and relays are public configuration.
+- `src/storage/` owns credential storage, the public account pin, contacts and relay configuration.
 - `src/network/` owns the Iroh identity boundary and online chat transport.
 - `src/protocol/` owns the standalone v1 CBOR document contract. See [`src/protocol/README.md`](../src/protocol/README.md).
 - `src/tui/` owns Ratatui rendering, input mapping, local presentation state, and UI effects.
 
 ## Identity and contacts
 
-The current MVP exposes the local Iroh `EndpointId` as the peer ID shown in the TUI. The normal profile keeps the device secret in the operating-system keychain. The `just dev` profile uses a separate file-backed development identity; its storage details are in [`development.md`](development.md).
+The local Iroh `EndpointId` identifies the device. A separate Nostr `AccountId` identifies the account by its canonical NIP-19 npub. The normal profile stores two independent secrets in separate OS keychain entries. Development derives its account from its development device secret as described in [`development.md`](development.md).
+
+The TUI and `rathole account` bootstrap under an exclusive profile file lock. A public `account.npub` pin detects missing or changed account credentials. When absent, the client reuses existing credentials before generating any missing ones. It writes the canonical npub without a newline to a synced temporary file in the same directory, installs it without replacement and syncs the directory on Unix. A crash before installation leaves the credentials available for retry. Removing both the pin and the secret makes account loss indistinguishable from first use.
 
 Contacts are local and one-way. Adding a contact validates and stores an `EndpointId`; it does not prove that the peer is online, reachable, or willing to communicate. The chat transport authorises incoming traffic by comparing the authenticated Iroh peer identity with this local contact allowlist.
 
-The planned durable `UserPeerId`, recovery phrases, and multi-device identity model are not implemented in the current MVP. When that work begins, the durable user identity must remain separate from per-device Iroh transport identities.
+Both profiles refuse to create a replacement device when a public account pin exists. Local account creation grants no contact permissions and makes no Nostr network requests. An npub cannot restore lost signing access. Recovery and device linking are outside this local identity flow.
 
 ## Chat session flow
 
 For a normal TUI launch:
 
-1. The application loads or creates the local device identity.
+1. The application loads or creates the local device and account identities.
 2. It loads the local contacts and the local relay configuration, storing the shipped relay set on first run (when no configuration file exists yet), and initialises the flushed JSONL logger. A relay configuration document that does not match the supported schema is a start error naming the file and the reason — it is never repaired, migrated, or completed with defaults.
 3. It starts one `ChatSession` and one Iroh chat transport for the TUI session, using the configured transport mode.
 4. The transport creates one peer session per local contact and reports `Connecting`, `Connected`, or `Not connected` as local connection state. These states are not presence claims.

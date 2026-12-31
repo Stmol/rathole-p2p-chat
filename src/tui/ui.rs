@@ -78,8 +78,6 @@ pub fn render(frame: &mut Frame, app: &TuiApp) {
 
 #[cfg(test)]
 mod tests {
-    use crate::network::chat::IrohPathMode;
-
     use ratatui::{Terminal, backend::TestBackend};
 
     use super::*;
@@ -87,8 +85,7 @@ mod tests {
         network::identity::peer_id_from_secret,
         tui::{
             action::Panel,
-            config::UiConfig,
-            model::{ContactView, TuiData, short_peer_id},
+            model::{ContactView, short_peer_id},
         },
     };
 
@@ -98,16 +95,9 @@ mod tests {
 
     fn sample_app() -> TuiApp {
         let contact = ContactView::from_peer_id(peer_id_for_test(6));
-        TuiApp::new(
-            TuiData {
-                own_peer_id: peer_id_for_test(0),
-                contacts: vec![contact],
-                relays: Vec::new(),
-                transport_mode: IrohPathMode::Auto,
-                chats: Default::default(),
-            },
-            UiConfig::default(),
-        )
+        let mut app = TuiApp::demo();
+        app.apply_command(crate::tui::UiCommand::ContactAdded(contact));
+        app
     }
 
     #[test]

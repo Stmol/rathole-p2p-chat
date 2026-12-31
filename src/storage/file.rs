@@ -95,8 +95,9 @@ impl DeviceKeyStore for FileDeviceKeyStore {
             .write_all(secret.as_ref())
             .context("could not write the Rathole device key file")?;
         temporary
-            .flush()
-            .context("could not flush the Rathole device key file")?;
+            .as_file()
+            .sync_all()
+            .context("could not sync the temporary Rathole device key file")?;
         temporary
             .persist_noclobber(&self.path)
             .map_err(|error| error.error)
@@ -104,6 +105,15 @@ impl DeviceKeyStore for FileDeviceKeyStore {
                 format!(
                     "could not persist the Rathole device key file {}",
                     self.path.display()
+                )
+            })?;
+        #[cfg(unix)]
+        fs::File::open(parent)
+            .and_then(|directory| directory.sync_all())
+            .with_context(|| {
+                format!(
+                    "could not sync the Rathole device key directory {}",
+                    parent.display()
                 )
             })?;
         Ok(())
@@ -172,7 +182,11 @@ mod tests {
         fs::write(&path, [1_u8; 32]).unwrap();
         let store = FileDeviceKeyStore::new(&path);
 
-        assert!(store.save(&secret(2)).is_err());
+        let error = store.save(&secret(2)).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
         assert_eq!(fs::read(path).unwrap(), [1_u8; 32]);
     }
 

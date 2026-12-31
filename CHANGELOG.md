@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Each profile now has a persistent local Nostr account. Run `rathole account` to print its public `npub` offline, or open **Contacts → My identity** with `x` to see it alongside the Iroh peer ID used for chat.
+
 ## [0.1.0-alpha.2] - 2026-12-31
 
 Rathole now reconnects automatically when a peer returns. You can also reconnect manually, switch transport modes and manage relays from the TUI.
