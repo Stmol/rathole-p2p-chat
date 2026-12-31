@@ -16,7 +16,7 @@ use super::{
     ProfileLock,
     account::IdentityLock,
     friends,
-    sqlite::{Repository, Snapshot, schema::SIDECARS},
+    sqlite::{Projection, Repository, schema::SIDECARS, upgrade},
     sync_public_parent, write_public,
 };
 pub(super) use credentials::{Credentials, Session};
@@ -120,26 +120,36 @@ pub(super) fn complete(directory: &Path) -> Result<bool> {
     Ok(true)
 }
 
-pub(super) fn repository(directory: &Path) -> Result<Repository> {
+fn database_path(directory: &Path) -> Result<std::path::PathBuf> {
     let path = directory.join(DATABASE);
     ensure!(
         regular(&path, true)?,
         "missing adopted database {path:?}; restore verified profile while stopped"
     );
-    Repository::open(&path)
+    Ok(path)
 }
 
-pub(super) fn existing(
-    directory: &Path,
-    _guard: &IdentityLock,
-    credentials: &Credentials,
-) -> Result<Session> {
-    credentials.session(repository(directory)?)
+pub(super) fn repository(directory: &Path) -> Result<Repository> {
+    Repository::open(&database_path(directory)?)
 }
 
-fn compare(path: &Path, expected: &Snapshot) -> Result<()> {
+pub(super) fn current(directory: &Path, _guard: &IdentityLock) -> Result<Option<Repository>> {
+    upgrade::current(&database_path(directory)?)
+}
+
+fn adopted(lock: &ProfileLock, guard: &IdentityLock, credentials: &Credentials) -> Result<Session> {
+    let repository = match current(&lock.directory, guard)? {
+        Some(repository) => repository,
+        None => upgrade::adopted(&database_path(&lock.directory)?, lock, guard, |local| {
+            credentials.verify(local).map(drop)
+        })?,
+    };
+    credentials.session(repository)
+}
+
+fn compare(path: &Path, expected: &Projection) -> Result<()> {
     ensure!(
-        Repository::open(path)?.load()? == *expected,
+        upgrade::projection(path)? == *expected,
         "reopened SQLite decisions differ from verified source at {path:?}"
     );
     Ok(())
@@ -152,7 +162,7 @@ pub(super) fn open(
 ) -> Result<Session> {
     let directory = &lock.directory;
     if complete(directory)? {
-        return existing(directory, guard, credentials);
+        return adopted(lock, guard, credentials);
     }
     reject_sidecars(directory, STAGING)?;
     reject_sidecars(directory, DATABASE)?;
@@ -167,14 +177,14 @@ pub(super) fn open(
             regular(&path, true)? && files::digest(&path)? == database,
             "installed database lost or changed before retirement"
         );
-        let session = existing(directory, guard, credentials)?;
+        let local = upgrade::projection(&path)?.local;
+        credentials.verify(&local)?;
         ensure!(
-            session.local.peer().as_str() == evidence.peer
-                && session.local.account().npub() == evidence.account,
+            local.peer().as_str() == evidence.peer && local.account().npub() == evidence.account,
             "installed identity changed before retirement"
         );
         finish(directory, &evidence.sources)?;
-        return Ok(session);
+        return adopted(lock, guard, credentials);
     }
     let staging = directory.join(STAGING);
     let database = directory.join(DATABASE);
@@ -324,7 +334,7 @@ pub(super) fn open(
         "installed database differs from verified candidate"
     );
     compare(&database, &snapshot)?;
-    let mut session = existing(directory, guard, credentials)?;
+    credentials.verify(&snapshot.local)?;
     ensure!(
         sources(directory)? == original,
         "legacy sources changed before cutover"
@@ -333,6 +343,7 @@ pub(super) fn open(
     write_public(&directory.join(MARKER), ADOPTED.as_bytes())?;
     checkpoint("marker")?;
     finish(directory, &original)?;
+    let mut session = adopted(lock, guard, credentials)?;
     session.created = created;
     Ok(session)
 }

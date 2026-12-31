@@ -6,7 +6,7 @@ use std::io::Write;
 use anyhow::{Context, Result, ensure};
 use nostr::types::Timestamp;
 
-use super::{exclusive_identity, write_report};
+use super::{contacts::ContactBook, exclusive_identity, write_report};
 use crate::{
     cli::{DeviceCommand, InviteCommand},
     domain::identity::AccountId,
@@ -49,21 +49,22 @@ pub(super) fn inspect(invitation: VerifiedInvitation) -> Result<()> {
 
 pub(super) fn accept(invitation: VerifiedInvitation, expected: AccountId) -> Result<()> {
     let invitation = invitation.confirm(expected, Timestamp::now())?;
-    let (_lock, mut repository, identity) = exclusive_identity()?;
-    drop(identity);
-    repository.accept(invitation, |updated, restored| {
-        let mut output = std::io::stderr().lock();
-        writeln!(output, "{APPROVAL_NOTICE}")?;
-        show_devices(updated, &mut output)?;
-        for peer in restored {
-            writeln!(
-                output,
-                "Restoring locally removed device: {}",
-                peer.as_str()
-            )?;
-        }
-        output.flush()?;
-        Ok(())
+    let mut book = ContactBook::open()?;
+    book.offline(|repository, _| {
+        repository.accept(invitation, |updated, restored| {
+            let mut output = std::io::stderr().lock();
+            writeln!(output, "{APPROVAL_NOTICE}")?;
+            show_devices(updated, &mut output)?;
+            for peer in restored {
+                writeln!(
+                    output,
+                    "Restoring locally removed device: {}",
+                    peer.as_str()
+                )?;
+            }
+            output.flush()?;
+            Ok(())
+        })
     })?;
     write_report(std::io::stdout().lock(), |output| {
         writeln!(output, "Approved {}", expected.npub())

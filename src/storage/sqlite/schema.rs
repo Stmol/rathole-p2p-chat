@@ -9,12 +9,12 @@ use rusqlite::{Connection, MAIN_DB, OpenFlags, limits::Limit, params};
 use super::{LocalIdentity, Role};
 use crate::invitation::MAX_EVENT_BYTES;
 
-const VERSION: i64 = 1;
+const VERSION: i64 = 2;
+const LEGACY: i64 = 1;
 pub(in crate::storage) const SIDECARS: [&str; 3] = ["-journal", "-wal", "-shm"];
 
-// Compare the same definitions SQLite records in sqlite_schema. WITHOUT
-// ROWID avoids implicit extra index entries in the schema manifest.
-const TABLES: [(&str, &str); 3] = [
+// The v1 manifest also identifies candidates that predate the schema upgrade.
+const V1: [(&str, &str); 3] = [
     (
         "approvals",
         "CREATE TABLE approvals (
@@ -41,6 +41,52 @@ const TABLES: [(&str, &str); 3] = [
     ),
 ];
 
+const TABLES: [(&str, &str); 5] = [
+    V1[0],
+    (
+        "contacts",
+        "CREATE TABLE contacts (
+        id INTEGER PRIMARY KEY,
+        alias TEXT,
+        account TEXT UNIQUE REFERENCES approvals(account)
+    ) STRICT, WITHOUT ROWID",
+    ),
+    (
+        "counters",
+        "CREATE TABLE counters (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        contact INTEGER NOT NULL,
+        grant INTEGER NOT NULL
+    ) STRICT, WITHOUT ROWID",
+    ),
+    (
+        "grants",
+        "CREATE TABLE grants (
+        peer TEXT PRIMARY KEY,
+        id INTEGER NOT NULL UNIQUE,
+        contact INTEGER NOT NULL REFERENCES contacts(id)
+    ) STRICT, WITHOUT ROWID",
+    ),
+    V1[2],
+];
+
+// INTEGER PRIMARY KEY reserves no index number. The TEXT primary key of
+// grants reserves number one even though WITHOUT ROWID omits the entry.
+const INDEXES: [(&str, &str); 2] = [
+    ("sqlite_autoindex_contacts_1", "contacts"),
+    ("sqlite_autoindex_grants_2", "grants"),
+];
+
+#[cfg(test)]
+pub(super) fn install_v1(db: &Connection, local: &LocalIdentity) -> Result<()> {
+    for (_, definition) in V1 {
+        db.execute(definition, [])?;
+    }
+    save_identity(db, local)?;
+    db.pragma_update(None, "user_version", LEGACY)?;
+    Ok(())
+}
+
 pub(super) fn install(db: &Connection, local: &LocalIdentity) -> Result<()> {
     for (_, definition) in TABLES {
         db.execute(definition, [])?;
@@ -65,15 +111,37 @@ pub(super) fn save_identity(db: &Connection, local: &LocalIdentity) -> Result<()
 }
 
 pub(super) fn verify(db: &Connection) -> Result<()> {
+    verify_schema(db, VERSION, &TABLES, &INDEXES)
+}
+
+pub(super) fn verify_v1(db: &Connection) -> Result<()> {
+    verify_schema(db, LEGACY, &V1, &[])
+}
+
+pub(super) fn legacy(db: &Connection) -> Result<bool> {
+    let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    match version {
+        LEGACY => Ok(true),
+        VERSION => Ok(false),
+        _ => anyhow::bail!("unsupported SQLite schema version {version}"),
+    }
+}
+
+fn verify_schema(
+    db: &Connection,
+    expected: i64,
+    tables: &[(&str, &str)],
+    indexes: &[(&str, &str)],
+) -> Result<()> {
     let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     ensure!(
-        version == VERSION,
+        version == expected,
         "unsupported SQLite schema version {version}"
     );
     let mut statement =
         db.prepare("SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY name")?;
     let mut rows = statement.query([])?;
-    for (name, definition) in TABLES {
+    for &(name, definition) in tables {
         let row = rows.next()?.context("incomplete SQLite schema")?;
         ensure!(
             row.get_ref(0)?.as_str()? == "table"
@@ -81,6 +149,16 @@ pub(super) fn verify(db: &Connection) -> Result<()> {
                 && row.get_ref(2)?.as_str()? == name
                 && row.get_ref(3)?.as_str()? == definition,
             "unexpected SQLite schema at table {name}"
+        );
+    }
+    for &(name, table) in indexes {
+        let row = rows.next()?.context("missing SQLite unique index")?;
+        ensure!(
+            row.get_ref(0)?.as_str()? == "index"
+                && row.get_ref(1)?.as_str()? == name
+                && row.get_ref(2)?.as_str()? == table
+                && matches!(row.get_ref(3)?, rusqlite::types::ValueRef::Null),
+            "unexpected SQLite index at {name}"
         );
     }
     ensure!(

@@ -1,51 +1,40 @@
-//! A chat edit uses the exact verified decisions from the previous edit.
-//! Each attempt owns its connection so failed commits cannot leak a handle
-//! into reconciliation. The profile lock spans both opens and transport cleanup.
-
-use std::sync::Arc;
-
-use anyhow::{Result, ensure};
+//! Chat authorizes a device operation against the last committed grant.
+//! A verified contact survives removing its last grant.
 
 use crate::{
-    domain::contact::Contact,
-    storage::{ProfileLock, account, sqlite::Snapshot},
+    application::contacts::{ContactBook, WriteFailure},
+    domain::{contact::Contact, identity::PeerId},
+    storage::sqlite::Edit,
 };
 
 pub(crate) trait ContactRepository {
-    fn replace(&mut self, contacts: &[Contact]) -> Result<()>;
-    fn reload(&mut self) -> Result<Vec<Contact>>;
+    fn removal(&self, contact: &Contact) -> anyhow::Result<Edit>;
+    fn apply(&mut self, edit: Edit) -> Result<(Vec<Contact>, Option<anyhow::Error>), WriteFailure>;
 }
 
-pub(crate) struct StoredContacts {
-    pub(crate) lock: Arc<ProfileLock>,
-    pub(crate) snapshot: Snapshot,
-}
-
-impl ContactRepository for StoredContacts {
-    fn replace(&mut self, contacts: &[Contact]) -> Result<()> {
-        self.snapshot = account::reopen(&self.lock)?.replace(&self.snapshot, contacts)?;
-        Ok(())
+impl ContactRepository for ContactBook {
+    fn removal(&self, contact: &Contact) -> anyhow::Result<Edit> {
+        let grant = self
+            .owner(contact.peer_id())?
+            .expect("contact must have a committed grant");
+        Ok(match contact.account_id() {
+            Some(_) => Edit::Remove(grant.id),
+            None => Edit::RemoveContact(grant.contact),
+        })
     }
 
-    fn reload(&mut self) -> Result<Vec<Contact>> {
-        let current = account::reopen(&self.lock)?.load()?;
-        ensure!(
-            current.local == self.snapshot.local
-                && current.approvals.iter().map(|row| row.event()).eq(self
-                    .snapshot
-                    .approvals
-                    .iter()
-                    .map(|row| row.event())),
-            "identity or signed evidence changed during chat"
-        );
-        self.snapshot = current;
-        Ok(self.snapshot.contacts())
+    fn apply(&mut self, edit: Edit) -> Result<(Vec<Contact>, Option<anyhow::Error>), WriteFailure> {
+        let warning = self.write(|db, expected| db.apply(expected, edit))?;
+        Ok((
+            self.current().map_err(WriteFailure::Stop)?.contacts(),
+            warning,
+        ))
     }
 }
 
-/// Chat preserves insertion order while the database orders by endpoint.
-pub(super) fn equivalent(actual: &[Contact], expected: &[Contact]) -> bool {
-    let mut sorted = expected.to_vec();
-    sorted.sort_unstable_by(|a, b| a.peer_id().as_str().cmp(b.peer_id().as_str()));
-    actual == sorted
+pub(super) fn peers(contacts: &[Contact]) -> Vec<PeerId> {
+    contacts
+        .iter()
+        .map(|contact| contact.peer_id().clone())
+        .collect()
 }

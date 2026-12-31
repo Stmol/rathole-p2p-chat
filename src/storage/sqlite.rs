@@ -13,18 +13,21 @@
 //! committed decisions before taking action. Never retry automatically.
 
 mod decisions;
+mod ownership;
 pub(super) mod schema;
 mod snapshot;
 #[cfg(test)]
 mod tests;
+pub(super) mod upgrade;
 
-use std::path::Path;
+use std::{collections::BTreeMap, path::Path};
 
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, TransactionBehavior};
 
 use super::sync_public_parent;
 use crate::{
+    domain::contact::{Alias, ContactId, Grant, GrantId, LocalContact},
     domain::identity::{AccountId, PeerId},
     invitation::{MAX_EVENT_BYTES, VerifiedInvitation, canonical_peer, request::Request},
 };
@@ -116,6 +119,14 @@ impl Approval {
     }
 }
 
+/// The historical decisions common to both SQLite schemas and legacy files.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(in crate::storage) struct Projection {
+    pub local: LocalIdentity,
+    pub devices: Vec<PeerId>,
+    pub approvals: Vec<Approval>,
+}
+
 /// Device-only contacts and signed decisions from one consistent transaction.
 /// Active grants follow signed roster order. The other signed members have
 /// been locally removed. Neither list includes signed withdrawals.
@@ -124,11 +135,71 @@ pub struct Snapshot {
     pub local: LocalIdentity,
     pub devices: Vec<PeerId>,
     pub approvals: Vec<Approval>,
+    identities: BTreeMap<ContactId, LocalContact>,
+    permissions: BTreeMap<PeerId, Grant>,
+    counters: (i64, i64),
 }
 
 impl Snapshot {
+    pub(super) fn projection(&self) -> Projection {
+        Projection {
+            local: self.local.clone(),
+            devices: self.devices.clone(),
+            approvals: self.approvals.clone(),
+        }
+    }
+
+    pub fn owner(&self, peer: &PeerId) -> Option<Grant> {
+        self.permissions.get(peer).copied()
+    }
+    pub fn grants(&self) -> impl Iterator<Item = (&PeerId, Grant)> {
+        self.permissions.iter().map(|(peer, grant)| (peer, *grant))
+    }
+    pub fn contact(&self, id: ContactId) -> Option<&LocalContact> {
+        self.identities.get(&id)
+    }
+    pub fn identities(&self) -> impl Iterator<Item = &LocalContact> {
+        self.identities.values()
+    }
+
     fn approval(&self, account: AccountId) -> Option<&Approval> {
         self.approvals.iter().find(|row| row.account() == account)
+    }
+}
+
+/// An edit is always applied against the caller's reviewed snapshot.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Edit {
+    Add(PeerId),
+    Remove(GrantId),
+    RemoveContact(ContactId),
+    Rename(ContactId, Alias),
+    ClearAlias(ContactId),
+}
+
+/// A separate conversion decision consumes the exact reviewed proof and grant.
+pub(crate) struct Conversion {
+    expected: Snapshot,
+    event: VerifiedInvitation,
+    peer: PeerId,
+    grant: Grant,
+}
+
+/// For reconciliation under the profile lock only. The proposed permissions
+/// are not authoritative until a fresh verified read confirms them.
+#[derive(thiserror::Error)]
+#[error("SQLite commit failed; reopen to verify decisions")]
+pub struct UncertainCommit {
+    pub proposed: Snapshot,
+    #[source]
+    pub(crate) source: rusqlite::Error,
+}
+
+impl std::fmt::Debug for UncertainCommit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UncertainCommit")
+            .field("source", &self.source)
+            .finish_non_exhaustive()
     }
 }
 
@@ -137,11 +208,16 @@ pub struct Repository {
     connection: Option<Connection>,
 }
 
+enum Access {
+    Read,
+    Write,
+}
+
 impl Repository {
     pub fn create(path: &Path, local: &LocalIdentity) -> Result<Self> {
         Self::import(
             path,
-            &Snapshot {
+            &Projection {
                 local: local.clone(),
                 devices: Vec::new(),
                 approvals: Vec::new(),
@@ -151,26 +227,16 @@ impl Repository {
 
     /// Only a new candidate accepts historical decisions. Expiry never
     /// removes prior grants, and an empty subset retains the signed event.
-    pub(super) fn import(path: &Path, source: &Snapshot) -> Result<Self> {
+    pub(super) fn import(path: &Path, source: &Projection) -> Result<Self> {
         let connection = schema::connect(path, schema::Access::Create)
             .with_context(|| format!("could not create SQLite database {path:?}"))?;
         let mut repository = Self {
             connection: Some(connection),
         };
         repository
-            .transaction(TransactionBehavior::Immediate, |db| {
+            .transaction(Access::Write, |db| {
                 schema::install(db, &source.local)?;
-                for peer in &source.devices {
-                    decisions::insert_device(db, peer)?;
-                }
-                for row in &source.approvals {
-                    decisions::save_approval(db, &row.event, &row.active)?;
-                }
-                ensure!(
-                    snapshot::read(db)? == *source,
-                    "initial SQLite decisions differ from source"
-                );
-                Ok(())
+                snapshot::populate(db, source)
             })
             .with_context(|| format!("could not initialize SQLite database {path:?}"))?;
         sync_public_parent(path).context("SQLite committed but directory sync failed")?;
@@ -180,17 +246,20 @@ impl Repository {
     pub fn open(path: &Path) -> Result<Self> {
         let connection = schema::connect(path, schema::Access::Existing)
             .with_context(|| format!("could not open SQLite database {path:?}"))?;
+        Self::verified_connection(connection)
+            .with_context(|| format!("could not verify SQLite database {path:?}"))
+    }
+
+    fn verified_connection(connection: Connection) -> Result<Self> {
         let mut repository = Self {
             connection: Some(connection),
         };
-        repository
-            .load()
-            .with_context(|| format!("could not verify SQLite database {path:?}"))?;
+        repository.load()?;
         Ok(repository)
     }
 
     pub fn load(&mut self) -> Result<Snapshot> {
-        self.transaction(TransactionBehavior::Deferred, snapshot::read)
+        self.transaction(Access::Read, snapshot::read)
             .context("could not load SQLite decisions")
     }
 
@@ -198,30 +267,42 @@ impl Repository {
         &mut self,
         change: impl FnOnce(&Connection, &Snapshot) -> Result<()>,
     ) -> Result<Snapshot> {
-        self.transaction(TransactionBehavior::Immediate, |db| {
+        self.transaction(Access::Write, |db| {
             let current = snapshot::read(db)?;
             change(db, &current)?;
             snapshot::read(db)
         })
     }
 
-    fn transaction<T>(
+    fn transaction(
         &mut self,
-        behavior: TransactionBehavior,
-        operation: impl FnOnce(&Connection) -> Result<T>,
-    ) -> Result<T> {
+        access: Access,
+        operation: impl FnOnce(&Connection) -> Result<Snapshot>,
+    ) -> Result<Snapshot> {
         let connection = self
             .connection
             .as_mut()
             .context("reopen SQLite after uncertain transaction")?;
         let transaction = connection
-            .transaction_with_behavior(behavior)
+            .transaction_with_behavior(match access {
+                Access::Read => TransactionBehavior::Deferred,
+                Access::Write => TransactionBehavior::Immediate,
+            })
             .context("could not begin SQLite transaction")?;
         match operation(&transaction) {
             Ok(value) => {
                 if let Err(error) = transaction.commit() {
                     self.connection = None;
-                    return Err(error).context("SQLite commit failed; reopen to verify decisions");
+                    // A read can observe another writer's decisions. Only a
+                    // write can supply a proposal for commit reconciliation.
+                    if matches!(access, Access::Read) {
+                        return Err(error).context("could not finish SQLite read transaction");
+                    }
+                    return Err(UncertainCommit {
+                        proposed: value,
+                        source: error,
+                    }
+                    .into());
                 }
                 Ok(value)
             }

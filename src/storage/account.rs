@@ -98,11 +98,11 @@ pub(crate) fn inspect(profile: StorageProfile, directory: &Path) -> Result<Ident
             let guard = IdentityLock::acquire(directory)?;
             #[cfg(test)]
             migration::checkpoint("inspect")?;
-            if migration::complete(directory)? {
+            if migration::complete(directory)?
+                && let Some(repository) = migration::current(directory, &guard)?
+            {
                 let credentials = Credentials::new(profile, directory)?;
-                return Ok(migration::existing(directory, &guard, &credentials)?
-                    .active()?
-                    .0);
+                return Ok(credentials.session(repository)?.active()?.0);
             }
         }
         match ProfileLock::acquire(directory) {

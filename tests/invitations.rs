@@ -186,14 +186,23 @@ fn secondary_link_is_explicit_persistent_and_never_grants_account_authority() {
         serde_json::from_str(event["content"].as_str().unwrap()).unwrap();
     let primary = roster["devices"][0]["peer_id"].as_str().unwrap();
     let database = rusqlite::Connection::open(base(&secondary).join("rathole.db")).unwrap();
+    database.execute_batch("UPDATE counters SET contact=1, grant=1 WHERE id=1; INSERT INTO contacts(id) VALUES(1);").unwrap();
     database
-        .execute("INSERT INTO grants(peer) VALUES (?1)", [primary])
+        .execute(
+            "INSERT INTO grants(peer,id,contact) VALUES (?1,1,1)",
+            [primary],
+        )
         .unwrap();
     link(&secondary)
         .failure()
         .stderr(contains("pending SQLite identity cannot have contacts"));
     database
         .execute("DELETE FROM grants WHERE peer = ?1", [primary])
+        .unwrap();
+    database
+        .execute_batch(
+            "DELETE FROM contacts WHERE id=1; UPDATE counters SET contact=0, grant=0 WHERE id=1;",
+        )
         .unwrap();
     drop(database);
     assert_eq!(snapshot(&secondary), original);
@@ -285,4 +294,72 @@ fn secondary_link_is_explicit_persistent_and_never_grants_account_authority() {
         .assert()
         .failure()
         .stderr(contains("missing device key"));
+}
+
+#[tokio::test]
+async fn ordinary_approval_never_converts_an_independent_contact() {
+    use futures_util::{SinkExt, StreamExt};
+    use rathole::storage::sqlite::{Edit, Repository};
+    use serde_json::{Value, json};
+    use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+    let owner = tempfile::tempdir().unwrap();
+    let local = tempfile::tempdir().unwrap();
+    let event = client(&owner)
+        .args(["invite", "create"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let author = snapshot(&owner).local;
+    let npub = author.account().npub();
+    client(&local).arg("account").assert().success();
+    let mut db = Repository::open(&local.path().join(".config/rathole/rathole.db")).unwrap();
+    let initial = db.load().unwrap();
+    let independent = db
+        .apply(&initial, Edit::Add(author.peer().clone()))
+        .unwrap();
+    drop(db);
+    client(&local)
+        .args(["invite", "accept", &npub])
+        .write_stdin(event.clone())
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(
+            "separate conversion approval is required",
+        ));
+    assert_eq!(snapshot(&local), independent);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let mut command = client(&local);
+    command.args(["discover", "add", &npub, &npub, "--relay", &url]);
+    let remote = async {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(socket).await.unwrap();
+        let req: Value =
+            serde_json::from_slice(&ws.next().await.unwrap().unwrap().into_data()).unwrap();
+        assert_eq!(req[0], "REQ");
+        let proof: Value = serde_json::from_slice(&event).unwrap();
+        for response in [json!(["EVENT", req[1], proof]), json!(["EOSE", req[1]])] {
+            ws.send(Message::text(response.to_string())).await.unwrap();
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(12), async {
+        let (_, result) = tokio::join!(
+            remote,
+            tokio::task::spawn_blocking(move || command.output().unwrap())
+        );
+        let result = result.unwrap();
+        assert!(!result.status.success());
+        assert!(
+            String::from_utf8_lossy(&result.stderr)
+                .contains("separate conversion approval is required"),
+            "{result:?}"
+        );
+    })
+    .await
+    .unwrap();
+    assert_eq!(snapshot(&local), independent);
 }

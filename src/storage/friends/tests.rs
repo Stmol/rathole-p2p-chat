@@ -54,11 +54,11 @@ fn v1_boolean_decisions_preserve_expired_history_and_prevent_replay() {
         .unwrap();
         fs::write(&original, &bytes).unwrap();
         let source = legacy_snapshot(dir.path(), local()).unwrap();
-        assert_eq!(source.contacts().len(), usize::from(active));
+        assert_eq!(source.approvals[0].active().len(), usize::from(active));
         let path = dir.path().join("candidate.db");
         drop(Repository::import(&path, &source).unwrap());
         let mut repo = Repository::open(&path).unwrap();
-        assert_eq!(repo.load().unwrap(), source);
+        assert_eq!(repo.load().unwrap().projection(), source);
         assert!(Repository::import(&path, &source).is_err());
         assert_eq!(
             repo.accept_with_clock(
@@ -132,7 +132,7 @@ fn v2_mixed_decisions_match_after_reopen_and_collisions_are_rejected() {
     let path = dir.path().join("candidate.db");
     drop(Repository::import(&path, &source).unwrap());
     let reopened = Repository::open(&path).unwrap().load().unwrap();
-    assert_eq!(reopened, source);
+    assert_eq!(reopened.projection(), source);
     assert_eq!(reopened.devices, [raw]);
     assert_eq!(reopened.contacts().len(), 2);
     let approved = reopened

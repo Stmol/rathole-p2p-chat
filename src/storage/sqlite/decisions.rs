@@ -1,46 +1,17 @@
 //! Runtime decisions are relative to the state reviewed by the caller.
 //! No external report or credential access runs inside the write transaction.
 
-use std::collections::HashMap;
-
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use nostr::types::Timestamp;
-use rusqlite::{Connection, params};
 
-use super::{LocalIdentity, Repository, Role, Snapshot, schema};
+use super::{LocalIdentity, Repository, Role, Snapshot, ownership, schema};
 use crate::{
     domain::{
-        contact::Contact,
+        contact::{Contact, ContactKind},
         identity::{AccountId, PeerId},
     },
-    invitation::{ConfirmedInvitation, VerifiedInvitation, canonical_peer},
+    invitation::{ConfirmedInvitation, VerifiedInvitation},
 };
-
-pub(super) fn insert_device(db: &Connection, peer: &PeerId) -> Result<()> {
-    db.execute("INSERT INTO grants(peer) VALUES (?1)", [peer.as_str()])?;
-    Ok(())
-}
-
-pub(super) fn save_approval(
-    db: &Connection,
-    event: &VerifiedInvitation,
-    active: &[PeerId],
-) -> Result<()> {
-    let npub = event.account().npub();
-    db.execute(
-        "INSERT INTO approvals(account,event) VALUES (?1,?2)
-        ON CONFLICT(account) DO UPDATE SET event = excluded.event",
-        params![npub, event.json()],
-    )?;
-    db.execute("DELETE FROM grants WHERE account = ?1", [&npub])?;
-    for peer in active {
-        db.execute(
-            "INSERT INTO grants(peer,account) VALUES (?1,?2)",
-            params![peer.as_str(), npub],
-        )?;
-    }
-    Ok(())
-}
 
 impl Snapshot {
     pub fn contacts(&self) -> Vec<Contact> {
@@ -63,60 +34,13 @@ enum RosterUpdate<'a> {
 }
 
 impl Repository {
-    /// A session may add device-only contacts and withdraw existing grants.
-    /// It cannot manufacture an association or convert an existing contact.
-    pub(crate) fn replace(
-        &mut self,
-        expected: &Snapshot,
-        contacts: &[Contact],
-    ) -> Result<Snapshot> {
-        let mut desired = HashMap::new();
-        for contact in contacts {
-            let peer = contact.peer_id();
-            canonical_peer(peer.as_str())?;
-            ensure!(
-                desired.insert(peer, contact.account_id()).is_none(),
-                "duplicate contact {}",
-                peer.as_str()
-            );
-        }
-        self.edit(|db, current| {
-            ensure!(
-                current == expected,
-                "contact decisions changed since review"
-            );
-            for contact in current.contacts() {
-                let peer = contact.peer_id();
-                if let Some(owner) = desired.remove(peer) {
-                    ensure!(
-                        owner == contact.account_id(),
-                        "cannot change contact owner for {}",
-                        peer.as_str()
-                    );
-                } else {
-                    db.execute("DELETE FROM grants WHERE peer = ?1", [peer.as_str()])?;
-                }
-            }
-            for (peer, owner) in desired {
-                ensure!(
-                    owner.is_none(),
-                    "unapproved signed contact {}",
-                    peer.as_str()
-                );
-                insert_device(db, peer)?;
-            }
-            Ok(())
-        })
-        .context("could not save contact decisions")
-    }
-
     /// The caller independently confirmed the account. Report which disabled
     /// devices will be restored before taking the write lock.
     pub(crate) fn accept(
         &mut self,
         invitation: ConfirmedInvitation,
         before_save: impl FnOnce(&VerifiedInvitation, &[PeerId]) -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<Snapshot> {
         self.accept_with_clock(invitation, Timestamp::now, before_save)
     }
 
@@ -125,24 +49,39 @@ impl Repository {
         invitation: ConfirmedInvitation,
         now: impl Fn() -> Timestamp,
         before_save: impl FnOnce(&VerifiedInvitation, &[PeerId]) -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<Snapshot> {
         let expected = self.load()?;
         let next = invitation.into_verified(now())?;
-        let mut restored = Vec::new();
-        if let Some(previous) = expected.approval(next.account()) {
-            restored.extend(
-                next.peers()
-                    .iter()
-                    .filter(|peer| {
-                        previous.event.peers().contains(peer) && !previous.active.contains(peer)
-                    })
-                    .cloned(),
-            );
-        }
         let account = next.account();
+        ensure!(
+            account != expected.local.account && !next.peers().contains(&expected.local.peer),
+            "cannot approve the local account or device"
+        );
+        for peer in next.peers() {
+            if let Some(grant) = expected.owner(peer) {
+                match expected.identities[&grant.contact].kind {
+                    ContactKind::Device(_) => anyhow::bail!(
+                        "endpoint {} already has an active device-only contact; separate conversion approval is required",
+                        peer.as_str()
+                    ),
+                    ContactKind::Verified(owner) => ensure!(
+                        owner == account,
+                        "endpoint {} already belongs to another verified contact",
+                        peer.as_str()
+                    ),
+                }
+            }
+        }
+        let mut restored = Vec::new();
         let previous = expected.approval(account);
         let replay = previous.is_some_and(|row| row.event.event_id() == next.event_id());
         if let Some(row) = previous {
+            restored.extend(
+                next.peers()
+                    .iter()
+                    .filter(|peer| row.event.peers().contains(peer) && !row.active.contains(peer))
+                    .cloned(),
+            );
             if replay {
                 ensure!(
                     row.active() == next.peers(),
@@ -155,16 +94,15 @@ impl Repository {
         before_save(&next, &restored)?;
         self.edit(|db, current| {
             ensure!(
-                current.local == expected.local && current.approval(account) == previous,
+                current == &expected,
                 "account decision changed since review"
             );
             next.check_window(now())?;
             if !replay {
-                save_approval(db, &next, next.peers())?;
+                ownership::approve(db, current, &next)?;
             }
             Ok(())
         })
-        .map(drop)
     }
 
     pub(crate) fn request(

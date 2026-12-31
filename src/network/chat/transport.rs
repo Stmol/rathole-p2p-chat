@@ -822,11 +822,19 @@ impl ChatTransport {
         &self,
         contacts: impl IntoIterator<Item = PeerId>,
     ) -> Result<(), ChatStartError> {
-        let contacts = contacts.into_iter().collect::<Vec<_>>();
-        let (added, removed) = self
+        self.edit_contacts(|| ((), contacts)).await?.1
+    }
+
+    /// Keep a synchronous permissions decision and publication indivisible
+    /// to all admission checks. Cleanup errors follow an applied decision.
+    pub(crate) async fn edit_contacts<T, P: IntoIterator<Item = PeerId>>(
+        &self,
+        decide: impl FnOnce() -> (T, P),
+    ) -> Result<(T, Result<(), ChatStartError>), ChatStartError> {
+        let (outcome, added, removed) = self
             .inner
             .contacts
-            .replace_peer_ids(contacts)
+            .edit(decide)
             .await
             .map_err(|error| ChatStartError::InvalidContact(error.to_string()))?;
         let mut failures = Vec::new();
@@ -844,7 +852,7 @@ impl ChatTransport {
             "contact_allowlist_replaced",
             LogFields::default().detail("removed_count", removed.len().to_string()),
         );
-        shutdown_result(failures)
+        Ok((outcome, shutdown_result(failures)))
     }
 
     pub async fn shutdown(self) -> Result<(), ChatStartError> {

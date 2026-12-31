@@ -6,6 +6,7 @@
 //! implementation details into the domain model.
 
 mod chat_session;
+pub mod contacts;
 mod discovery;
 mod invitations;
 
@@ -137,7 +138,7 @@ pub async fn run(cli: Cli) -> Result<()> {
             let snapshot = database.load()?;
             drop(database);
             let contacts = snapshot.contacts();
-            let repository = chat_session::StoredContacts { lock, snapshot };
+            let repository = contacts::ContactBook::new(lock, snapshot);
             logging::log_event(
                 "application",
                 "contacts_loaded",

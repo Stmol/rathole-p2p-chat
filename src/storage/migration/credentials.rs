@@ -158,7 +158,7 @@ impl Credentials {
         Ok((device, keys))
     }
 
-    pub(super) fn session(&self, mut repository: Repository) -> Result<Session> {
+    pub(in crate::storage) fn session(&self, mut repository: Repository) -> Result<Session> {
         let local = repository.load()?.local;
         let (device, keys) = self.verify(&local)?;
         Ok(Session {

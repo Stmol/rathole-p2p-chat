@@ -52,3 +52,114 @@ impl Contact {
         &self.peer_id
     }
 }
+
+/// Profile-local identity, retained through verification and account renewal.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct ContactId(i64);
+
+impl ContactId {
+    pub fn new(value: i64) -> anyhow::Result<Self> {
+        anyhow::ensure!(value > 0, "invalid contact ID {value}");
+        Ok(Self(value))
+    }
+    pub fn get(self) -> i64 {
+        self.0
+    }
+}
+
+/// One continuous permission. Regranting the same endpoint requires a new ID.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct GrantId(i64);
+
+impl GrantId {
+    pub fn new(value: i64) -> anyhow::Result<Self> {
+        anyhow::ensure!(value > 0, "invalid grant ID {value}");
+        Ok(Self(value))
+    }
+    pub fn get(self) -> i64 {
+        self.0
+    }
+}
+
+/// A local display preference, never an identity or permission.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Alias(String);
+
+impl Alias {
+    pub fn new(value: String) -> anyhow::Result<Self> {
+        const MAX_BYTES: usize = 128;
+        anyhow::ensure!(
+            !value.trim().is_empty() && value.len() <= MAX_BYTES,
+            "alias must be nonblank and at most {MAX_BYTES} bytes"
+        );
+        anyhow::ensure!(!value.chars().any(|c| c.is_control() || matches!(c,
+            '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+        )), "alias contains a control or separator");
+        Ok(Self(value))
+    }
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Grant {
+    pub id: GrantId,
+    pub contact: ContactId,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ContactKind {
+    Device(PeerId),
+    Verified(AccountId),
+}
+
+/// A verified contact may have no remaining grants. The label is local
+/// presentation and may coincide with any number of other labels.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LocalContact {
+    pub id: ContactId,
+    pub alias: Option<Alias>,
+    pub kind: ContactKind,
+}
+
+impl LocalContact {
+    pub fn label(&self) -> String {
+        if let Some(alias) = &self.alias {
+            return alias.as_str().to_owned();
+        }
+        match &self.kind {
+            ContactKind::Device(_) => format!("Contact {}", self.id.get()),
+            ContactKind::Verified(account) => account.npub(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn constrained_ids_and_aliases() {
+        for value in [i64::MIN, -1, 0] {
+            assert!(ContactId::new(value).is_err());
+            assert!(GrantId::new(value).is_err());
+        }
+        let limit = "é".repeat(64);
+        assert_eq!(Alias::new(limit.clone()).unwrap().as_str(), limit);
+        for invalid in [
+            "",
+            "  ",
+            "x\r",
+            "x\u{9b}",
+            "\x1b[30m",
+            "x\u{2028}",
+            "x\u{2029}",
+            "x\u{202a}",
+            "x\u{2067}",
+            "x\u{061c}",
+            &format!("{limit}x"),
+        ] {
+            assert!(Alias::new(invalid.to_owned()).is_err());
+        }
+    }
+}

@@ -13,7 +13,7 @@ use std::{
 
 use super::{
     contacts_toml,
-    sqlite::{self, LocalIdentity, Role, Snapshot},
+    sqlite::{self, LocalIdentity, Projection, Role},
 };
 use crate::{
     domain::identity::PeerId, invitation::VerifiedInvitation,
@@ -137,7 +137,7 @@ fn document(path: &Path) -> Result<Document> {
 
 /// Parse v1 peer spellings before comparing owners. The canonical order
 /// matches a fresh database read so migration can compare complete decisions.
-pub(super) fn legacy_snapshot(directory: &Path, local: LocalIdentity) -> Result<Snapshot> {
+pub(super) fn legacy_snapshot(directory: &Path, local: LocalIdentity) -> Result<Projection> {
     let mut devices = Vec::new();
     let mut endpoints = HashSet::from([peer_id_to_endpoint_id(local.peer())?]);
     for contact in contacts_toml::load(&directory.join("contacts.toml"))? {
@@ -184,7 +184,7 @@ pub(super) fn legacy_snapshot(directory: &Path, local: LocalIdentity) -> Result<
     );
     devices.sort();
     approvals.sort_by_cached_key(|row| row.account().npub());
-    Ok(Snapshot {
+    Ok(Projection {
         local,
         devices,
         approvals,

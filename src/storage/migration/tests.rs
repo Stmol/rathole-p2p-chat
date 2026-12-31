@@ -30,7 +30,7 @@ pub(super) fn interrupt(phase: &str) -> Result<()> {
         .into());
     }
     if INTERRUPT.with_borrow(|target| target == phase) {
-        if phase == "inspect" || phase == "prepared" {
+        if matches!(phase, "inspect" | "prepared" | "upgrade") {
             let path = std::env::current_dir()?;
             fs::write(path.join("ready"), "")?;
             wait_for(|| path.join("continue").exists());
@@ -88,10 +88,18 @@ fn either_identity_lock_order_yields_one_profile() {
         fs::write(path.join("result"), id.account_id.npub()).unwrap();
         return;
     }
-    for phase in ["inspect", "prepared"] {
+    for (phase, v1) in [
+        ("inspect", false),
+        ("prepared", false),
+        ("inspect", true),
+        ("upgrade", true),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path();
         let id = legacy(path);
+        if v1 {
+            adopted_v1(path);
+        }
         let mut process = child(path, phase);
         wait_for(|| path.join("ready").exists());
         let release = || fs::write(path.join("continue"), "").unwrap();
@@ -111,7 +119,82 @@ fn either_identity_lock_order_yields_one_profile() {
         }
         assert!(process.wait().unwrap().success());
         assert_eq!(fs::read_to_string(path.join("result")).unwrap(), id.npub());
+        assert!(!upgrade::required(&path.join(DATABASE)).unwrap());
     }
+}
+
+fn adopted_v1(path: &Path) {
+    private_directory(path, true).unwrap();
+    let plan = Credentials::new(DevFile, path).unwrap().plan(path).unwrap();
+    upgrade::tests::fixture(&path.join(DATABASE), &plan.local);
+    write_public(&path.join(MARKER), ADOPTED.as_bytes()).unwrap();
+    record(path, Phase::Complete).unwrap();
+}
+
+#[test]
+fn v1_candidates_are_retired_before_upgrade() {
+    for phase in ["staging", "verified", "installed", "marker"] {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path();
+        let id = legacy(path);
+        STOP.set(Some("backup"));
+        assert!(launch(path).is_err());
+        assert!(STOP.get().is_none());
+        let local = Credentials::new(DevFile, path)
+            .unwrap()
+            .plan(path)
+            .unwrap()
+            .local;
+        let evidence = Evidence {
+            sources: sources(path).unwrap(),
+            peer: local.peer().as_str().to_owned(),
+            account: id.npub(),
+        };
+        let candidate = path.join(if matches!(phase, "staging" | "verified") {
+            STAGING
+        } else {
+            DATABASE
+        });
+        upgrade::tests::fixture(&candidate, &local);
+        let digest = files::digest(&candidate).unwrap();
+        let progress = if phase == "staging" {
+            Phase::Staging(evidence)
+        } else {
+            Phase::Verified {
+                evidence,
+                database: digest,
+            }
+        };
+        record(path, progress).unwrap();
+        if phase == "marker" {
+            write_public(&path.join(MARKER), ADOPTED.as_bytes()).unwrap()
+        }
+        STOP.set(Some("upgrade"));
+        assert!(launch(path).is_err());
+        assert!(STOP.get().is_none());
+        assert!(complete(path).unwrap());
+        assert_eq!(files::digest(&path.join(DATABASE)).unwrap(), digest);
+        assert!(!path.join(ROSTER).exists());
+        assert_eq!(launch(path).unwrap().account_id, id);
+        let mut repo = repository(path).unwrap();
+        assert_eq!(repo.load().unwrap().local, local);
+        assert!(complete(path).unwrap());
+    }
+}
+
+#[test]
+fn invalid_adopted_v1_never_reimports_legacy_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    legacy(path);
+    adopted_v1(path);
+    let db = path.join(DATABASE);
+    let original = fs::read(&db).unwrap();
+    fs::remove_file(path.join("device.key")).unwrap();
+    assert!(launch(path).is_err());
+    assert_eq!(fs::read(&db).unwrap(), original);
+    assert!(!path.join("device.key").exists());
+    assert!(path.join(ROSTER).exists());
 }
 
 #[test]
@@ -171,11 +254,9 @@ fn rejects_divergent_source_backup_or_candidate_and_foreign_files() {
         if name == STAGING {
             let mut repo = Repository::open(&path.join(name)).unwrap();
             let prior = repo.load().unwrap();
-            repo.replace(
+            repo.apply(
                 &prior,
-                &[crate::domain::contact::Contact::new(peer_id_from_secret(
-                    &generate_secret(),
-                ))],
+                crate::storage::sqlite::Edit::Add(peer_id_from_secret(&generate_secret())),
             )
             .unwrap();
         } else {
@@ -461,6 +542,38 @@ fn verified_database_header_cannot_change_before_cutover() {
 }
 
 #[test]
+fn unverified_v2_candidate_must_have_no_extra_identity_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let owner = legacy(path);
+    let peer = peer_id_from_secret(&generate_secret());
+    fs::write(
+        path.join("contacts.toml"),
+        format!(
+            "version = 1\n[[contacts]]\npeer_id = \"{}\"\n",
+            peer.as_str()
+        ),
+    )
+    .unwrap();
+    STOP.set(Some("import"));
+    assert!(launch(path).is_err());
+    assert!(STOP.get().is_none());
+    let store = path.join(STAGING);
+    let edit = |sql| {
+        rusqlite::Connection::open(&store)
+            .unwrap()
+            .execute_batch(sql)
+            .unwrap()
+    };
+    edit("UPDATE contacts SET alias='unexpected'");
+    assert!(launch(path).is_err());
+    edit("UPDATE contacts SET alias=NULL; UPDATE counters SET grant=42");
+    assert!(launch(path).is_err());
+    assert_eq!(fs::read_to_string(path.join(MARKER)).unwrap(), owner.npub());
+    assert!(!path.join(DATABASE).exists());
+}
+
+#[test]
 fn switched_but_unretired_store_must_still_match_verified_candidate() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path();
@@ -470,11 +583,9 @@ fn switched_but_unretired_store_must_still_match_verified_candidate() {
     let mut changed = Repository::open(&path.join(DATABASE)).unwrap();
     let original = changed.load().unwrap();
     changed
-        .replace(
+        .apply(
             &original,
-            &[crate::domain::contact::Contact::new(peer_id_from_secret(
-                &generate_secret(),
-            ))],
+            crate::storage::sqlite::Edit::Add(peer_id_from_secret(&generate_secret())),
         )
         .unwrap();
     drop(changed);

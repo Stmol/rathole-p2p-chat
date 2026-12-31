@@ -14,6 +14,8 @@
 
 ### Changed
 
+- Existing SQLite profiles upgrade once to schema v2. Each friend keeps a stable local identity across device changes. Current permissions and removals carry over, and independent devices stay separate. Clients that only support schema v1 cannot reopen the upgraded database.
+
 - **One-way profile upgrade.** The first operation that opens your identity verifies and moves public account data, signed device lists and local contact permissions into `rathole.db`. Original public files remain in `legacy-backup/`. Older clients cannot open the migrated account. See [profile recovery](docs/development.md#profile-migration-and-recovery) before upgrading.
 - The Relays tab now saves transport mode and relay choices together in each profile's `config.toml`. Saving Direct only repeats LAN multicast announcements of your public peer ID, local addresses and UDP port on subsequent launches. With `RATHOLE_IROH_PATH_MODE` set, mode changes last only until exit. Relay edits still persist.
 - Preview settings with `rathole relays`. The TUI imports existing `relays.toml` v2 choices once, including empty and disabled lists. Older clients may use stale settings. Enabled rows control this device's home relay choices. A disabled relay may still be contacted to reach a peer.

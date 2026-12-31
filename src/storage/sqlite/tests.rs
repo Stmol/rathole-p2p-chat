@@ -1,3 +1,5 @@
+mod ownership;
+
 use std::{fs, path::Path};
 
 use iroh::SecretKey;
@@ -9,7 +11,7 @@ use nostr::{
 use rusqlite::{Connection, ErrorCode};
 use tempfile::TempDir;
 
-use super::{LocalIdentity, Repository, Role, schema};
+use super::{Edit, LocalIdentity, Repository, Role, schema};
 use crate::{
     domain::identity::{AccountId, PeerId},
     invitation::{
@@ -59,24 +61,18 @@ fn approve(repo: &mut Repository, event: &VerifiedInvitation) -> anyhow::Result<
         || now,
         |_, _| Ok(()),
     )
+    .map(drop)
 }
 
 impl Repository {
     fn add_device(&mut self, peer: &PeerId) -> anyhow::Result<()> {
         let expected = self.load()?;
-        let mut contacts = expected.contacts();
-        contacts.push(crate::domain::contact::Contact::new(peer.clone()));
-        self.replace(&expected, &contacts).map(drop)
+        self.apply(&expected, Edit::Add(peer.clone())).map(drop)
     }
 
     fn remove(&mut self, expected: &super::Snapshot, peer: &PeerId) -> anyhow::Result<()> {
-        let mut contacts = expected.contacts();
-        let index = contacts
-            .iter()
-            .position(|row| row.peer_id() == peer)
-            .unwrap();
-        contacts.remove(index);
-        self.replace(expected, &contacts).map(drop)
+        self.apply(expected, Edit::Remove(expected.owner(peer).unwrap().id))
+            .map(drop)
     }
 }
 
@@ -113,15 +109,15 @@ fn private_creation_and_reopen_enforce_sqlite_policy() {
         };
         let db = repo.connection.as_ref().unwrap();
         let integer = |sql| db.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
-        assert_eq!(integer("PRAGMA user_version"), 1);
+        assert_eq!(integer("PRAGMA user_version"), 2);
         assert_eq!(integer("PRAGMA foreign_keys"), 1);
         assert_eq!(integer("PRAGMA synchronous"), 3);
         assert_eq!(integer("PRAGMA busy_timeout"), 0);
         assert_eq!(
             integer(
-                "SELECT count(*) FROM pragma_table_list WHERE name IN ('local', 'approvals', 'grants') AND strict = 1"
+                "SELECT count(*) FROM pragma_table_list WHERE name IN ('local', 'approvals', 'grants','contacts','counters') AND strict = 1"
             ),
-            3
+            5
         );
         let journal: String = db
             .query_row("PRAGMA journal_mode", [], |row| row.get(0))
@@ -129,8 +125,8 @@ fn private_creation_and_reopen_enforce_sqlite_policy() {
         assert_eq!(journal, "delete");
         let orphan = db
             .execute(
-                "INSERT INTO grants(peer, account) VALUES (?1, ?2)",
-                [peer().as_str(), &account().npub()],
+                "INSERT INTO grants(peer,id,contact) VALUES (?1,1,1)",
+                [peer().as_str()],
             )
             .unwrap_err();
         assert_eq!(
@@ -387,10 +383,9 @@ fn active_ownership_and_self_checks_roll_back_conflicting_upgrades() {
     }
     let upgraded = roster(&keys, &[&primary, &other], &[], 2);
     let start = repo.connection.as_ref().unwrap().total_changes();
-    assert!(approve(&mut repo, &upgraded).is_err());
-    // SQLite counts rolled-back writes. Check that the conflict really did
-    // interrupt a multi-statement update after it started modifying rows.
-    assert!(repo.connection.as_ref().unwrap().total_changes() > start);
+    let error = approve(&mut repo, &upgraded).unwrap_err();
+    assert!(error.to_string().contains("device-only contact"));
+    assert_eq!(repo.connection.as_ref().unwrap().total_changes(), start);
     assert_eq!(Repository::open(&path).unwrap().load().unwrap(), before);
 }
 
@@ -450,18 +445,19 @@ fn forged_grants_and_noncanonical_ids_fail_closed() {
     approve(&mut repo, &event).unwrap();
     let valid = repo.load().unwrap();
     let db = Connection::open(&path).unwrap();
-    db.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+    db.execute_batch("PRAGMA foreign_keys = OFF; UPDATE counters SET grant=2")
+        .unwrap();
     for (device, owner) in [
-        (withdrawn, Some(event.account().npub())),
-        (peer(), Some(event.account().npub())),
-        (peer(), Some(account().npub())),
+        (withdrawn, 1),
+        (peer(), 1),
+        (peer(), 2),
         (
             PeerId::from_canonical(format!(" {} ", event.primary().as_str())),
-            None,
+            1,
         ),
     ] {
         db.execute(
-            "INSERT INTO grants(peer,account) VALUES (?1,?2)",
+            "INSERT INTO grants(peer,id,contact) VALUES (?1,2,?2)",
             (device.as_str(), owner),
         )
         .unwrap();
@@ -471,6 +467,23 @@ fn forged_grants_and_noncanonical_ids_fail_closed() {
             .unwrap();
     }
     assert_eq!(repo.load().unwrap().approvals[0].active(), event.peers());
+}
+
+#[test]
+fn failed_read_commit_cannot_supply_a_write_proposal() {
+    let dir = directory();
+    let mut repo = Repository::create(&dir.path().join("store.db"), &owner()).unwrap();
+    let error = repo
+        .transaction(super::Access::Read, |db| {
+            let observed = super::snapshot::read(db)?;
+            // Force COMMIT to fail after the read returned a complete snapshot.
+            db.execute_batch("ROLLBACK")?;
+            Ok(observed)
+        })
+        .unwrap_err();
+    assert!(error.downcast_ref::<rusqlite::Error>().is_some());
+    assert!(error.downcast_ref::<super::UncertainCommit>().is_none());
+    assert!(repo.load().is_err());
 }
 
 #[test]
@@ -488,6 +501,11 @@ fn blocked_commit_invalidates_writer_until_verified_reopen() {
         .execute_batch("BEGIN; SELECT peer FROM grants")
         .unwrap();
     let error = repo.remove(&before, event.primary()).unwrap_err();
+    let proposal = &error
+        .downcast_ref::<super::UncertainCommit>()
+        .unwrap()
+        .proposed;
+    assert!(proposal.owner(event.primary()).is_none());
     assert!(format!("{error:#}").contains("commit"), "{error:#}");
     assert!(repo.load().is_err());
     reader.execute_batch("ROLLBACK").unwrap();
@@ -564,7 +582,6 @@ fn competing_process_must_retry_explicitly_and_stale_edits_preserve_removal() {
 
 #[test]
 fn restoration_notices_and_expiry_are_checked_before_granting() {
-    use crate::domain::contact::Contact;
     use std::cell::Cell;
     let dir = directory();
     let path = dir.path().join("store.db");
@@ -576,13 +593,20 @@ fn restoration_notices_and_expiry_are_checked_before_granting() {
     let first = roster(&owner, &devices, &[], 10);
     approve(&mut repo, &first).unwrap();
     let initial = repo.load().unwrap();
-    let mut desired = initial.contacts();
-    desired.retain(|contact| contact.peer_id() == first.primary());
-    let partial = repo.replace(&initial, &desired).unwrap();
-    assert!(repo.replace(&initial, &[]).is_err());
-    assert!(repo.replace(&partial, &initial.contacts()).is_err());
+    let secondary_grant = initial.owner(&first.peers()[1]).unwrap();
+    let partial = repo
+        .apply(&initial, Edit::Remove(secondary_grant.id))
+        .unwrap();
     assert!(
-        repo.replace(&partial, &[Contact::new(first.primary().clone())])
+        repo.apply(&initial, Edit::RemoveContact(secondary_grant.contact))
+            .is_err()
+    );
+    assert!(
+        repo.apply(&partial, Edit::Remove(secondary_grant.id))
+            .is_err()
+    );
+    assert!(
+        repo.apply(&partial, Edit::Add(first.primary().clone()))
             .is_err()
     );
     let next = roster(&owner, &devices, &[], 11);

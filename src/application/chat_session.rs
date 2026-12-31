@@ -8,8 +8,9 @@
 
 mod contacts;
 mod settings;
+use super::contacts::WriteFailure as PersistError;
+use crate::storage::sqlite::Edit as ContactEdit;
 use contacts::ContactRepository;
-pub(super) use contacts::StoredContacts;
 use settings::Edit;
 
 use std::time::Instant;
@@ -116,10 +117,7 @@ impl<R: ContactRepository> ChatSessionStartup<R> {
                 .detail("path_mode", config.path_mode.as_str())
                 .detail("relay_count", relays.len().to_string()),
         );
-        let peer_ids = contacts
-            .iter()
-            .map(|contact| contact.peer_id().clone())
-            .collect::<Vec<_>>();
+        let peer_ids = contacts::peers(&contacts);
         let relay_urls = relay_urls_from_servers(relays).map_err(|error| {
             logging::log_warn(
                 "session",
@@ -432,7 +430,11 @@ impl<R: ContactRepository> SessionRuntime<R> {
             "contact_add_requested",
             LogFields::default().peer(&peer_id),
         );
-        let Some(candidate) = add_contact_candidate(&self.contacts, &peer_id) else {
+        if self
+            .contacts
+            .iter()
+            .any(|contact| contact.peer_id() == &peer_id)
+        {
             self.emit(UiCommand::ContactAlreadyExists(peer_id));
             return Ok(());
         };
@@ -440,7 +442,7 @@ impl<R: ContactRepository> SessionRuntime<R> {
             &self.transport,
             &mut self.repository,
             &mut self.contacts,
-            candidate,
+            ContactEdit::Add(peer_id.clone()),
         )
         .await
         {
@@ -455,7 +457,7 @@ impl<R: ContactRepository> SessionRuntime<R> {
                 self.emit(UiCommand::ContactAdded(contact));
                 self.report_contact_cleanup(applied);
             }
-            Err(PersistError::Repository(error)) => {
+            Err(PersistError::Unchanged(error)) => {
                 logging::log_warn(
                     "session",
                     "contact_add_persist_failed",
@@ -573,7 +575,11 @@ impl<R: ContactRepository> SessionRuntime<R> {
             "contact_remove_requested",
             LogFields::default().peer(&peer_id),
         );
-        let Some((removed, candidate)) = remove_contact_candidate(&self.contacts, &peer_id) else {
+        let Some(removed) = self
+            .contacts
+            .iter()
+            .find(|contact| contact.peer_id() == &peer_id)
+        else {
             self.emit(UiCommand::ShowStatus(
                 "Contact was already removed".to_owned(),
             ));
@@ -587,11 +593,12 @@ impl<R: ContactRepository> SessionRuntime<R> {
             ));
             return Ok(());
         }
+        let edit = self.repository.removal(removed)?;
         match replace_contacts(
             &self.transport,
             &mut self.repository,
             &mut self.contacts,
-            candidate,
+            edit,
         )
         .await
         {
@@ -604,7 +611,7 @@ impl<R: ContactRepository> SessionRuntime<R> {
                 self.emit(UiCommand::ContactRemoved(peer_id));
                 self.report_contact_cleanup(applied);
             }
-            Err(PersistError::Repository(error)) => {
+            Err(PersistError::Unchanged(error)) => {
                 logging::log_warn(
                     "session",
                     "contact_remove_persist_failed",
@@ -837,34 +844,8 @@ fn elapsed_ms(started_at: Instant) -> u64 {
         .unwrap_or(u64::MAX)
 }
 
-fn add_contact_candidate(contacts: &[Contact], peer_id: &PeerId) -> Option<Vec<Contact>> {
-    if contacts.iter().any(|contact| contact.peer_id() == peer_id) {
-        return None;
-    }
-    let mut candidate = contacts.to_vec();
-    candidate.push(Contact::new(peer_id.clone()));
-    Some(candidate)
-}
-
-fn remove_contact_candidate(
-    contacts: &[Contact],
-    peer_id: &PeerId,
-) -> Option<(Contact, Vec<Contact>)> {
-    let index = contacts
-        .iter()
-        .position(|contact| contact.peer_id() == peer_id)?;
-    let mut candidate = contacts.to_vec();
-    let removed = candidate.remove(index);
-    Some((removed, candidate))
-}
-
 fn contact_write_error(error: &anyhow::Error) -> String {
     format!("{error:#}").replace(char::is_control, "�")
-}
-
-enum PersistError {
-    Repository(anyhow::Error),
-    Stop(anyhow::Error),
 }
 
 struct ContactUpdate {
@@ -876,31 +857,29 @@ async fn replace_contacts<R: ContactRepository>(
     transport: &ChatTransport,
     repository: &mut R,
     contacts: &mut Vec<Contact>,
-    candidate: Vec<Contact>,
+    edit: ContactEdit,
 ) -> Result<ContactUpdate, PersistError> {
-    let write_warning = match repository.replace(&candidate) {
-        Ok(()) => None,
-        Err(error) => {
-            let actual = repository.reload().map_err(|verify| {
-                PersistError::Stop(verify.context(format!(
-                    "Chat stopped. Could not verify permissions after write error: {error:#}"
-                )))
-            })?;
-            if contacts::equivalent(&actual, contacts) {
-                return Err(PersistError::Repository(error));
-            }
-            if !contacts::equivalent(&actual, &candidate) {
-                return Err(PersistError::Stop(
-                    error.context("Chat stopped. Unexpected permissions after write error"),
-                ));
-            }
-            Some(error)
-        }
-    };
-    let applied = match transport
-        .replace_contacts(candidate.iter().map(|contact| contact.peer_id().clone()))
+    let (result, cleanup) = transport
+        .edit_contacts(|| {
+            let result = repository.apply(edit);
+            let peers = match &result {
+                Ok((committed, _)) => contacts::peers(committed),
+                Err(PersistError::Unchanged(_)) => contacts::peers(contacts),
+                Err(PersistError::Stop(_)) => Vec::new(),
+            };
+            (result, peers)
+        })
         .await
-    {
+        .map_err(|error| PersistError::Stop(error.into()))?;
+    let (candidate, write_warning) = match (result, &cleanup) {
+        (Err(PersistError::Stop(error)), Err(cleanup)) => {
+            return Err(PersistError::Stop(
+                error.context(format!("Chat isolation cleanup failed: {cleanup}")),
+            ));
+        }
+        (result, _) => result?,
+    };
+    let applied = match cleanup {
         Ok(()) => AppliedTransport::Clean,
         Err(error @ ChatStartError::Shutdown(_)) => AppliedTransport::PreviousShutdownFailed(error),
         Err(error) => {
@@ -928,6 +907,8 @@ mod tests {
 
     use super::*;
     use crate::{
+        application::contacts::ContactBook,
+        domain::contact::ContactId,
         network::identity::peer_id_from_secret,
         storage::{ProfileLock, StorageProfile, settings::SettingsPaths},
     };
@@ -941,21 +922,38 @@ mod tests {
     }
 
     impl ContactRepository for MemoryContactRepository {
-        fn reload(&mut self) -> Result<Vec<Contact>> {
-            anyhow::ensure!(!self.fail_reload, "simulated verification failure");
-            Ok(self.contacts.lock().expect("contacts lock").clone())
+        fn removal(&self, contact: &Contact) -> Result<ContactEdit> {
+            let contacts = self.contacts.lock().unwrap();
+            assert_eq!(contacts.as_slice(), std::slice::from_ref(contact));
+            Ok(ContactEdit::RemoveContact(ContactId::new(1).unwrap()))
         }
 
-        fn replace(&mut self, contacts: &[Contact]) -> Result<()> {
+        fn apply(
+            &mut self,
+            edit: ContactEdit,
+        ) -> Result<(Vec<Contact>, Option<anyhow::Error>), PersistError> {
             if *self.fail_replace.lock().expect("fail flag lock") {
-                return Err(anyhow::anyhow!("simulated replace failure\x1b[2J\n")
-                    .context("could not save contact decisions"));
+                return Err(PersistError::Unchanged(
+                    anyhow::anyhow!("simulated replace failure\x1b[2J\n")
+                        .context("could not save contact decisions"),
+                ));
             }
-            *self.contacts.lock().expect("contacts lock") = contacts.to_vec();
-            if self.fail_commit_report {
-                anyhow::bail!("simulated commit failure");
+            let mut contacts = self.contacts.lock().unwrap();
+            match edit {
+                ContactEdit::Add(peer) => contacts.push(Contact::new(peer)),
+                ContactEdit::RemoveContact(_) => contacts.clear(),
+                _ => panic!("unexpected memory fixture edit"),
             }
-            Ok(())
+            if self.fail_reload {
+                return Err(PersistError::Stop(anyhow::anyhow!(
+                    "simulated verification failure"
+                )));
+            }
+            Ok((
+                contacts.clone(),
+                self.fail_commit_report
+                    .then(|| anyhow::anyhow!("simulated commit failure")),
+            ))
         }
     }
 
@@ -1071,8 +1069,10 @@ mod tests {
     }
 
     async fn connected_sessions() -> ConnectedPair {
-        let alice_secret = SecretKey::generate();
-        let bob_secret = SecretKey::generate();
+        connect_pair(SecretKey::generate(), SecretKey::generate()).await
+    }
+
+    async fn connect_pair(alice_secret: SecretKey, bob_secret: SecretKey) -> ConnectedPair {
         let alice_id = peer_id_from_secret(&alice_secret);
         let bob_id = peer_id_from_secret(&bob_secret);
 
@@ -1735,45 +1735,14 @@ mod tests {
         fixture.session.shutdown().await.unwrap();
     }
 
-    #[test]
-    fn contact_candidates_do_not_mutate_the_in_memory_list_before_persisting() {
-        let alice = peer_id_from_secret(&SecretKey::from_bytes(&[74; 32]));
-        let bob = peer_id_from_secret(&SecretKey::from_bytes(&[75; 32]));
-        let carol = peer_id_from_secret(&SecretKey::from_bytes(&[76; 32]));
-        let contacts = vec![Contact::new(alice.clone()), Contact::new(bob.clone())];
-
-        let add_candidate = add_contact_candidate(&contacts, &carol).expect("add candidate");
-        assert_eq!(
-            contacts,
-            vec![Contact::new(alice.clone()), Contact::new(bob.clone())]
-        );
-        assert_eq!(
-            add_candidate,
-            vec![
-                Contact::new(alice.clone()),
-                Contact::new(bob.clone()),
-                Contact::new(carol.clone()),
-            ]
-        );
-        assert!(add_contact_candidate(&contacts, &alice).is_none());
-
-        let (removed, remove_candidate) =
-            remove_contact_candidate(&contacts, &alice).expect("remove candidate");
-        assert_eq!(removed.peer_id(), &alice);
-        assert_eq!(
-            contacts,
-            vec![Contact::new(alice.clone()), Contact::new(bob.clone())]
-        );
-        assert_eq!(remove_candidate, vec![Contact::new(bob.clone())]);
-        assert!(remove_contact_candidate(&contacts, &carol).is_none());
-    }
-
     #[tokio::test]
     async fn uncertain_contact_edits_follow_verified_permissions() {
         let mut pair = connected_sessions().await;
         let peer = pair.alice.contacts[0].peer_id().clone();
         *pair.alice.repository.fail_replace.lock().unwrap() = true;
+        let before = pair.alice.contacts.clone();
         pair.alice.remove_contact(peer.clone()).await.unwrap();
+        assert_eq!(pair.alice.contacts, before);
         assert!(
             matches!(pair.commands.try_recv(),Ok(UiCommand::ShowStatus(message))
                 if message.contains("could not save contact decisions: simulated replace failure")
@@ -1793,7 +1762,7 @@ mod tests {
         assert!(
             matches!(pair.commands.try_recv(),Ok(UiCommand::ShowStatus(message)) if message.contains("simulated commit failure"))
         );
-        assert!(pair.alice.repository.reload().unwrap().is_empty());
+        assert!(pair.alice.repository.contacts.lock().unwrap().is_empty());
         assert!(pair.alice.contacts.is_empty());
         assert_eq!(pair.alice.client.connection_state(&peer).await, None);
         pair.alice.transport.shutdown().await.unwrap();
@@ -1817,6 +1786,91 @@ mod tests {
         assert!(format!("{error:#}").contains("simulated verification failure"));
         assert!(pair.effects.is_closed());
         pair.bob.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn whole_contact_cleanup_failure_retires_connected_and_dialing_grants() {
+        use crate::{invitation::test_roster, storage::account};
+        let directory = tempfile::tempdir().unwrap();
+        let lock = ProfileLock::acquire(directory.path()).unwrap();
+        let (identity, mut db) = account::bootstrap(StorageProfile::DevFile, &lock).unwrap();
+        let alice = crate::network::identity::restore_secret(identity.device.as_ref()).unwrap();
+        let bob = SecretKey::generate();
+        let second = SecretKey::generate();
+        let unrelated = peer_id_from_secret(&SecretKey::generate());
+        let primary = peer_id_from_secret(&bob);
+        let secondary = peer_id_from_secret(&second);
+        let now = nostr::types::Timestamp::now().as_secs();
+        let author = nostr::key::Keys::generate();
+        db.accept(
+            test_roster(&author, &[&bob, &second], &[], now - 1),
+            |_, _| Ok(()),
+        )
+        .unwrap();
+        let initial = db.load().unwrap();
+        let snapshot = db
+            .apply(&initial, ContactEdit::Add(unrelated.clone()))
+            .unwrap();
+        let retained = snapshot.owner(&unrelated).unwrap();
+        let id = snapshot.owner(&primary).unwrap().contact;
+        let mut contacts = snapshot.contacts();
+        let mut book = ContactBook::new(lock.into(), snapshot);
+        let pair = connect_pair(alice, bob.clone()).await;
+        let transport = &pair.alice.transport;
+        transport
+            .replace_contacts(super::contacts::peers(&contacts))
+            .await
+            .unwrap();
+        assert_eq!(
+            pair.alice.client.connection_state(&primary).await,
+            Some(ContactConnectionState::Connected)
+        );
+        assert!(matches!(
+            pair.alice.client.connection_state(&secondary).await,
+            Some(ContactConnectionState::Connecting | ContactConnectionState::NotConnected)
+        ));
+        transport
+            .abort_session_for_test(pair.bob.endpoint().id())
+            .await;
+        let applied = replace_contacts(
+            transport,
+            &mut book,
+            &mut contacts,
+            ContactEdit::RemoveContact(id),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            applied.transport,
+            AppliedTransport::PreviousShutdownFailed(_)
+        ));
+        for peer in [&primary, &secondary] {
+            assert_eq!(pair.alice.client.connection_state(peer).await, None);
+            assert!(matches!(
+                pair.alice.client.send_text(peer.clone(), "denied").await,
+                Err(DeliveryError::NotAContact)
+            ));
+        }
+        assert_eq!(contacts, vec![Contact::new(unrelated.clone())]);
+        pair.alice.transport.shutdown().await.unwrap();
+        pair.bob.shutdown().await.unwrap();
+        drop(book);
+        drop(db);
+        let lock = ProfileLock::acquire(directory.path()).unwrap();
+        let mut db = account::reopen(&lock).unwrap();
+        let reopened = db.load().unwrap();
+        assert_eq!(reopened.owner(&unrelated), Some(retained));
+        assert_eq!(reopened.contacts(), contacts);
+        assert!(reopened.contact(id).is_some());
+        db.accept(
+            test_roster(&author, &[&bob, &second], &[], now),
+            |_, restored| {
+                assert_eq!(restored, &[primary.clone(), secondary.clone()]);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(db.load().unwrap().owner(&secondary).unwrap().contact, id);
     }
 
     #[tokio::test]
@@ -1845,10 +1899,7 @@ mod tests {
         let mut startup = startup_for_test(
             secret,
             snapshot.contacts(),
-            StoredContacts {
-                lock: lock.into(),
-                snapshot,
-            },
+            ContactBook::new(lock.into(), snapshot),
         );
         startup.transport.dial_timeout = Duration::from_secs(5);
         let (effects, rx) = mpsc::channel(8);
@@ -1889,20 +1940,23 @@ mod tests {
         assert_eq!(remaining.contacts().len(), 1);
         assert_eq!(remaining.contacts()[0].peer_id(), &primary_id);
         // Simulate a durable withdrawal that the runtime has not observed.
-        // The stale edit must reopen, reconcile, and revoke the live grant.
-        database.replace(&remaining, &[]).unwrap();
+        // A stale edit cannot claim another transaction's decision.
+        database
+            .apply(
+                &remaining,
+                ContactEdit::Remove(remaining.owner(&primary_id).unwrap().id),
+            )
+            .unwrap();
         drop(database);
         effects
             .send(UiEffect::RemoveContact(primary_id.clone()))
             .await
             .unwrap();
-        assert_eq!(
-            recv_non_connection_command(&commands).await,
-            UiCommand::ContactRemoved(primary_id)
-        );
-        assert!(matches!(recv_non_connection_command(&commands).await,
-            UiCommand::ShowStatus(message) if message.contains("decisions changed since review")));
-        session.shutdown().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), effects.closed())
+            .await
+            .unwrap();
+        let failure = session.shutdown().await.unwrap_err();
+        assert!(failure.to_string().contains("Unexpected permissions"));
         let lock = ProfileLock::acquire(directory.path()).unwrap();
         let reloaded = account::reopen(&lock).unwrap().load().unwrap();
         assert!(reloaded.contacts().is_empty());
@@ -1921,7 +1975,7 @@ mod tests {
             .abort_session_for_test(pair.bob.endpoint().id())
             .await;
         pair.alice.remove_contact(peer.clone()).await.unwrap();
-        assert!(pair.alice.repository.reload().unwrap().is_empty());
+        assert!(pair.alice.repository.contacts.lock().unwrap().is_empty());
         assert!(pair.alice.contacts.is_empty());
         assert_eq!(
             pair.commands.try_recv().unwrap(),

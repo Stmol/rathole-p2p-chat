@@ -581,19 +581,32 @@ impl ContactAllowlist {
         self.0.read().await.clone()
     }
 
+    #[cfg(test)]
     pub(super) async fn replace_peer_ids(
         &self,
         peers: impl IntoIterator<Item = PeerId>,
     ) -> Result<(HashSet<EndpointId>, HashSet<EndpointId>)> {
+        self.edit(|| ((), peers))
+            .await
+            .map(|(_, added, removed)| (added, removed))
+    }
+
+    /// Admission readers cannot observe a decision between durable mutation
+    /// and publication. Release before taking session locks or awaiting cleanup.
+    async fn edit<T, P: IntoIterator<Item = PeerId>>(
+        &self,
+        decide: impl FnOnce() -> (T, P),
+    ) -> Result<(T, HashSet<EndpointId>, HashSet<EndpointId>)> {
+        let mut current = self.0.write().await;
+        let (outcome, peers) = decide();
         let replacement = peers
             .into_iter()
             .map(|peer_id| peer_id_to_endpoint_id(&peer_id))
             .collect::<Result<HashSet<_>>>()?;
-        let mut current = self.0.write().await;
         let removed = current.difference(&replacement).cloned().collect();
         let added = replacement.difference(&*current).cloned().collect();
         *current = replacement;
-        Ok((added, removed))
+        Ok((outcome, added, removed))
     }
 }
 
@@ -664,6 +677,24 @@ mod allowlist_tests {
 
     use super::*;
     use crate::network::identity::peer_id_to_endpoint_id;
+
+    #[tokio::test]
+    async fn edit_blocks_admission_until_permissions_are_published() {
+        let valid = PeerId::from_canonical(SecretKey::generate().public().to_string());
+        let allowlist = ContactAllowlist::from_peer_ids([valid.clone()]).unwrap();
+        allowlist
+            .edit(|| {
+                assert!(allowlist.0.try_read().is_err());
+                ((), [])
+            })
+            .await
+            .unwrap();
+        assert!(
+            !allowlist
+                .contains(&peer_id_to_endpoint_id(&valid).unwrap())
+                .await
+        );
+    }
 
     #[tokio::test]
     async fn failed_contact_replacement_keeps_the_previous_allowlist() {

@@ -142,12 +142,26 @@ use mode `0600`.
    `profile-migration.json` as a completion record. Keep it and the marker
    with the database. Relay settings and `config.initialized` stay separate.
 
+**Existing SQLite profiles** upgrade once to schema v2. Fresh profiles
+start at v2. The `sqlite-v1` marker still records the original switch to
+SQLite and stays unchanged. Rathole finishes any interrupted adoption
+before upgrading the installed database. Under both locks it verifies
+the v1 decisions and credentials, assigns local contact and grant IDs in
+one transaction and reopens the database to check the result. Independent
+devices stay independent, including those in an old signed roster.
+
 **After interruption**, stop other instances and restart the same current
 client with the same profile. For pending devices, repeat the original
 `devices request` with the same owner. Recognized stages resume after
 verification. If Rathole reports changed sources, conflicting artifacts or
 an incomplete database, leave the files in place. Never promote staging
 files manually, delete journals or clear markers to force a new import.
+
+If an upgrade error reports an intact v1 database, restarting retries
+the upgrade. If the error reports a verified complete v2 database after
+an uncertain commit, restarting continues with that database. If neither
+state can be verified, keep the profile offline and follow the recovery
+instructions below. A v1 client cannot open v2.
 
 **After adoption**, a missing database, inconsistent evidence or lost
 credentials stops startup. With all clients stopped, restore only a verified
