@@ -28,7 +28,7 @@ pub(crate) enum MenuAction {
     /// Copies the local peer identity to the clipboard.
     CopyOwnId,
     AddContact,
-    /// Requests an immediate reconnect for a contact that is not connected.
+    /// Requests a fresh connection, including when a live path appears stuck.
     Reconnect(ContactId),
     RemoveContact(ContactId),
     /// Applies a transport mode by rebuilding the endpoint.
@@ -132,6 +132,15 @@ pub fn render_overlay(
     }
 }
 
+/// Disclose local discovery before the user selects direct-only transport.
+pub(crate) fn transport_menu_label(mode: IrohPathMode) -> &'static str {
+    match mode {
+        IrohPathMode::Auto => "Transport: auto",
+        IrohPathMode::RelayOnly => "Transport: relay only",
+        IrohPathMode::DirectOnly => mode.display_label(),
+    }
+}
+
 /// Renders a context menu with disabled-state explanations.
 fn render_context(
     frame: &mut Frame,
@@ -148,12 +157,6 @@ fn render_context(
         },
         Panel::Chat => "Chat actions",
     };
-    let rect = modal_rect(
-        area,
-        config.context_width,
-        (menu.actions.len() as u16).saturating_add(config.menu_chrome_height),
-    );
-    frame.render_widget(Clear, rect);
     let items: Vec<ListItem> = menu
         .actions
         .iter()
@@ -176,11 +179,10 @@ fn render_context(
                 // Every disabled action states why it is unavailable, so a
                 // greyed-out row never looks like a rendering glitch.
                 let hint = match action {
-                    MenuAction::RemoveContact(_) | MenuAction::ClearChat(_) => {
-                        "connection check in progress"
-                    }
+                    MenuAction::RemoveContact(_)
+                    | MenuAction::ClearChat(_)
+                    | MenuAction::Reconnect(_) => "connection check in progress",
                     MenuAction::RemoveRelay(_) => "built-in",
-                    MenuAction::Reconnect(_) => "already connected",
                     MenuAction::SetTransportMode(_) => "current mode",
                     MenuAction::CopyOwnId
                     | MenuAction::AddContact
@@ -192,6 +194,17 @@ fn render_context(
             ListItem::new(Line::from(Span::styled(text, Style::new().fg(color))))
         })
         .collect();
+    let width = items.iter().fold(config.context_width, |width, item| {
+        let columns =
+            u16::try_from(item.width()).expect("static menu label fits terminal coordinates");
+        width.max(columns.saturating_add(2))
+    });
+    let rect = modal_rect(
+        area,
+        width,
+        (menu.actions.len() as u16).saturating_add(config.menu_chrome_height),
+    );
+    frame.render_widget(Clear, rect);
     let block = Block::new()
         .borders(Borders::ALL)
         .title(format!(" {title} "))
@@ -453,6 +466,31 @@ mod tests {
             action::SidebarTab, components::props::OverlayProps, config::UiConfig, theme::UiTheme,
         },
     };
+
+    #[test]
+    fn context_menu_keeps_lan_discovery_and_current_mode_visible() {
+        let overlay = Overlay::Context(ContextMenu {
+            actions: vec![(
+                MenuAction::SetTransportMode(IrohPathMode::DirectOnly),
+                transport_menu_label(IrohPathMode::DirectOnly),
+                false,
+            )],
+            selected: 0,
+        });
+        let text = render_overlay_text(
+            OverlayProps {
+                focus: Panel::List,
+                sidebar_tab: SidebarTab::Relays,
+                overlay: Some(&overlay),
+            },
+            48,
+            16,
+        );
+        assert!(
+            text.contains("Direct only (LAN discovery) (current mode)"),
+            "{text}"
+        );
+    }
 
     #[test]
     fn add_contact_modal_shows_paste_prompt() {

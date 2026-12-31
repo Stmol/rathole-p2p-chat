@@ -19,13 +19,15 @@
 - [x] 3.1 Add `STANDBY_CONNECTION_HOLD`, `MAX_STANDBY_CONNECTIONS_PER_PEER`, and the `standby_hold` configuration field, and verify the configuration default equals the production constant
 - [x] 3.2 Add the standby set and hold deadline to the session actor, retain instead of draining when a direct path is still possible, and verify the retention predicate with a unit test over all three modes and all four selected-path kinds
 - [x] 3.3 Release a candidate on a direct preferred path, on window expiry, on displacement, on connection loss, and on shutdown; verify the hold-then-release cycle with an integration test and verify the timer branch is reachable through the session select loop
-- [x] 3.4 Keep inbound streams on a retained candidate working and keep the preferred connection the only one carrying message streams; verify an existing delivery test still passes with retention enabled
-- [x] 3.5 Verify that a mode without relays never retains a candidate, with an integration test
+- [x] 3.4 Keep inbound streams on standby working. Only the primary opens new outgoing streams.
+- [x] 3.5 Verify that single-transport modes do not retain timed NAT candidates. Cover non-promotable inbound grace with `direct_only_superseded_connection_accepts_first_text_then_expires`.
 - [x] 3.6 Log `peer_connection_standby` with `hold_ms` and `peer_connection_standby_released` with its reason; document both in `docs/diagnostics.md`
 - [x] 3.7 Update `src/network/chat/README.md` and `docs/architecture.md` to describe the retention window and its limits, and add the `CHANGELOG.md` entry
+- [x] 3.8 Share one standby slot across timed NAT retention and `peer_selection`. Verify direct-only retention beyond grace and peer-driven closure in `overlapping_dials_wait_for_the_peer_to_release_the_duplicate` and `delayed_dial_and_peer_redial_agree_after_inbound_grace`.
+- [x] 3.9 Record `hold_kind=peer_selection` without a local duration. Keep `hold_ms` for timed NAT holds only.
 
 ## 4. Verification
 
 - [x] 4.1 Run `cargo fmt --all -- --check`, `cargo clippy --locked --all-targets --all-features -- -D warnings`, and `cargo test --locked --all-targets --all-features`; verify the suite reports no failures
-- [ ] 4.2 Two-peer acceptance: two clients in `auto` mode, one restarted after `ctrl+c`, with the trace enabled. Verify that both peers record a retained candidate, that the trace contains a NAT-traversal round, and that the first message after reconnection either is delivered or has an explaining trace entry. Record the outcome in `PLAN.md`
-- [ ] 4.3 Verify with the paired JSONL and trace files whether the 34-second relay stall from 2026-09-28 reproduces, and record the finding in `PLAN.md` before archiving this change
+- [x] 4.2 Two-peer acceptance: two clients in `auto` mode, one restarted after `ctrl+c`, with the trace enabled. Verify that both peers record a retained candidate, that the trace contains a NAT-traversal round, and that the first message after reconnection either is delivered or has an explaining trace entry. Record the outcome in `PLAN.md`
+- [x] 4.3 Verify with the paired JSONL and trace files whether the 34-second relay stall from 2026-09-28 reproduces, and record the finding in `PLAN.md` before archiving this change

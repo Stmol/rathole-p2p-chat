@@ -95,10 +95,22 @@ pub enum DeliveryState {
     Delivered,
     /// Remote runtime rejected the message with a protocol code.
     Rejected,
-    /// No outcome arrived within the delivery budget.
-    TimedOut,
-    /// Transport failed before an outcome was observed.
+    /// No valid receipt. The peer may have received this message.
+    Unconfirmed,
+    /// The exchange could not start.
     Failed,
+}
+
+impl DeliveryState {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Delivered => "delivered",
+            Self::Rejected => "rejected",
+            Self::Unconfirmed => "unconfirmed",
+            Self::Failed => "failed",
+        }
+    }
 }
 
 /// One row of an in-memory transcript.

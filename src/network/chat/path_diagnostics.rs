@@ -5,7 +5,7 @@
 //! [`Connection::paths`] after path events, including `Lagged`, rather than
 //! trusting a single event payload.
 
-use iroh::endpoint::PathEvent;
+use iroh::endpoint::{Path, PathEvent, PathId};
 use iroh::{TransportAddr, endpoint::Connection};
 
 use crate::domain::connection::{SelectedPath, SelectedPathKind};
@@ -77,6 +77,69 @@ pub(super) fn path_event_kind(event: &PathEvent) -> &'static str {
         PathEvent::Selected { .. } => "selected",
         PathEvent::Lagged { .. } => "lagged",
         _ => "unknown",
+    }
+}
+
+/// Reports whether any path of `connection` currently owns the peer's selection.
+///
+/// Iroh can apply the same route to several connections. Each snapshot
+/// describes only this connection, which can stay open without a selection.
+pub(super) fn connection_has_selected_path(connection: &Connection) -> bool {
+    connection.paths().iter().any(|path| path.is_selected())
+}
+
+/// Transport counters read from one path.
+///
+/// Owned values rather than the borrowed Iroh snapshot, because a session stores
+/// a baseline across health ticks and the borrowed path cannot cross an await.
+/// The counters are cumulative for the path's lifetime, so a caller detects
+/// progress by the growth of two samples, never by their absolute value.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct SelectedPathCounters {
+    /// Path identity, scoped to this connection.
+    pub(super) path_id: PathId,
+    /// Current round-trip time estimate.
+    pub(super) rtt: std::time::Duration,
+    /// Bytes sent on this path.
+    pub(super) tx_bytes: u64,
+    /// Datagrams sent on this path.
+    pub(super) tx_datagrams: u64,
+    /// Bytes received on this path.
+    pub(super) rx_bytes: u64,
+    /// Datagrams received on this path.
+    pub(super) rx_datagrams: u64,
+    /// Packets lost on this path.
+    pub(super) lost_packets: u64,
+}
+
+/// Reads the transport counters of the connection's selected path.
+///
+/// Returns `None` when the connection owns no selected path: there is then no
+/// path evidence to judge, and callers must not substitute another path's
+/// counters.
+#[must_use]
+pub(super) fn selected_path_counters(connection: &Connection) -> Option<SelectedPathCounters> {
+    let paths = connection.paths();
+    let path = paths.iter().find(|path| path.is_selected())?;
+    Some(path_counters(&path))
+}
+
+/// Reads one path's transport counters.
+///
+/// The single mapping from Iroh's path statistics to app-owned counters; the
+/// connection snapshot log and the stall detector both read counters through it,
+/// so a field rename cannot desynchronize them.
+#[must_use]
+pub(super) fn path_counters(path: &Path<'_>) -> SelectedPathCounters {
+    let stats = path.stats();
+    SelectedPathCounters {
+        path_id: path.id(),
+        rtt: stats.rtt,
+        tx_bytes: stats.udp_tx.bytes,
+        tx_datagrams: stats.udp_tx.datagrams,
+        rx_bytes: stats.udp_rx.bytes,
+        rx_datagrams: stats.udp_rx.datagrams,
+        lost_packets: stats.lost_packets,
     }
 }
 

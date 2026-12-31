@@ -82,6 +82,7 @@ fn overlay_text_action(key: KeyEvent) -> Action {
 /// Maps composer editing keys while chat insert mode is active.
 fn insert_action(key: KeyEvent) -> Action {
     match key.code {
+        KeyCode::Char('r') if key.modifiers == KeyModifiers::CONTROL => Action::SwitchDraft,
         KeyCode::Esc => Action::ExitInsert,
         // iTerm2 encodes Shift+Enter as plain Enter, so both submit the draft.
         KeyCode::Enter => Action::SubmitDraft,
@@ -160,6 +161,28 @@ mod tests {
             overlay_open,
             overlay_text_entry,
         }
+    }
+
+    #[test]
+    fn ctrl_r_switches_drafts_only_in_chat_insert_mode() {
+        let shortcut = KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL);
+        let chat = context(Panel::Chat, ChatMode::Insert, false, false);
+        assert_eq!(action_for_key(chat, shortcut), Action::SwitchDraft);
+        assert_eq!(
+            action_for_key(chat, key(KeyCode::Char('r'))),
+            Action::InsertChar('r')
+        );
+        assert_eq!(
+            action_for_key(
+                context(Panel::Chat, ChatMode::Normal, false, false),
+                shortcut
+            ),
+            Action::Noop
+        );
+        assert_eq!(
+            action_for_key(context(Panel::Chat, ChatMode::Insert, true, true), shortcut),
+            Action::Noop
+        );
     }
 
     #[test]

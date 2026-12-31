@@ -4,7 +4,7 @@
 //! renderer receive immutable props while `TuiApp` remains the sole mutation
 //! point for shared TUI data.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use crate::tui::{
     action::{ChatMode, SidebarTab},
@@ -40,6 +40,85 @@ impl Default for SidebarState {
     }
 }
 
+/// One editable draft and one other editor per contact. Only admission can
+/// discard a submitted editor. A refused editor can be swapped back manually.
+#[derive(Debug, Default)]
+pub(crate) struct Drafts {
+    current: TextEditor,
+    other: OtherDraft,
+}
+
+#[derive(Debug, Default)]
+enum OtherDraft {
+    #[default]
+    Empty,
+    Pending(TextEditor),
+    Saved(TextEditor),
+}
+
+impl Drafts {
+    /// Keep a read-only preview until typing starts in the fresh editor.
+    pub fn visible(&self) -> &TextEditor {
+        match &self.other {
+            OtherDraft::Pending(editor) if self.current.text().is_empty() => editor,
+            _ => &self.current,
+        }
+    }
+
+    pub fn editor(&mut self) -> &mut TextEditor {
+        &mut self.current
+    }
+
+    pub fn pending(&self) -> bool {
+        matches!(self.other, OtherDraft::Pending(_))
+    }
+
+    pub fn has_saved(&self) -> bool {
+        matches!(self.other, OtherDraft::Saved(_))
+    }
+
+    pub fn switch(&mut self) {
+        if let OtherDraft::Saved(other) = &mut self.other {
+            std::mem::swap(&mut self.current, other);
+            if other.text().is_empty() {
+                self.other = OtherDraft::Empty;
+            }
+        }
+    }
+
+    /// Reserve the submitted text until admission. The saved editor, if
+    /// present, becomes editable again while the application decides.
+    pub fn submit(&mut self) -> String {
+        assert!(!self.pending() && !self.current.text().is_empty());
+        let body = self.current.text().to_owned();
+        let submitted = std::mem::take(&mut self.current);
+        if let OtherDraft::Saved(saved) =
+            std::mem::replace(&mut self.other, OtherDraft::Pending(submitted))
+        {
+            self.current = saved;
+        }
+        body
+    }
+
+    pub fn admitted(&mut self) {
+        if self.pending() {
+            self.other = OtherDraft::Empty;
+        }
+    }
+
+    pub fn rejected(&mut self) {
+        if let OtherDraft::Pending(submitted) = &mut self.other {
+            let submitted = std::mem::take(submitted);
+            if self.current.text().is_empty() {
+                self.current = submitted;
+                self.other = OtherDraft::Empty;
+            } else {
+                self.other = OtherDraft::Saved(submitted);
+            }
+        }
+    }
+}
+
 /// Draft, cursor, transcript scroll, and send-gating state for chats.
 #[derive(Debug)]
 pub(crate) struct ChatState {
@@ -48,11 +127,9 @@ pub(crate) struct ChatState {
     /// Whether the insert cursor is visibly highlighted.
     pub cursor_visible: bool,
     /// Per-contact draft editors.
-    pub drafts: BTreeMap<ContactId, TextEditor>,
+    pub drafts: BTreeMap<ContactId, Drafts>,
     /// Per-contact transcript scroll offsets.
     pub scroll: BTreeMap<ContactId, usize>,
-    /// Contacts with a send effect already in flight.
-    pub pending_send: BTreeSet<ContactId>,
 }
 
 impl Default for ChatState {
@@ -62,7 +139,6 @@ impl Default for ChatState {
             cursor_visible: true,
             drafts: BTreeMap::new(),
             scroll: BTreeMap::new(),
-            pending_send: BTreeSet::new(),
         }
     }
 }

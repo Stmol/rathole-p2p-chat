@@ -96,6 +96,8 @@ pub enum Action {
     MoveCursorToEnd,
     /// Submit the current chat draft.
     SubmitDraft,
+    /// Swap the current draft with the other unsent text for this contact.
+    SwitchDraft,
     /// Ignore an event that has no application meaning.
     Noop,
 }

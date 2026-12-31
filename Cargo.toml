@@ -12,7 +12,8 @@ arboard = "3.6.1"
 clap = { version = "4.5", features = ["derive"] }
 crossterm = "0.29.0"
 directories = "6"
-iroh = "1.2.0"
+iroh = "1.7.0"
+iroh-mdns-address-lookup = "0.6.1"
 keyring = "4.1.5"
 rand = "0.10"
 ratatui = "0.30.2"
@@ -30,6 +31,7 @@ tracing = "0.1"
 # The JSON format is selected so the Iroh trace beside the application JSONL can
 # be filtered and joined with jq; the text format would need a hand-written parser.
 tracing-subscriber = { version = "0.3", features = ["json"] }
+url = "2.5"
 zeroize = "1"
 
 [dev-dependencies]

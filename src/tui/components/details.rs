@@ -18,6 +18,7 @@ use crate::domain::{
     connection::{ContactConnectionState, SelectedPath, format_connection_duration},
     relay::RelaySource,
 };
+use crate::network::chat::IrohPathMode;
 use crate::tui::{
     action::SidebarTab,
     components::props::DetailsProps,
@@ -85,7 +86,7 @@ fn contact_details(props: &DetailsProps<'_>, theme: &UiTheme) -> Text<'static> {
         &contact.selected_path,
         props.connected_for,
     );
-    let recovery_lines = recovery_labels(contact, theme);
+    let recovery_lines = recovery_labels(contact, props.transport_mode, theme);
 
     let mut lines = vec![
         labeled(
@@ -120,7 +121,11 @@ fn contact_details(props: &DetailsProps<'_>, theme: &UiTheme) -> Text<'static> {
 ///
 /// The countdown is derived from the stored absolute deadline on every frame, so
 /// it stays accurate without a dedicated tick.
-fn recovery_labels(contact: &ContactView, theme: &UiTheme) -> Vec<Line<'static>> {
+fn recovery_labels(
+    contact: &ContactView,
+    mode: IrohPathMode,
+    theme: &UiTheme,
+) -> Vec<Line<'static>> {
     if contact.connection_state == ContactConnectionState::Connected {
         return Vec::new();
     }
@@ -149,6 +154,17 @@ fn recovery_labels(contact: &ContactView, theme: &UiTheme) -> Vec<Line<'static>>
             theme.text,
             theme.muted,
         ));
+        if mode == IrohPathMode::DirectOnly {
+            #[cfg(target_os = "macos")]
+            lines.push(Line::from(Span::styled(
+                "Check macOS for an incoming connection prompt.",
+                Style::new().fg(theme.amber),
+            )));
+            lines.push(Line::from(Span::styled(
+                "For relay access, select Auto in Relays on both clients.",
+                Style::new().fg(theme.amber),
+            )));
+        }
     }
     lines
 }
@@ -260,8 +276,6 @@ fn labeled_colored(
 #[cfg(test)]
 mod tests {
     use std::time::Instant;
-
-    use crate::network::chat::IrohPathMode;
 
     use ratatui::{Terminal, backend::TestBackend};
 
@@ -379,24 +393,51 @@ mod tests {
             next_dial_at: Some(Instant::now() + Duration::from_secs(4)),
             last_dial_error: Some("connection dial timed out".to_owned()),
         };
-        let text = render_details_text(
-            DetailsProps {
-                focused: false,
-                tab: SidebarTab::Contacts,
-                contact: Some(&contact),
-                relay: None,
-                transport_mode: IrohPathMode::Auto,
-                connected_for: None,
-                scroll: 0,
-            },
-            &UiConfig::default().details,
-            &UiTheme::default(),
-            80,
-            20,
-        );
-        assert!(text.contains("Attempts: 3"));
-        assert!(text.contains("Next attempt: in"));
-        assert!(text.contains("Last error: connection dial timed out"));
+        for transport_mode in [
+            IrohPathMode::Auto,
+            IrohPathMode::RelayOnly,
+            IrohPathMode::DirectOnly,
+        ] {
+            for config in [UiConfig::default(), UiConfig::compact()] {
+                let text = render_details_text(
+                    DetailsProps {
+                        focused: false,
+                        tab: SidebarTab::Contacts,
+                        contact: Some(&contact),
+                        relay: None,
+                        transport_mode,
+                        connected_for: None,
+                        scroll: 0,
+                    },
+                    &config.details,
+                    &config.theme,
+                    config.layout.details_width,
+                    24 - config.layout.footer_height,
+                );
+                let content = text
+                    .lines()
+                    .map(|line| line.trim_matches('│').trim())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                assert!(content.contains("Attempts: 3"), "{text}");
+                assert!(content.contains("Next attempt: in"), "{text}");
+                assert!(
+                    content.contains("Last error: connection dial timed out"),
+                    "{text}"
+                );
+                let direct_only = transport_mode == IrohPathMode::DirectOnly;
+                assert_eq!(
+                    content.contains("Check macOS for an incoming connection prompt."),
+                    direct_only && cfg!(target_os = "macos"),
+                    "{text}"
+                );
+                assert_eq!(
+                    content.contains("For relay access, select Auto in Relays on both clients."),
+                    direct_only,
+                    "{text}"
+                );
+            }
+        }
     }
 
     /// Recovery rows must not appear for a connected session.

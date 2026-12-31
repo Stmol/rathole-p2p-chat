@@ -15,6 +15,7 @@ mod delivery;
 mod framing;
 mod iroh_stream;
 mod path_diagnostics;
+mod relay_health;
 mod session;
 mod transport;
 
@@ -47,6 +48,29 @@ use transport::TransportInner;
 /// Unusable URLs are an error rather than a skipped entry: silently dropping a
 /// relay would change which servers the endpoint contacts.
 pub use transport::relay_urls_from_servers;
+
+/// Relay configuration is public. Validate before conversion because Iroh
+/// can trace the URL while adding a trailing slash to the path.
+pub(crate) fn parse_public_relay_url(input: &str) -> Result<iroh::RelayUrl, String> {
+    if input
+        .chars()
+        .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return Err("relay URL contains whitespace or control characters".into());
+    }
+    let url = url::Url::parse(input).map_err(|error| error.to_string())?;
+    if !matches!(url.scheme(), "http" | "https" | "ws" | "wss") || url.host().is_none() {
+        return Err("relay URL requires an HTTP(S) or WebSocket host".into());
+    }
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err("public relay URLs cannot contain credentials, a query or a fragment".into());
+    }
+    Ok(iroh::RelayUrl::from(url))
+}
 
 /// ALPN identifier for the v1 chat protocol.
 pub const CHAT_ALPN: &[u8] = b"rathole/chat/1";
@@ -100,6 +124,46 @@ pub const CONNECTION_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 #[cfg(test)]
 pub const CONNECTION_DIAL_TIMEOUT: Duration = Duration::from_millis(100);
 
+/// Per-attempt budget for one outbound contact dial whose transport plan may use
+/// a relay.
+///
+/// Two budgets exist because the handshake cost differs by transport. A relay
+/// dial must first establish the relay connection that carries the handshake:
+/// observed acceptance runs completed such handshakes in six to ten seconds at
+/// 120-770 ms round-trip time, and a relay that has just flapped adds the time
+/// its client needs to reconnect. A direct dial has no such bootstrap step, so
+/// keeping its short budget makes a wrong or stale address cheap to abandon.
+///
+/// The invariant both budgets serve: the local timeout must not abort a handshake
+/// that is completing. Aborting one is visible on the other peer as
+/// `aborted by peer: ... closed during the handshake`, which leaves the two peers
+/// disagreeing about whether they are connected. The budget must therefore stay
+/// above the slowest completing handshake of its transport, never below it.
+///
+/// Like [`CONNECTION_DIAL_TIMEOUT`] this covers acquiring an outbound-dial permit
+/// and completing the handshake, but not relay readiness, which is awaited
+/// separately and bounded by [`DialRetryPolicy::transport_ready_timeout`].
+#[cfg(not(test))]
+pub const RELAY_CONNECTION_DIAL_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[cfg(test)]
+pub const RELAY_CONNECTION_DIAL_TIMEOUT: Duration = Duration::from_millis(200);
+
+/// How long a delivery on the selected path may carry no acknowledged progress
+/// before the path is treated as black-holed.
+///
+/// A relay path can stay `selected` and `Available` while carrying no data, so a
+/// session that waits for `ConnectionClosed` or for the path to disappear waits
+/// forever. The window must be well above a healthy path's round-trip time —
+/// including a relay round trip measured in hundreds of milliseconds — and well
+/// below [`DELIVERY_TIMEOUT`], so a genuinely stuck path is retired before the
+/// delivery deadline expires and a slow but working path is never declared dead.
+#[cfg(not(test))]
+pub const PATH_STALL_AFTER: Duration = Duration::from_secs(10);
+
+#[cfg(test)]
+pub const PATH_STALL_AFTER: Duration = Duration::from_millis(200);
+
 /// How long a session retains a non-preferred connection as a direct-path candidate.
 ///
 /// Iroh begins QUIC NAT traversal only from the client side of a connection
@@ -117,6 +181,40 @@ pub const STANDBY_CONNECTION_HOLD: Duration = Duration::from_secs(60);
 
 #[cfg(test)]
 pub const STANDBY_CONNECTION_HOLD: Duration = Duration::from_millis(100);
+
+/// Minimum retention of a direct-path candidate. In single-transport modes
+/// the same window lets a peer finish its first stream on the losing connection.
+///
+/// A direct-path snapshot can belong to a connection the transport has already
+/// stopped using, and iroh begins a NAT-traversal round only from a client-side
+/// connection. Releasing the candidate on the first such snapshot would discard
+/// the only connection that can still attempt the traversal, so a candidate
+/// younger than this window is never released early.
+#[cfg(not(test))]
+pub const CANDIDATE_GRACE: Duration = Duration::from_secs(10);
+
+#[cfg(test)]
+pub const CANDIDATE_GRACE: Duration = Duration::from_millis(100);
+
+/// Period at which a session re-reads its connections' selected paths.
+///
+/// iroh emits a path event only on the connection that gains the selection, so a
+/// connection that loses it publishes nothing. Re-reading the snapshots on a
+/// fixed period is the only way to notice that the transport moved the data path.
+#[cfg(not(test))]
+pub const SESSION_HEALTH_TICK: Duration = Duration::from_secs(2);
+
+#[cfg(test)]
+pub const SESSION_HEALTH_TICK: Duration = Duration::from_millis(50);
+
+/// A session without a selected route can still carry QUIC frames. Only
+/// prolonged absence of both selection and primary receive progress triggers
+/// this fallback while the transport has not yet reported a close.
+#[cfg(not(test))]
+pub const PRIMARY_PATH_LOST_AFTER: Duration = Duration::from_secs(15);
+
+#[cfg(test)]
+pub const PRIMARY_PATH_LOST_AFTER: Duration = Duration::from_millis(200);
 
 /// Production schedule for re-establishing a contact session's transport.
 ///
@@ -178,11 +276,13 @@ pub struct ChatClient {
 
 /// Owner of the Iroh endpoint and its inbound accept task.
 ///
-/// Exactly one instance exists per process. Dropping it does not stop the
-/// accept task, so shutdown must go through [`ChatTransport::shutdown`].
+/// Exactly one instance exists per process. Dropping it does not stop the accept
+/// task or the relay health watcher, so shutdown must go through
+/// [`ChatTransport::shutdown`].
 pub struct ChatTransport {
     inner: Arc<TransportInner>,
     accept_task: JoinHandle<()>,
+    relay_health_task: JoinHandle<()>,
 }
 
 /// Configured transport mode for the chat endpoint.
@@ -229,7 +329,7 @@ impl IrohPathMode {
         match self {
             Self::Auto => "Auto (relay + direct)",
             Self::RelayOnly => "Relay only",
-            Self::DirectOnly => "Direct only (no relay)",
+            Self::DirectOnly => "Direct only (LAN discovery)",
         }
     }
 
@@ -291,13 +391,30 @@ pub struct TransportPlan {
 pub struct ChatTransportConfig {
     /// Configured transport mode, not the observed selected path.
     pub path_mode: IrohPathMode,
-    /// Per-attempt outbound dial budget.
+    /// Per-attempt outbound dial budget for a transport plan without relays.
     pub dial_timeout: Duration,
+    /// Per-attempt outbound dial budget for a transport plan that may use a
+    /// relay.
+    ///
+    /// Chosen from the transport plan by the session's single dial-budget rule,
+    /// never by a call site's own choice: a relay handshake needs its own, longer
+    /// budget than a direct one.
+    pub relay_dial_timeout: Duration,
+    /// Maximum time a delivery on the selected path may show no acknowledged
+    /// progress before the path is treated as black-holed.
+    pub path_stall_after: Duration,
     /// Recovery schedule used while a contact session is not connected.
     pub retry: DialRetryPolicy,
     /// How long a non-preferred connection is retained as a direct-path
     /// candidate while the preferred connection is not already direct.
     pub standby_hold: Duration,
+    /// Minimum retention of, and minimum age before early release of, a
+    /// candidate while the primary reports a direct path.
+    pub candidate_grace: Duration,
+    /// Period at which a session re-reads selected paths for promotion and loss.
+    pub session_health_tick: Duration,
+    /// Maximum time without a selected route or primary receive progress.
+    pub primary_path_lost_after: Duration,
 }
 
 impl Default for ChatTransportConfig {
@@ -305,8 +422,13 @@ impl Default for ChatTransportConfig {
         Self {
             path_mode: IrohPathMode::Auto,
             dial_timeout: CONNECTION_DIAL_TIMEOUT,
+            relay_dial_timeout: RELAY_CONNECTION_DIAL_TIMEOUT,
+            path_stall_after: PATH_STALL_AFTER,
             retry: DialRetryPolicy::default(),
             standby_hold: STANDBY_CONNECTION_HOLD,
+            candidate_grace: CANDIDATE_GRACE,
+            session_health_tick: SESSION_HEALTH_TICK,
+            primary_path_lost_after: PRIMARY_PATH_LOST_AFTER,
         }
     }
 }
@@ -375,7 +497,7 @@ pub enum ChatStartError {
     InvalidContact(String),
     #[error("could not bind the Iroh chat endpoint: {0}")]
     Bind(String),
-    #[error("could not close the Iroh chat endpoint: {0}")]
+    #[error("chat transport cleanup failed: {0}")]
     Shutdown(String),
     #[error("invalid Iroh path mode: {0}")]
     InvalidPathMode(String),
@@ -383,8 +505,8 @@ pub enum ChatStartError {
     ///
     /// Reported instead of dropping the entry, because a dropped relay silently
     /// changes which servers the endpoint contacts.
-    #[error("relay URL {url:?} is unusable: {reason}")]
-    UnusableRelay { url: String, reason: String },
+    #[error("relay URL at index {index} is unusable: {reason}")]
+    UnusableRelay { index: usize, reason: String },
     /// A relay-using transport mode was requested without an enabled relay.
     ///
     /// Reported instead of substituting another relay set, because the
@@ -406,6 +528,14 @@ pub enum DeliveryError {
     Validation(#[from] ValidationError),
     #[error("delivery timed out after {DELIVERY_TIMEOUT:?}")]
     TimedOut,
+    /// The peer's selected path stopped carrying data while this delivery was in
+    /// flight, so the message outcome is unknown.
+    ///
+    /// Reported instead of waiting for the delivery deadline, and distinct from
+    /// [`Self::TimedOut`]: the local write path was healthy and the peer's path
+    /// was not.
+    #[error("the peer's path stopped carrying data")]
+    PathStalled,
     #[error("per-peer outgoing queue is full")]
     QueueFull,
     #[error("remote peer rejected the message: {0:?}")]
@@ -620,5 +750,28 @@ mod path_mode_tests {
         assert!(policy.initial_backoff <= policy.max_backoff);
         assert!(policy.reconnect_delay <= policy.initial_backoff);
         assert!(policy.transport_ready_timeout > Duration::ZERO);
+    }
+
+    /// Timed NAT holds and loss checks use the shipped positive windows.
+    #[test]
+    fn default_transport_windows_are_the_shipped_constants() {
+        let config = ChatTransportConfig::default();
+        assert_eq!(config.dial_timeout, CONNECTION_DIAL_TIMEOUT);
+        assert_eq!(config.relay_dial_timeout, RELAY_CONNECTION_DIAL_TIMEOUT);
+        assert_eq!(config.path_stall_after, PATH_STALL_AFTER);
+        assert_eq!(config.standby_hold, STANDBY_CONNECTION_HOLD);
+        assert_eq!(config.candidate_grace, CANDIDATE_GRACE);
+        assert_eq!(config.session_health_tick, SESSION_HEALTH_TICK);
+        assert_eq!(config.primary_path_lost_after, PRIMARY_PATH_LOST_AFTER);
+        assert!(config.candidate_grace > Duration::ZERO);
+        assert!(config.candidate_grace <= config.standby_hold);
+        assert!(config.session_health_tick > Duration::ZERO);
+        assert!(config.primary_path_lost_after > config.session_health_tick);
+        // The relay budget is the longer one, and the stall window is detectable
+        // within a single delivery deadline while staying above a healthy relay
+        // round trip.
+        assert!(config.relay_dial_timeout > config.dial_timeout);
+        assert!(config.path_stall_after > config.session_health_tick);
+        assert!(config.path_stall_after < DELIVERY_TIMEOUT);
     }
 }

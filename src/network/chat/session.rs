@@ -25,6 +25,7 @@
 
 use std::{
     collections::VecDeque,
+    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -32,7 +33,10 @@ use std::{
     time::{Duration, Instant as StdInstant},
 };
 
-use iroh::{EndpointId, endpoint::Connection};
+use iroh::{
+    EndpointId,
+    endpoint::{Connection, PathEvent, PathId},
+};
 use n0_future::StreamExt;
 use rand::RngExt;
 use tokio::{
@@ -47,8 +51,12 @@ use super::delivery::{
     DeliveryStage, DeliveryStream, inbound_exchange, outbound_exchange, with_deadline,
 };
 use super::iroh_stream::IrohDeliveryStream;
-use super::path_diagnostics::{path_event_details, selected_path_from_connection};
-use super::transport::TransportInner;
+use super::path_diagnostics::{
+    SelectedPathCounters, connection_has_selected_path, path_event_details, selected_path_counters,
+    selected_path_from_connection,
+};
+use super::relay_health::RelayHistory;
+use super::transport::{DialError, HandshakeOrder, TransportInner};
 use super::{
     CompletionSlot, DeliveryCancellation, DeliveryError, DeliveryReceipt, DialRetryPolicy,
     INBOUND_STREAM_TIMEOUT, MAX_STANDBY_CONNECTIONS_PER_PEER, OUTGOING_QUEUE_CAPACITY,
@@ -123,14 +131,31 @@ impl SessionState {
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 enum ConnectionOrigin {
-    Inbound,
+    Inbound { started: HandshakeOrder },
     Outbound,
+}
+
+#[derive(Clone, Copy)]
+enum PromotionReason {
+    PathSelected,
+    PrimaryClosed,
+    PeerRedial,
+}
+
+impl PromotionReason {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::PathSelected => "path_selected",
+            Self::PrimaryClosed => "primary_closed",
+            Self::PeerRedial => "peer_redial",
+        }
+    }
 }
 
 impl ConnectionOrigin {
     fn as_str(self) -> &'static str {
         match self {
-            Self::Inbound => "inbound",
+            Self::Inbound { .. } => "inbound",
             Self::Outbound => "outbound",
         }
     }
@@ -138,21 +163,38 @@ impl ConnectionOrigin {
 
 struct ConnectionSlot {
     connection: Connection,
+    liveness: PathLiveness,
     origin: ConnectionOrigin,
+    attached: HandshakeOrder,
+    relay_at_attach: RelayHistory,
     stop_accept: watch::Sender<bool>,
     active_handlers: usize,
     active_outbound: usize,
-    /// Deadline of the direct-path retention window.
+    /// When the connection was attached.
     ///
-    /// `Some` only while the slot is a standby candidate rather than the primary
-    /// or a draining connection. See [`SessionActor::hold_connection`].
+    /// Distinguishes a young candidate, whose path snapshot may not yet reflect
+    /// the transport's choice, from one the transport has had time to commit to.
+    created_at: Instant,
+    /// Local release deadline. A standby without one waits for the other
+    /// endpoint to decide which of two opposite dials to close.
     hold_until: Option<Instant>,
 }
 
 struct ActiveDelivery {
     command: QueuedDelivery,
-    connection_id: Option<usize>,
-    task: Option<JoinHandle<()>>,
+    connection: Connection,
+    task: JoinHandle<()>,
+    stall_window: PathStallWindow,
+    /// Follow the stream's connection through promotion of another primary.
+    relay_at_attach: RelayHistory,
+}
+
+impl ActiveDelivery {
+    async fn abort(self, reason: DeliveryError) {
+        self.task.abort();
+        self.command.cancellation.cancel();
+        resolve_once(&self.command.completion, Err(reason)).await;
+    }
 }
 
 enum SessionControl {
@@ -161,10 +203,11 @@ enum SessionControl {
         origin: ConnectionOrigin,
     },
     DialFinished {
-        result: Result<Connection, String>,
+        result: Result<Connection, DialError>,
     },
+    RetryDue,
     ConnectionClosed {
-        connection_id: usize,
+        connection: Connection,
         reason: String,
     },
     AcceptLoopStopped,
@@ -180,13 +223,21 @@ enum SessionControl {
     OutboundFinished {
         message_id: MessageId,
         connection_id: usize,
-        result: Result<DeliveryReceipt, DeliveryError>,
+        retirement: Option<&'static str>,
     },
     PathChanged {
-        connection_id: usize,
+        connection: Connection,
+        selected: Option<PathId>,
     },
     Shutdown(DeliveryError),
     StartOutboundDial,
+    /// Test-only request to close the current primary connection.
+    ///
+    /// Closing the connection, rather than faking a missing selection, makes the
+    /// actor observe exactly the `ConnectionClosed` event iroh emits for a real
+    /// close.
+    #[cfg(test)]
+    DropPrimaryForTest,
 }
 
 impl PeerSession {
@@ -287,23 +338,42 @@ impl PeerSession {
     /// has already begun, it closes the connection instead. This non-blocking
     /// request intentionally has no caller-visible error because a closed actor
     /// already represents a terminal session lifecycle.
-    pub(super) fn attach_inbound(&self, connection: Connection) {
+    pub(super) fn attach_inbound(&self, connection: Connection, started: HandshakeOrder) {
         let _ = self.control.send(SessionControl::Attach {
             connection,
-            origin: ConnectionOrigin::Inbound,
+            origin: ConnectionOrigin::Inbound { started },
         });
     }
 
-    /// Requests an immediate outbound dial attempt for a session without a primary.
+    /// Requests an immediate outbound dial attempt for one contact session.
     ///
     /// This is the explicit user-facing recovery action. Unlike a scheduled retry
-    /// it clears the accumulated failure count, so the next failure restarts the
-    /// backoff from its initial delay. The actor ignores the request while an
-    /// attempt is already in flight, while shutting down, or while a primary
-    /// connection exists. The method is fire-and-forget; dial outcomes appear
-    /// through normal state diagnostics and delivery results.
+    /// it clears the accumulated failure count, and unlike a dial for a session
+    /// without a primary it retires a live primary first, so the request is a
+    /// deterministic manual exit when automatic recovery did not run. Any
+    /// attempt already in flight is reused. The method is fire-and-forget;
+    /// dial outcomes appear through normal diagnostics and delivery results.
     pub(super) fn request_outbound_dial(&self) {
         let _ = self.control.send(SessionControl::StartOutboundDial);
+    }
+
+    /// Closes the primary connection through the actor's normal close path.
+    ///
+    /// Used only by tests that need iroh's real `ConnectionClosed` event for the
+    /// primary rather than a synthetic selection change.
+    #[cfg(test)]
+    pub(super) fn request_primary_drop(&self) {
+        let _ = self.control.send(SessionControl::DropPrimaryForTest);
+    }
+
+    #[cfg(test)]
+    pub(super) async fn abort_actor(&self) {
+        self.join
+            .lock()
+            .await
+            .as_ref()
+            .expect("live session")
+            .abort();
     }
 
     /// Shuts down the actor and waits for all session-owned work to finish.
@@ -311,39 +381,33 @@ impl PeerSession {
     /// `reason` is cloned into every active or queued delivery that must be
     /// completed during termination. The first caller consumes and awaits the
     /// join handle; concurrent or later callers only send the idempotent shutdown
-    /// control message. Connection closure and completion publication are actor
-    /// side effects, while this method itself reports no error.
-    pub(super) async fn shutdown(&self, reason: DeliveryError) {
+    /// control message. The join reports abnormal actor termination.
+    pub(super) async fn shutdown(
+        &self,
+        reason: DeliveryError,
+    ) -> Result<(), tokio::task::JoinError> {
         let _ = self.control.send(SessionControl::Shutdown(reason));
         if let Some(join) = self.join.lock().await.take() {
-            let _ = join.await;
+            join.await?;
         }
+        Ok(())
     }
 }
 
-/// Outbound dial scheduling and diagnostics for one contact session.
-///
-/// The actor owns exactly one plan. It replaces the previous one-shot
-/// `dial_attempted` flag: a failed attempt now schedules a bounded retry rather
-/// than ending the session's connection attempts.
-///
-/// Invariants:
-///
-/// - [`Self::in_flight`] is `true` only while a spawned dial task is running, so
-///   at most one outbound dial exists per peer session.
-/// - [`Self::next_at`] is `Some` only when no attempt is in flight and another
-///   attempt is scheduled. Setting one clears the other.
-/// - [`Self::failures`] counts consecutive failures *since the last successful
-///   connection* and resets on success, so a long-lived session does not inherit
-///   an escalated backoff after a later transient loss.
-#[derive(Debug)]
+/// The actor owns the handshake future, including its dial permit. Polling it
+/// by reference preserves it across control events. Dropping it during shutdown
+/// releases the permit even if the handshake has not reached its deadline.
+enum DialWork {
+    Idle,
+    Scheduled(Instant),
+    InFlight(Pin<Box<dyn Future<Output = Result<Connection, DialError>> + Send>>),
+}
+
+/// Outbound work and recovery diagnostics for one contact session.
 struct DialPlan {
-    /// Whether a dial attempt is currently running.
-    in_flight: bool,
+    work: DialWork,
     /// Consecutive failed attempts since the last successful connection.
     failures: u32,
-    /// Absolute time of the next scheduled attempt, when none is in flight.
-    next_at: Option<Instant>,
     /// Most recent dial failure, retained for diagnostics only.
     last_error: Option<String>,
 }
@@ -352,39 +416,48 @@ impl DialPlan {
     /// Creates a plan with no attempt in flight and nothing scheduled.
     fn new() -> Self {
         Self {
-            in_flight: false,
+            work: DialWork::Idle,
             failures: 0,
-            next_at: None,
             last_error: None,
         }
     }
 
-    /// Marks the plan as having an attempt in flight and cancels any schedule.
-    fn start_attempt(&mut self) {
-        self.in_flight = true;
-        self.next_at = None;
+    fn next_at(&self) -> Option<Instant> {
+        match self.work {
+            DialWork::Scheduled(at) => Some(at),
+            DialWork::Idle | DialWork::InFlight(_) => None,
+        }
     }
 
-    /// Schedules the next attempt at `at` and clears the in-flight flag.
-    fn schedule_at(&mut self, at: Instant) {
-        self.in_flight = false;
-        self.next_at = Some(at);
+    async fn next_event(&mut self) -> SessionControl {
+        let event = match &mut self.work {
+            DialWork::Idle => std::future::pending().await,
+            DialWork::Scheduled(at) => {
+                tokio::time::sleep_until(*at).await;
+                SessionControl::RetryDue
+            }
+            DialWork::InFlight(attempt) => SessionControl::DialFinished {
+                result: attempt.await,
+            },
+        };
+        self.work = DialWork::Idle;
+        event
     }
 
     /// Records a failed attempt: increments the failure count and stores the
     /// error text, leaving scheduling to the caller.
     fn record_failure(&mut self, error: String) {
-        self.in_flight = false;
         self.failures = self.failures.saturating_add(1);
         self.last_error = Some(error);
     }
 
-    /// Records a successful connection and returns the session to a clean state
-    /// with no pending attempt.
+    /// Cancel backoff, preserving a simultaneous outbound attempt because its
+    /// client-side connection can still supply a direct path.
     fn record_success(&mut self) {
-        self.in_flight = false;
+        if matches!(self.work, DialWork::Scheduled(_)) {
+            self.work = DialWork::Idle;
+        }
         self.failures = 0;
-        self.next_at = None;
         self.last_error = None;
     }
 }
@@ -436,7 +509,7 @@ async fn wait_until(at: Option<Instant>) {
     }
 }
 
-/// Spawns the readiness wait and one bounded dial attempt for `peer`.
+/// Performs the readiness wait and one bounded dial attempt for `peer`.
 ///
 /// The task first waits, bounded by [`DialRetryPolicy::transport_ready_timeout`],
 /// for at least one home relay when `wait_for_relay` is set. `Endpoint::bind`
@@ -445,15 +518,13 @@ async fn wait_until(at: Option<Instant>) {
 /// attempt of a session. The wait is skipped when the transport mode has no
 /// relays, because Iroh's readiness future would then never complete.
 ///
-/// The dial itself then receives a fresh [`ChatTransportConfig::dial_timeout`]
-/// budget so relay readiness cannot consume the handshake budget. The task never
-/// touches session state; it reports exactly one [`SessionControl::DialFinished`].
+/// The dial itself then receives a fresh budget from [`dial_timeout_for`] so
+/// relay readiness cannot consume the handshake budget.
 async fn run_dial_attempt(
     inner: Arc<TransportInner>,
     peer: EndpointId,
     wait_for_relay: bool,
-    control: mpsc::UnboundedSender<SessionControl>,
-) {
+) -> Result<Connection, DialError> {
     if wait_for_relay {
         let ready = tokio::time::timeout(
             inner.config.retry.transport_ready_timeout,
@@ -468,9 +539,35 @@ async fn run_dial_attempt(
                 .status(if ready.is_ok() { "ready" } else { "timeout" }),
         );
     }
-    let deadline = Instant::now() + inner.config.dial_timeout;
-    let result = inner.connect_for(peer, deadline).await;
-    let _ = control.send(SessionControl::DialFinished { result });
+    let deadline =
+        Instant::now() + dial_timeout_for(inner.relay_transports_enabled(), inner.config);
+    inner.connect_for(peer, deadline).await
+}
+
+/// Returns the outbound dial budget for one transport plan.
+///
+/// A plan that may use a relay gets
+/// [`ChatTransportConfig::relay_dial_timeout`], because the relay connection that
+/// carries the handshake must itself be established first; a plan without relays
+/// gets the shorter [`ChatTransportConfig::dial_timeout`]. Selection is one pure
+/// rule rather than a per-call-site choice, and `relay_transports_enabled` is the
+/// transport's report of what its bound endpoint actually configures — the test
+/// endpoint configures no relays, so tests always take the direct budget.
+///
+/// The invariant on both budgets: neither may abort a handshake that is
+/// completing, because an abort is visible on the other peer as
+/// `aborted by peer: ... closed during the handshake` and leaves the two peers
+/// disagreeing about whether they are connected.
+#[must_use]
+fn dial_timeout_for(
+    relay_transports_enabled: bool,
+    config: super::ChatTransportConfig,
+) -> Duration {
+    if relay_transports_enabled {
+        config.relay_dial_timeout
+    } else {
+        config.dial_timeout
+    }
 }
 
 struct SessionActor {
@@ -486,14 +583,8 @@ struct SessionActor {
     /// Logical session start for the current externally `Connected` period.
     connected_since: Option<StdInstant>,
     primary: Option<ConnectionSlot>,
-    /// Non-preferred connections retained as direct-path candidates.
-    ///
-    /// Iroh starts NAT traversal only from a client-side connection, so a session
-    /// that closed its losing connection immediately left one of the two peers
-    /// unable to attempt a direct path at all. A standby slot keeps its accept
-    /// loop running and carries no primary traffic; it is released on the first
-    /// of: a direct path being selected, the hold window expiring, displacement by
-    /// a newer candidate, the session shutting down, or the connection closing.
+    /// One alternative can serve NAT traversal or wait for the other peer
+    /// to release a simultaneous dial. Only the primary opens new streams.
     standby: Vec<ConnectionSlot>,
     draining: Vec<ConnectionSlot>,
     active: Option<ActiveDelivery>,
@@ -508,6 +599,11 @@ struct SessionActor {
     start_outbound: bool,
     stopping: bool,
     queued: Arc<AtomicUsize>,
+    /// When the periodic selection and loss re-evaluation last ran.
+    ///
+    /// Stored as an absolute instant so a busy control channel can delay a tick
+    /// but never reset its period, unlike a freshly created sleep.
+    last_health_tick: Instant,
 }
 
 impl SessionActor {
@@ -543,6 +639,7 @@ impl SessionActor {
             start_outbound,
             stopping: false,
             queued,
+            last_health_tick: Instant::now(),
         }
     }
 
@@ -550,106 +647,86 @@ impl SessionActor {
         if self.start_outbound {
             self.begin_dial();
         }
-        loop {
-            if self.stopping {
-                break;
-            }
+        while !self.stopping {
             self.start_next_if_possible().await;
-            let scheduled = self.dial.next_at;
-            let standby_at = self.next_standby_deadline();
+            let release_at = self.next_release_deadline();
+            let health_at = self.last_health_tick + self.inner.config.session_health_tick;
             tokio::select! {
-                biased;
                 control = self.control_rx.recv() => {
                     match control {
                         Some(control) => self.handle_control(control).await,
-                        None => self.stopping = true,
+                        None => self.finish_shutdown(DeliveryError::ShutDown).await,
                     }
                 }
-                delivery = self.rx.recv(), if !self.stopping => {
+                event = self.dial.next_event() => self.handle_control(event).await,
+                delivery = self.rx.recv() => {
                     match delivery {
                         Some(delivery) => self.queue.push_back(delivery),
-                        None => self.stopping = true,
+                        None => self.finish_shutdown(DeliveryError::ShutDown).await,
                     }
                 }
-                // Recovery timer: fires only while an attempt is scheduled. The
-                // deadline is re-read every iteration, so any control message
-                // that reschedules or cancels recovery takes effect immediately.
-                _ = wait_until(scheduled) => {
-                    self.begin_dial();
+                _ = wait_until(release_at) => {
+                    self.release_expired_standby().await;
+                    self.close_draining_finished();
                 }
-                // Standby timer: fires only while a retained direct-path
-                // candidate has a hold deadline. Like the recovery deadline, it
-                // is re-read every iteration.
-                _ = wait_until(standby_at) => {
-                    self.release_expired_standby();
+                // Health tick: iroh emits no event when a connection loses the
+                // selected path, so the session re-reads the snapshots on a fixed
+                // period to follow the transport and to notice a connection that
+                // stopped carrying data without closing. The deadline is absolute
+                // so a busy control channel delays a tick without moving its
+                // period.
+                _ = tokio::time::sleep_until(health_at) => {
+                    self.last_health_tick = Instant::now();
+                    self.on_health_tick().await;
                 }
             }
         }
-        self.finish_shutdown(DeliveryError::ShutDown).await;
     }
 
     async fn handle_control(&mut self, control: SessionControl) {
         match control {
             SessionControl::Attach { connection, origin } => {
-                if self.stopping {
-                    connection.close(0u32.into(), b"session closing");
-                } else {
-                    self.attach_connection(connection, origin).await;
-                    self.start_pending_delivery();
-                }
+                self.attach_connection(connection, origin).await;
             }
+            SessionControl::RetryDue => self.begin_dial(),
             SessionControl::DialFinished { result } => {
                 match result {
                     Ok(connection) => {
-                        self.dial.record_success();
-                        self.has_connected_once = true;
                         self.attach_connection(connection, ConnectionOrigin::Outbound)
                             .await;
-                        self.start_pending_delivery();
                     }
                     Err(error) => {
-                        self.dial.record_failure(error.clone());
                         logging::log_warn(
                             "session",
-                            if error == "connection dial timed out" {
-                                "connection_dial_timed_out"
-                            } else {
-                                "connection_dial_finished"
+                            match error {
+                                DialError::TimedOut | DialError::CapacityTimeout => {
+                                    "connection_dial_timed_out"
+                                }
+                                DialError::Transport(_) => "connection_dial_finished",
                             },
                             LogFields::default()
                                 .peer_str(self.peer.to_string())
-                                .reason(error)
+                                .reason(error.to_string())
                                 .status("error"),
                         );
+                        // A simultaneous inbound handshake may already have
+                        // supplied a working primary. Only the attempt failed.
+                        if self.primary.is_some() {
+                            return;
+                        }
+                        self.dial.record_failure(error.to_string());
                         // Schedule before publishing so the state-change update
                         // already carries the retry deadline, and so an
                         // unchanged state needs only the explicit refresh below.
                         self.schedule_retry(false);
-                        let published =
-                            self.primary.is_none() && self.log_state(SessionState::Disconnected);
-                        if self
-                            .active
-                            .as_ref()
-                            .is_some_and(|active| active.connection_id.is_none())
-                            && let Some(active) = self.active.take()
-                        {
-                            force_finish_command(
-                                &active.command,
-                                Err(DeliveryError::PeerNotConnected),
-                            )
-                            .await;
-                        }
-                        if !published {
+                        if !self.log_state(SessionState::Disconnected) {
                             self.publish_diagnostics();
                         }
                     }
                 }
             }
-            SessionControl::ConnectionClosed {
-                connection_id,
-                reason,
-            } => {
-                self.connection_closed(connection_id, reason).await;
+            SessionControl::ConnectionClosed { connection, reason } => {
+                self.connection_closed(connection, reason).await;
             }
             SessionControl::AcceptLoopStopped => {
                 self.close_draining_finished();
@@ -662,27 +739,13 @@ impl SessionActor {
             } => {
                 if let Some(slot) = self.find_slot_mut(connection_id) {
                     slot.active_handlers += 1;
+                    let connection = slot.connection.clone();
                     let peer = self.peer;
                     let inner = self.inner.clone();
                     let control = self.control.clone();
-                    let connection = self
-                        .find_slot_mut(connection_id)
-                        .map(|slot| slot.connection.clone());
                     tokio::spawn(async move {
-                        if let Some(connection) = connection {
-                            handle_inbound_stream(
-                                peer,
-                                inner,
-                                connection,
-                                connection_id,
-                                send,
-                                recv,
-                            )
+                        handle_inbound_stream(peer, inner, connection, connection_id, send, recv)
                             .await;
-                        } else {
-                            let mut stream = IrohDeliveryStream::new(send, recv);
-                            stream.reset();
-                        }
                         drop(permit);
                         let _ = control.send(SessionControl::InboundFinished { connection_id });
                     });
@@ -701,34 +764,62 @@ impl SessionActor {
             SessionControl::OutboundFinished {
                 message_id,
                 connection_id,
-                result,
+                retirement,
             } => {
                 if let Some(slot) = self.find_slot_mut(connection_id) {
                     slot.active_outbound = slot.active_outbound.saturating_sub(1);
                 }
-                let matches_active = self.active.as_ref().is_some_and(|active| {
+                let finished = self.active.take_if(|active| {
                     active.command.message_id == message_id
-                        && active.connection_id == Some(connection_id)
+                        && active.connection.stable_id() == connection_id
                 });
-                if matches_active && let Some(active) = self.active.take() {
-                    finish_command(&active.command, result).await;
+                if let Some(active) = finished
+                    && let Some(reason) = retirement
+                {
+                    // A stream can observe the close before the monitor.
+                    // Retiring the whole pair here would discard the peer's
+                    // surviving connection and make recovery order-dependent.
+                    if let Some(closed) = active.connection.close_reason() {
+                        self.connection_closed(active.connection, format!("{closed:?}"))
+                            .await;
+                    } else {
+                        self.retire_connection(
+                            connection_id,
+                            ConnectionRetirement::DeliveryOutcomeUnknown { reason },
+                        )
+                        .await;
+                    }
                 }
                 self.close_draining_finished();
             }
-            SessionControl::PathChanged { connection_id } => {
-                self.refresh_selected_path(connection_id);
+            SessionControl::PathChanged {
+                connection,
+                selected,
+            } => {
+                self.reconcile_closed_primary().await;
+                self.on_path_changed(connection.stable_id(), selected);
             }
             SessionControl::Shutdown(reason) => {
-                self.stopping = true;
                 self.finish_shutdown(reason).await;
             }
             SessionControl::StartOutboundDial => {
-                if self.primary.is_none() {
-                    // An explicit request represents deliberate user intent, so
-                    // it clears the escalated backoff and attempts immediately
-                    // instead of waiting for the scheduled deadline.
-                    self.dial.failures = 0;
-                    self.begin_dial();
+                // An explicit request represents deliberate user intent, so it
+                // clears the escalated backoff and attempts immediately. A live
+                // primary blocks a dial, so it is retired first: the request is
+                // the deterministic manual exit when automatic recovery did not
+                // run.
+                self.dial.failures = 0;
+                if let Some(primary) = self.primary.take() {
+                    self.release_standby("manual_reconnect");
+                    self.log_state(SessionState::Disconnected);
+                    self.start_draining(primary);
+                }
+                self.begin_dial();
+            }
+            #[cfg(test)]
+            SessionControl::DropPrimaryForTest => {
+                if let Some(primary) = self.primary.as_ref() {
+                    primary.connection.close(0u32.into(), b"test primary drop");
                 }
             }
         }
@@ -753,88 +844,91 @@ impl SessionActor {
                 finish_command(&command, Err(DeliveryError::TimedOut)).await;
                 continue;
             }
-            let Some(primary) = self.primary.as_ref() else {
+            self.reconcile_closed_primary().await;
+            let Some(primary) = self.primary.as_mut() else {
+                if self.recovery_is_pending() {
+                    // The session is re-establishing its connection, so a message
+                    // that was already admitted stays queued for the next
+                    // connection instead of being failed for a momentary absence
+                    // of the primary. Its own delivery deadline still bounds the
+                    // wait. The command is put back untouched: its queue slot is
+                    // still reserved.
+                    self.queue.push_front(command);
+                    return;
+                }
                 self.release_queued_slot();
                 finish_command(&command, Err(DeliveryError::PeerNotConnected)).await;
                 continue;
             };
+            primary.active_outbound += 1;
+            #[cfg(test)]
+            self.inner.record_delivery_connection(primary.attached);
             let connection = primary.connection.clone();
+            let relay_at_attach = primary.relay_at_attach;
             self.release_queued_slot();
-            self.active = Some(self.spawn_active_delivery(command, connection));
+            self.active = Some(self.spawn_active_delivery(command, connection, relay_at_attach));
             return;
         }
+    }
+
+    /// Reports whether a dial attempt is running or scheduled.
+    ///
+    /// Recovery is pending while the session still intends to reconnect, which is
+    /// the condition under which a queued message must wait rather than fail.
+    fn recovery_is_pending(&self) -> bool {
+        !matches!(self.dial.work, DialWork::Idle)
     }
 
     fn spawn_active_delivery(
         &mut self,
         command: QueuedDelivery,
         connection: Connection,
+        relay_at_attach: RelayHistory,
     ) -> ActiveDelivery {
-        let connection_id = connection.stable_id();
-        if let Some(primary) = self.primary.as_mut()
-            && primary.connection.stable_id() == connection_id
-        {
-            primary.active_outbound += 1;
-        }
+        // The stream task can transmit on another worker as soon as it is spawned.
+        let stall_window = PathStallWindow {
+            baseline: selected_path_counters(&connection),
+            since: Instant::now(),
+        };
         let task = spawn_outbound_stream(
             self.peer,
             self.inner.clone(),
-            connection,
+            connection.clone(),
             command.clone(),
             self.control.clone(),
         );
         ActiveDelivery {
             command,
-            connection_id: Some(connection_id),
-            task: Some(task),
+            connection,
+            task,
+            stall_window,
+            relay_at_attach,
         }
-    }
-
-    fn start_pending_delivery(&mut self) {
-        let Some(active) = self.active.take() else {
-            return;
-        };
-        if active.connection_id.is_some() {
-            self.active = Some(active);
-            return;
-        }
-        if active.command.cancellation.is_cancelled() || Instant::now() >= active.command.deadline {
-            return;
-        }
-        let Some(primary) = self.primary.as_ref() else {
-            self.active = Some(active);
-            return;
-        };
-        self.active = Some(self.spawn_active_delivery(active.command, primary.connection.clone()));
     }
 
     /// Starts exactly one bounded outbound attempt when the session can use one.
     ///
-    /// The request is ignored while an attempt is already in flight, while the
-    /// session is shutting down, or while a primary connection exists. The
-    /// attempt itself runs on a spawned task so the actor stays responsive to
-    /// inbound attachments and shutdown; its outcome arrives as
-    /// [`SessionControl::DialFinished`].
+    /// An existing outbound handshake becomes the recovery attempt if the
+    /// simultaneous inbound primary closes or the user requests a reconnect.
     ///
     /// The bounded relay-readiness wait applies only before this session's first
     /// successful connection, where Iroh may not have selected a relay yet.
     fn begin_dial(&mut self) {
-        if self.dial.in_flight || self.stopping || self.primary.is_some() {
-            // Clear a deadline that fired while recovery is no longer
-            // actionable, so the timer branch cannot spin on a past deadline.
-            self.dial.next_at = None;
+        if self.stopping || self.primary.is_some() {
             return;
         }
-        let wait_for_relay = !self.has_connected_once && self.inner.relay_transports_enabled();
-        self.dial.start_attempt();
+        if !matches!(self.dial.work, DialWork::InFlight(_)) {
+            let wait_for_relay = !self.has_connected_once && self.inner.relay_transports_enabled();
+            self.dial.work = DialWork::InFlight(Box::pin(run_dial_attempt(
+                self.inner.clone(),
+                self.peer,
+                wait_for_relay,
+            )));
+        }
         if !self.log_state(SessionState::Connecting) {
             // The coarse state did not change, but the attempt bookkeeping did.
             self.publish_diagnostics();
         }
-        let inner = self.inner.clone();
-        let peer = self.peer;
-        let control = self.control.clone();
-        tokio::spawn(run_dial_attempt(inner, peer, wait_for_relay, control));
     }
 
     /// Schedules the next outbound attempt unless the session is stopping.
@@ -846,7 +940,10 @@ impl SessionActor {
     fn schedule_retry(&mut self, after_loss: bool) {
         if self.stopping || self.primary.is_some() {
             // Nothing to recover: a primary exists, or the session is ending.
-            self.dial.next_at = None;
+            return;
+        }
+        if matches!(self.dial.work, DialWork::InFlight(_)) {
+            self.log_state(SessionState::Connecting);
             return;
         }
         let policy = self.inner.config.retry;
@@ -855,7 +952,7 @@ impl SessionActor {
         } else {
             dial_backoff(policy, self.dial.failures)
         };
-        self.dial.schedule_at(Instant::now() + delay);
+        self.dial.work = DialWork::Scheduled(Instant::now() + delay);
         logging::log_warn(
             "session",
             "dial_retry_scheduled",
@@ -877,10 +974,14 @@ impl SessionActor {
         let (stop_accept, stop_rx) = watch::channel(false);
         let slot = ConnectionSlot {
             connection: connection.clone(),
+            liveness: PathLiveness::new(&connection),
             origin,
+            attached: self.inner.next_handshake_order(),
+            relay_at_attach: *self.inner.relay_health.borrow(),
             stop_accept,
             active_handlers: 0,
             active_outbound: 0,
+            created_at: Instant::now(),
             hold_until: None,
         };
         self.inner.log_connection_snapshot(
@@ -909,6 +1010,19 @@ impl SessionActor {
             self.control.clone(),
         );
 
+        // A peer can restart while its old connection still has a route.
+        // Only the accepting side observes when the new attempt arrived.
+        if let ConnectionOrigin::Inbound { started } = origin
+            && self
+                .primary
+                .as_ref()
+                .is_some_and(|current| started > current.attached)
+        {
+            self.release_standby(PromotionReason::PeerRedial.as_str());
+            self.promote_primary(slot, PromotionReason::PeerRedial);
+            self.observe_liveness();
+            return;
+        }
         let replace = match self.primary.as_ref() {
             None => true,
             Some(current) => {
@@ -938,7 +1052,7 @@ impl SessionActor {
             if self.state == SessionState::Connected {
                 // Primary replacement while already connected: refresh path
                 // diagnostics without resetting the logical session timestamp.
-                self.refresh_selected_path(connection_id);
+                self.refresh_primary_path_diagnostics();
             } else if !self.log_state(SessionState::Connected) {
                 // Defensive: a transition that did not publish still needs the
                 // cleared recovery diagnostics observed by the UI.
@@ -947,36 +1061,39 @@ impl SessionActor {
         } else {
             self.hold_connection(slot);
         }
+        self.observe_liveness();
     }
 
-    /// Retains a non-preferred connection as a direct-path candidate, or drains it.
-    ///
-    /// Retaining costs one extra live connection per contact for the hold window,
-    /// so it happens only where a direct path is still possible: the mode must
-    /// configure both relay and direct-IP transports, and the primary must not
-    /// already be direct. Everywhere else the connection is drained immediately,
-    /// exactly as before.
+    /// Only the lower ID expires opposite dials. One endpoint can see a
+    /// redial while the other sees overlapping attempts. Two independent
+    /// timers could then close both primaries. The higher ID keeps one
+    /// alternative until the peer closes either connection or we replace it.
     fn hold_connection(&mut self, mut slot: ConnectionSlot) {
-        let selected = self
+        let primary = self
             .primary
             .as_ref()
-            .map(|primary| selected_path_from_connection(&primary.connection))
-            .unwrap_or_else(SelectedPath::unknown);
-        if !self.should_retain_standby(selected.kind) {
-            self.start_draining(slot);
+            .expect("a duplicate requires a primary");
+        let opposite = matches!(primary.origin, ConnectionOrigin::Outbound)
+            != matches!(slot.origin, ConnectionOrigin::Outbound);
+        let fields = LogFields::default()
+            .peer_str(self.peer.to_string())
+            .connection(slot.connection.stable_id())
+            .direction(slot.origin.as_str());
+        let fields = if opposite && self.inner.endpoint.id() > self.peer {
+            slot.hold_until = None;
+            fields.detail("hold_kind", "peer_selection")
+        } else if let Some((hold, hold_kind)) =
+            self.candidate_hold_decision(selected_path_from_connection(&primary.connection).kind)
+        {
+            slot.hold_until = Some(Instant::now() + hold);
+            fields
+                .detail("hold_ms", hold.as_millis().to_string())
+                .detail("hold_kind", hold_kind)
+        } else {
+            self.allow_inbound_grace(slot);
             return;
-        }
-        let hold = self.inner.config.standby_hold;
-        slot.hold_until = Some(Instant::now() + hold);
-        logging::log_event(
-            "session",
-            "peer_connection_standby",
-            LogFields::default()
-                .peer_str(self.peer.to_string())
-                .connection(slot.connection.stable_id())
-                .direction(slot.origin.as_str())
-                .detail("hold_ms", hold.as_millis().to_string()),
-        );
+        };
+        logging::log_event("session", "peer_connection_standby", fields);
         #[cfg(test)]
         self.inner.record_standby_held();
         while self.standby.len() >= MAX_STANDBY_CONNECTIONS_PER_PEER {
@@ -986,31 +1103,65 @@ impl SessionActor {
         self.standby.push(slot);
     }
 
-    /// Returns whether this session retains a non-preferred connection.
+    /// A peer may already be sending its first text on the superseded
+    /// connection. Give one such connection grace without allowing promotion.
+    fn allow_inbound_grace(&mut self, mut slot: ConnectionSlot) {
+        for previous in &mut self.draining {
+            if previous.hold_until.take().is_some() {
+                previous.stop_accept.send_replace(true);
+            }
+        }
+        let grace = self.inner.config.candidate_grace;
+        slot.hold_until = Some(Instant::now() + grace);
+        logging::log_event(
+            "session",
+            "peer_connection_inbound_grace",
+            LogFields::default()
+                .peer_str(self.peer.to_string())
+                .connection(slot.connection.stable_id())
+                .detail("grace_ms", grace.as_millis().to_string()),
+        );
+        self.draining.push(slot);
+        self.close_draining_finished();
+    }
+
+    /// Returns the candidate hold window and its diagnostic kind.
     ///
-    /// Production delegates entirely to [`should_hold_standby`]. Test builds can
-    /// override it, because the test endpoint has no relay path to be held.
-    fn should_retain_standby(&self, selected: SelectedPathKind) -> bool {
+    /// The window follows the pure [`candidate_hold`] rule. Test builds can
+    /// override it to the full [`super::ChatTransportConfig::standby_hold`],
+    /// because the test endpoint has no relay path and a loopback primary always
+    /// reports direct.
+    fn candidate_hold_decision(
+        &self,
+        primary_path: SelectedPathKind,
+    ) -> Option<(Duration, &'static str)> {
         #[cfg(test)]
         if self
             .inner
             .force_standby_retention
             .load(std::sync::atomic::Ordering::Acquire)
         {
-            return true;
+            return Some((self.inner.config.standby_hold, "hold"));
         }
-        should_hold_standby(self.inner.config.path_mode.transport_plan(), selected)
-    }
-
-    /// Releases every retained candidate for the given reason.
-    fn release_standby(&mut self, reason: &'static str) {
-        for slot in std::mem::take(&mut self.standby) {
-            self.release_standby_slot(slot, reason);
-        }
+        candidate_hold(
+            self.inner.config.path_mode.transport_plan(),
+            primary_path,
+            self.inner.config.candidate_grace,
+            self.inner.config.standby_hold,
+        )
+        .map(|hold| {
+            let kind = if primary_path == SelectedPathKind::DirectIp {
+                "grace"
+            } else {
+                "hold"
+            };
+            (hold, kind)
+        })
     }
 
     /// Releases the retained candidates whose hold window has elapsed.
-    fn release_expired_standby(&mut self) {
+    async fn release_expired_standby(&mut self) {
+        self.reconcile_closed_primary().await;
         let now = Instant::now();
         let mut retained = Vec::with_capacity(self.standby.len());
         for slot in std::mem::take(&mut self.standby) {
@@ -1021,6 +1172,35 @@ impl SessionActor {
             }
         }
         self.standby = retained;
+    }
+
+    /// Releases timed NAT candidates a direct primary has made redundant.
+    /// A duplicate waiting for peer selection has no local release deadline.
+    ///
+    /// A candidate younger than [`super::ChatTransportConfig::candidate_grace`]
+    /// is kept: the direct-path snapshot may belong to a connection the transport
+    /// is about to abandon, and releasing the young candidate would remove the
+    /// only client-side connection available for a NAT-traversal round. Such a
+    /// candidate still leaves the standby set at its own hold deadline.
+    fn release_standby_for_direct_primary(&mut self) {
+        let now = Instant::now();
+        let grace = self.inner.config.candidate_grace;
+        let mut retained = Vec::with_capacity(self.standby.len());
+        for slot in std::mem::take(&mut self.standby) {
+            if slot.hold_until.is_some() && now.saturating_duration_since(slot.created_at) >= grace
+            {
+                self.release_standby_slot(slot, "direct_path_selected");
+            } else {
+                retained.push(slot);
+            }
+        }
+        self.standby = retained;
+    }
+
+    fn release_standby(&mut self, reason: &'static str) {
+        while let Some(slot) = self.standby.pop() {
+            self.release_standby_slot(slot, reason);
+        }
     }
 
     fn release_standby_slot(&mut self, slot: ConnectionSlot, reason: &'static str) {
@@ -1038,13 +1218,17 @@ impl SessionActor {
         self.start_draining(slot);
     }
 
-    /// Returns the earliest hold deadline among the retained candidates.
-    fn next_standby_deadline(&self) -> Option<Instant> {
-        self.standby.iter().filter_map(|slot| slot.hold_until).min()
+    fn next_release_deadline(&self) -> Option<Instant> {
+        self.standby
+            .iter()
+            .chain(&self.draining)
+            .filter_map(|slot| slot.hold_until)
+            .min()
     }
 
-    fn start_draining(&mut self, slot: ConnectionSlot) {
-        let _ = slot.stop_accept.send(true);
+    fn start_draining(&mut self, mut slot: ConnectionSlot) {
+        slot.hold_until = None;
+        slot.stop_accept.send_replace(true);
         logging::log_event(
             "session",
             "peer_connection_draining",
@@ -1055,40 +1239,37 @@ impl SessionActor {
                 .detail("active_stream_handlers", slot.active_handlers.to_string())
                 .detail("active_outbound_streams", slot.active_outbound.to_string()),
         );
-        if slot.active_handlers == 0 && slot.active_outbound == 0 {
-            slot.connection.close(0u32.into(), b"superseded connection");
-        } else {
-            self.draining.push(slot);
+        self.draining.push(slot);
+        self.close_draining_finished();
+    }
+
+    /// The monitor's close notification can still be queued when a delivery
+    /// or a standby release becomes ready.
+    async fn reconcile_closed_primary(&mut self) {
+        if let Some(primary) = &self.primary
+            && let Some(reason) = primary.connection.close_reason()
+        {
+            self.connection_closed(primary.connection.clone(), format!("{reason:?}"))
+                .await;
         }
     }
 
-    async fn connection_closed(&mut self, connection_id: usize, reason: String) {
-        let lost_connection = self
-            .primary
-            .as_ref()
-            .filter(|slot| slot.connection.stable_id() == connection_id)
-            .map(|slot| slot.connection.clone())
-            .or_else(|| {
-                self.standby
-                    .iter()
-                    .find(|slot| slot.connection.stable_id() == connection_id)
-                    .map(|slot| slot.connection.clone())
-            })
-            .or_else(|| {
-                self.draining
-                    .iter()
-                    .find(|slot| slot.connection.stable_id() == connection_id)
-                    .map(|slot| slot.connection.clone())
-            });
+    /// Keep the Iroh handle alive until the event is consumed. Its stable ID
+    /// can be reused once the last handle is dropped. A second observation
+    /// of the same close finds no slot and has no further side effects.
+    async fn connection_closed(&mut self, connection: Connection, reason: String) {
+        let connection_id = connection.stable_id();
         let was_primary = self
             .primary
             .as_ref()
             .is_some_and(|slot| slot.connection.stable_id() == connection_id);
-        let mut removed = false;
         if was_primary {
+            // Drop the closed primary before promoting, so a closed connection can
+            // never be retained as a candidate.
             self.primary = None;
-            removed = true;
-            self.log_state(SessionState::Disconnected);
+            if !self.promote_live_standby() {
+                self.log_state(SessionState::Disconnected);
+            }
         } else if let Some(index) = self
             .standby
             .iter()
@@ -1099,28 +1280,23 @@ impl SessionActor {
             self.standby.swap_remove(index);
             #[cfg(test)]
             self.inner.record_standby_cleared();
-            removed = true;
         } else if let Some(index) = self
             .draining
             .iter()
             .position(|slot| slot.connection.stable_id() == connection_id)
         {
             self.draining.swap_remove(index);
-            removed = true;
-        }
-        if !removed {
+        } else {
             return;
         }
-        if let Some(connection) = lost_connection.as_ref() {
-            self.inner.log_connection_snapshot(
-                "session",
-                "peer_connection_lost_snapshot",
-                self.peer,
-                None,
-                connection,
-                None,
-            );
-        }
+        self.inner.log_connection_snapshot(
+            "session",
+            "peer_connection_lost_snapshot",
+            self.peer,
+            None,
+            &connection,
+            None,
+        );
         logging::log_event(
             "session",
             "peer_connection_lost",
@@ -1132,23 +1308,15 @@ impl SessionActor {
         if self
             .active
             .as_ref()
-            .is_some_and(|active| active.connection_id == Some(connection_id))
+            .is_some_and(|active| active.connection.stable_id() == connection_id)
             && let Some(active) = self.active.take()
         {
-            active.command.cancellation.cancel();
-            if let Some(task) = active.task {
-                task.abort();
-            }
-            force_finish_command(
-                &active.command,
-                Err(DeliveryError::Transport("connection lost".into())),
-            )
-            .await;
+            active.abort(DeliveryError::Transport(reason.clone())).await;
         }
         // Losing the working connection is itself a recovery trigger. It counts
         // as one failure so the scheduled delay is the short reconnect delay,
         // and an escalation only happens if the following dial also fails.
-        if self.primary.is_none() {
+        if was_primary && self.primary.is_none() {
             self.dial.record_failure(reason);
             self.schedule_retry(true);
             self.publish_diagnostics();
@@ -1176,27 +1344,33 @@ impl SessionActor {
     }
 
     fn close_draining_finished(&mut self) {
-        let mut keep = Vec::with_capacity(self.draining.len());
-        for slot in self.draining.drain(..) {
+        let now = Instant::now();
+        self.draining.retain_mut(|slot| {
+            if let Some(deadline) = slot.hold_until {
+                if deadline > now {
+                    return true;
+                }
+                slot.hold_until = None;
+                slot.stop_accept.send_replace(true);
+            }
             if slot.active_handlers == 0 && slot.active_outbound == 0 {
                 slot.connection.close(0u32.into(), b"draining complete");
-            } else {
-                keep.push(slot);
+                return false;
             }
-        }
-        self.draining = keep;
+            true
+        });
     }
 
     async fn finish_shutdown(&mut self, reason: DeliveryError) {
+        self.rx.close();
+        self.control_rx.close();
         if self.state != SessionState::Closing {
             self.log_state(SessionState::Closing);
         }
         self.stopping = true;
+        self.dial.work = DialWork::Idle;
         if let Some(active) = self.active.take() {
-            if let Some(task) = active.task {
-                task.abort();
-            }
-            force_finish_command(&active.command, Err(reason.clone())).await;
+            active.abort(reason.clone()).await;
         }
         while let Some(command) = self.queue.pop_front() {
             self.release_queued_slot();
@@ -1217,9 +1391,6 @@ impl SessionActor {
         for draining in self.draining.drain(..) {
             draining.connection.close(0u32.into(), b"session shutdown");
         }
-        // Recovery must not outlive the session: clearing the plan prevents a
-        // scheduled attempt from being spawned after the actor is finished.
-        self.dial.record_success();
         self.session_permit.take();
     }
 
@@ -1313,26 +1484,16 @@ impl SessionActor {
             // The scheduled deadline is a Tokio instant for timer use; published
             // diagnostics use the standard instant type so application and TUI
             // data never depend on the Tokio runtime.
-            next_dial_at: self.dial.next_at.map(Instant::into_std),
+            next_dial_at: self.dial.next_at().map(Instant::into_std),
             last_dial_error: self.dial.last_error.clone(),
         }
     }
 
-    /// Re-reads the selected-path snapshot for the primary connection and emits a
-    /// Connected update when the event still belongs to the current primary.
+    /// Republishes the primary connection's selected-path snapshot.
     ///
-    /// Updates from standby, draining, or replaced connections are ignored. The
-    /// logical session timestamp is preserved. A primary that has become direct
-    /// has no further use for a retained candidate, so the candidates are
-    /// released here rather than left to their hold deadline.
-    fn refresh_selected_path(&mut self, connection_id: usize) {
-        let primary_id = self
-            .primary
-            .as_ref()
-            .map(|slot| slot.connection.stable_id());
-        if !should_apply_path_refresh(primary_id, connection_id, self.state) {
-            return;
-        }
+    /// The logical session timestamp is preserved. A direct path releases
+    /// timed NAT candidates past grace. Peer selection runs independently.
+    fn refresh_primary_path_diagnostics(&mut self) {
         let Some(selected_path) = self
             .primary
             .as_ref()
@@ -1360,7 +1521,290 @@ impl SessionActor {
             connected_since,
         ));
         if selected_path.kind == SelectedPathKind::DirectIp {
-            self.release_standby("direct_path_selected");
+            self.release_standby_for_direct_primary();
+        }
+    }
+
+    /// Re-evaluates the session's selected path after a connection published a
+    /// path event.
+    ///
+    /// iroh emits a path event on the connection that *gains* the selection; a
+    /// connection that loses it publishes nothing. The event may therefore arrive
+    /// from any session connection, so this refreshes the primary's diagnostics
+    /// when the event belongs to it and then applies the promotion rule from the
+    /// standby snapshot.
+    fn on_path_changed(&mut self, connection_id: usize, selected: Option<PathId>) {
+        if let Some(active) = &mut self.active
+            && active.connection.stable_id() == connection_id
+        {
+            active.stall_window.observe_route(
+                selected,
+                selected_path_counters(&active.connection),
+                Instant::now(),
+            );
+        }
+        self.observe_liveness();
+        let primary_id = self
+            .primary
+            .as_ref()
+            .map(|slot| slot.connection.stable_id());
+        if primary_id == Some(connection_id) && self.state == SessionState::Connected {
+            self.refresh_primary_path_diagnostics();
+        }
+        self.promote_candidate_with_selected_path();
+    }
+
+    /// Re-evaluates path ownership, checks the in-flight delivery for a stalled
+    /// path, and detects a silently lost connection.
+    ///
+    /// A connection can lose the selected path without closing, and losing it
+    /// publishes no event. The tick therefore (1) follows the transport when a
+    /// non-primary connection owns the selection, (2) treats a path that carries
+    /// no acknowledged progress during a delivery as stalled, which is the only
+    /// evidence available while iroh still reports the path as selected, and
+    /// (3) treats a session with neither selection nor primary receive progress for longer than
+    /// [`super::ChatTransportConfig::primary_path_lost_after`] as lost, so
+    /// recovery is not blocked by a connection that is dead but not closed.
+    async fn on_health_tick(&mut self) {
+        self.reconcile_closed_primary().await;
+        self.observe_liveness();
+        if self.promote_candidate_with_selected_path() {
+            return;
+        }
+        if let Some((connection_id, evidence)) = self.detect_path_stall() {
+            self.retire_connection(connection_id, ConnectionRetirement::PathStalled(evidence))
+                .await;
+            return;
+        }
+        let threshold = self.inner.config.primary_path_lost_after;
+        if self.state == SessionState::Connected
+            && let Some(primary) = self.primary.as_ref()
+            && let Some(elapsed) = primary.liveness.lost_for(Instant::now(), threshold)
+        {
+            self.retire_connection(
+                primary.connection.stable_id(),
+                ConnectionRetirement::PathLost {
+                    since_ms: elapsed.as_millis(),
+                },
+            )
+            .await;
+        }
+    }
+
+    /// Sample the actual stream connection even after promotion. Otherwise a
+    /// stalled exchange on the old primary would block a healthy replacement
+    /// until the full delivery deadline.
+    fn detect_path_stall(&mut self) -> Option<(usize, PathStallEvidence)> {
+        let active = self.active.as_mut()?;
+        let connection_id = active.connection.stable_id();
+        let current = selected_path_counters(&active.connection);
+        let now = Instant::now();
+        if now >= active.command.deadline || active.command.cancellation.is_cancelled() {
+            return None;
+        }
+        #[cfg(test)]
+        let current = if self.inner.force_path_stall.load(Ordering::Acquire)
+            && let (Some(baseline), Some(sample)) = (active.stall_window.baseline, current)
+            && baseline.path_id == sample.path_id
+        {
+            Some(SelectedPathCounters {
+                tx_bytes: baseline.tx_bytes + 1,
+                ..baseline
+            })
+        } else {
+            current
+        };
+        let evidence = active.stall_window.observe(
+            current,
+            now,
+            self.inner.config.path_stall_after,
+            self.inner
+                .relay_health
+                .borrow()
+                .unhealthy_since(active.relay_at_attach),
+        )?;
+        Some((connection_id, evidence))
+    }
+
+    /// A session can have a selected route on standby. Only the primary's
+    /// own decoded frames can extend its lifetime in the absence of a route.
+    fn observe_liveness(&mut self) {
+        let Some(primary) = self.primary.as_mut() else {
+            return;
+        };
+        let selected = connection_has_selected_path(&primary.connection)
+            || self
+                .standby
+                .iter()
+                .any(|slot| connection_has_selected_path(&slot.connection));
+        primary.liveness.observe(
+            Instant::now(),
+            selected,
+            ReceivedFrames::read(&primary.connection),
+        );
+    }
+
+    /// Promotes the retained candidate the transport has selected, if any.
+    ///
+    /// Multiple connections can report the same selected route. Keep a working
+    /// primary and promote only if its own snapshot has no selection.
+    fn promote_candidate_with_selected_path(&mut self) -> bool {
+        let primary_selected = self
+            .primary
+            .as_ref()
+            .is_some_and(|slot| connection_has_selected_path(&slot.connection));
+        let candidates: Vec<CandidateSelection> = self
+            .standby
+            .iter()
+            .map(|slot| CandidateSelection {
+                connection_id: slot.connection.stable_id(),
+                has_selected_path: slot.connection.close_reason().is_none()
+                    && connection_has_selected_path(&slot.connection),
+            })
+            .collect();
+        let Some(promotion) = candidate_to_promote(primary_selected, &candidates) else {
+            return false;
+        };
+        if promotion.ambiguous {
+            logging::log_warn(
+                "session",
+                "peer_connection_promotion_ambiguous",
+                LogFields::default()
+                    .peer_str(self.peer.to_string())
+                    .connection(promotion.connection_id)
+                    .detail("selected_candidates", promotion.selected_count.to_string()),
+            );
+        }
+        let index = self
+            .standby
+            .iter()
+            .position(|slot| slot.connection.stable_id() == promotion.connection_id)
+            .expect("promotion candidate was drawn from the standby set");
+        let candidate = self.standby.swap_remove(index);
+        #[cfg(test)]
+        self.inner.record_standby_cleared();
+        self.promote_primary(candidate, PromotionReason::PathSelected);
+        true
+    }
+
+    /// Promotes a retained candidate that iroh has not closed yet.
+    ///
+    /// Returns `false` when the standby set is empty or every candidate has
+    /// already closed but its `ConnectionClosed` control message has not been
+    /// processed yet; the caller then keeps the ordinary disconnected path.
+    fn promote_live_standby(&mut self) -> bool {
+        let Some(index) = self
+            .standby
+            .iter()
+            .position(|slot| slot.connection.close_reason().is_none())
+        else {
+            return false;
+        };
+        let candidate = self.standby.remove(index);
+        #[cfg(test)]
+        self.inner.record_standby_cleared();
+        self.promote_primary(candidate, PromotionReason::PrimaryClosed);
+        true
+    }
+
+    /// Makes `candidate` the session's primary connection.
+    ///
+    /// Preserves the externally visible `Connected` state and the logical session
+    /// timestamp. A peer redial supersedes the prior pair. Active delivery
+    /// stays on its original connection.
+    fn promote_primary(&mut self, mut candidate: ConnectionSlot, reason: PromotionReason) {
+        let connection_id = candidate.connection.stable_id();
+        let direction = candidate.origin.as_str();
+        let previous = self.primary.take();
+        let previous_connection_id = previous.as_ref().map(|slot| slot.connection.stable_id());
+        let mut fields = LogFields::default()
+            .peer_str(self.peer.to_string())
+            .connection(connection_id)
+            .direction(direction)
+            .reason(reason.as_str());
+        if let Some(previous_id) = previous_connection_id {
+            fields = fields.detail("previous_connection_id", previous_id.to_string());
+        }
+        logging::log_event("session", "peer_connection_promoted", fields);
+        self.has_connected_once = true;
+        // A live primary ends the need to dial; clearing the plan also cancels a
+        // retry that was scheduled before the promotion.
+        self.dial.record_success();
+        candidate.liveness = PathLiveness::new(&candidate.connection);
+        self.primary = Some(candidate);
+        if let Some(previous) = previous {
+            match reason {
+                PromotionReason::PeerRedial => self.allow_inbound_grace(previous),
+                PromotionReason::PathSelected => self.hold_connection(previous),
+                PromotionReason::PrimaryClosed => unreachable!("closed primary already removed"),
+            }
+        }
+        if self.state == SessionState::Connected {
+            self.refresh_primary_path_diagnostics();
+        } else {
+            self.log_state(SessionState::Connected);
+        }
+    }
+
+    /// Retires a connection that is no longer trustworthy and recovers.
+    ///
+    /// The one chokepoint for every "this connection must not carry the next
+    /// message" decision — the no-selected-path fallback, the stall detector, and
+    /// a delivery whose outcome is unknown — so logging, delivery settlement,
+    /// state publication, drain, and retry scheduling cannot drift apart between
+    /// them.
+    ///
+    /// When `connection_id` is the primary, the logical session leaves
+    /// `Connected`, the in-flight delivery (when it used that connection) is
+    /// settled with the retirement's error, the connection is drained, and the
+    /// immediate reconnect delay is scheduled rather than the escalating dial
+    /// backoff: the peer was reachable moments ago, and a queued message waits for
+    /// the replacement connection instead of racing a long backoff. When the
+    /// connection is a retained candidate, it is released so it can never be
+    /// promoted. A draining connection may still own the active delivery.
+    async fn retire_connection(&mut self, connection_id: usize, retirement: ConnectionRetirement) {
+        retirement.log(self.peer, connection_id);
+        #[cfg(test)]
+        if matches!(retirement, ConnectionRetirement::PathStalled(_)) {
+            self.inner.record_path_stall_retirement();
+        }
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.connection.stable_id() == connection_id)
+            && let Some(active) = self.active.take()
+        {
+            active.abort(retirement.delivery_error()).await;
+            let slot = self
+                .find_slot_mut(connection_id)
+                .expect("active stream owns a live slot");
+            slot.active_outbound -= 1;
+        }
+        if let Some(primary) = self
+            .primary
+            .take_if(|slot| slot.connection.stable_id() == connection_id)
+        {
+            self.release_standby(retirement.dial_reason());
+            self.log_state(SessionState::Disconnected);
+            self.start_draining(primary);
+            self.dial
+                .record_failure(retirement.dial_reason().to_owned());
+            self.schedule_retry(true);
+            self.publish_diagnostics();
+        } else if let Some(index) = self
+            .standby
+            .iter()
+            .position(|slot| slot.connection.stable_id() == connection_id)
+        {
+            let slot = self.standby.swap_remove(index);
+            self.release_standby_slot(slot, retirement.dial_reason());
+        } else if let Some(index) = self
+            .draining
+            .iter()
+            .position(|slot| slot.connection.stable_id() == connection_id)
+        {
+            let slot = self.draining.swap_remove(index);
+            self.start_draining(slot);
         }
     }
 }
@@ -1368,31 +1812,356 @@ impl SessionActor {
 fn is_preferred(local: EndpointId, remote: EndpointId, origin: ConnectionOrigin) -> bool {
     match origin {
         ConnectionOrigin::Outbound => local < remote,
-        ConnectionOrigin::Inbound => local > remote,
+        ConnectionOrigin::Inbound { .. } => local > remote,
     }
 }
 
-/// Returns whether a non-preferred connection should be retained as a candidate.
+/// Why a connection was retired as untrustworthy.
 ///
-/// Retention exists only to let the peer that lost the primary selection run
-/// Iroh's NAT traversal. That requires direct-IP transports to be configured, a
-/// relay to fall back on, and a primary that is not already direct. Any other
-/// combination is a connection to drain immediately.
-fn should_hold_standby(plan: TransportPlan, selected: SelectedPathKind) -> bool {
-    plan.relay && plan.direct_ip && selected != SelectedPathKind::DirectIp
+/// Each variant carries what was actually measured, so the one retirement
+/// routine logs evidence rather than a summary, and the recovery it triggers is
+/// identical for every cause.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ConnectionRetirement {
+    /// Neither path selection nor primary receive progress during the window.
+    PathLost {
+        /// Milliseconds since the last evidence of liveness.
+        since_ms: u128,
+    },
+    /// The primary's selected path stopped carrying acknowledged data during a
+    /// delivery.
+    PathStalled(PathStallEvidence),
+    /// A delivery on the connection ended with an unknown outcome.
+    DeliveryOutcomeUnknown {
+        /// Stable label of the delivery failure that made the outcome unknown.
+        reason: &'static str,
+    },
 }
 
-/// Returns whether a path-refresh event should update diagnostics for the session.
+impl ConnectionRetirement {
+    /// Emits the one warning that names why the connection was retired.
+    ///
+    /// Warning level because every case means a message was lost or a working
+    /// connection was abandoned; the fields are the values the decision was based
+    /// on, so a reader can reproduce it without the Iroh trace file.
+    fn log(&self, peer: EndpointId, connection_id: usize) {
+        let fields = LogFields::default()
+            .peer_str(peer.to_string())
+            .connection(connection_id);
+        match self {
+            Self::PathLost { since_ms } => logging::log_warn(
+                "session",
+                "session_path_lost",
+                fields
+                    .detail("since_ms", since_ms.to_string())
+                    .reason("no_selected_path"),
+            ),
+            Self::PathStalled(evidence) => logging::log_warn(
+                "session",
+                "session_path_stalled",
+                fields
+                    .detail("path_id", evidence.path_id.to_string())
+                    .detail("elapsed_ms", evidence.elapsed_ms.to_string())
+                    .detail("udp_tx_growth", evidence.tx_growth.to_string())
+                    .detail("udp_rx_growth", evidence.rx_growth.to_string())
+                    .detail("lost_packets_growth", evidence.lost_growth.to_string())
+                    .detail("relay_unhealthy", evidence.relay_unhealthy.to_string())
+                    .reason("no_acknowledged_progress"),
+            ),
+            Self::DeliveryOutcomeUnknown { reason } => {
+                logging::log_warn("session", "peer_connection_retired", fields.reason(*reason))
+            }
+        }
+    }
+
+    /// Terminal error reported to the in-flight delivery settled by this
+    /// retirement.
+    ///
+    /// Reached for the path-loss and stall verdicts, where the delivery in flight
+    /// is the victim rather than the cause. The error names the observed
+    /// condition, and the delivery deadline cannot resolve the same handle again
+    /// because the completion slot is taken exactly once.
+    fn delivery_error(&self) -> DeliveryError {
+        match self {
+            Self::PathLost { .. } => DeliveryError::Transport("selected path lost".into()),
+            Self::PathStalled(_) => DeliveryError::PathStalled,
+            Self::DeliveryOutcomeUnknown { reason } => {
+                DeliveryError::Transport(format!("connection retired: {reason}"))
+            }
+        }
+    }
+
+    /// Label stored as the session's most recent dial failure.
+    fn dial_reason(&self) -> &'static str {
+        match self {
+            Self::PathLost { .. } => "selected path lost",
+            Self::PathStalled(_) => "selected path stalled",
+            Self::DeliveryOutcomeUnknown { reason } => reason,
+        }
+    }
+}
+
+/// Measured evidence behind a stalled-path verdict.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct PathStallEvidence {
+    path_id: iroh::endpoint::PathId,
+    /// Milliseconds the delivery had been in flight since its baseline sample.
+    elapsed_ms: u128,
+    /// Selected-path bytes sent since the baseline sample.
+    tx_growth: u64,
+    /// Selected-path bytes received since the baseline sample.
+    rx_growth: u64,
+    /// Selected-path packets lost since the baseline sample.
+    ///
+    /// Recorded for diagnosis only: the verdict rests on the byte counters, since
+    /// a lossy but working relay path also loses packets.
+    lost_growth: u64,
+    /// Whether the home relay reported unhealthy during this connection.
+    relay_unhealthy: bool,
+}
+
+/// One window per active delivery. A new selection cannot inherit another
+/// path's traffic or elapsed time, even if its cumulative counters are larger.
+struct PathStallWindow {
+    since: Instant,
+    baseline: Option<SelectedPathCounters>,
+}
+
+impl PathStallWindow {
+    /// A queued selection can reveal a detour even when the current snapshot
+    /// has already returned to the original path.
+    fn observe_route(
+        &mut self,
+        selected: Option<PathId>,
+        current: Option<SelectedPathCounters>,
+        now: Instant,
+    ) {
+        let previous = self.baseline.map(|sample| sample.path_id);
+        if selected.is_some_and(|id| Some(id) != previous)
+            || current.map(|sample| sample.path_id) != previous
+        {
+            *self = Self {
+                since: now,
+                baseline: current,
+            };
+        }
+    }
+
+    fn observe(
+        &mut self,
+        current: Option<SelectedPathCounters>,
+        now: Instant,
+        required: Duration,
+        relay_unhealthy: bool,
+    ) -> Option<PathStallEvidence> {
+        let Some((baseline, current)) = self.baseline.zip(current).filter(|(old, new)| {
+            old.path_id == new.path_id
+                && new.tx_bytes >= old.tx_bytes
+                && new.rx_bytes >= old.rx_bytes
+        }) else {
+            *self = Self {
+                since: now,
+                baseline: current,
+            };
+            return None;
+        };
+        let elapsed = now.saturating_duration_since(self.since);
+        let tx_growth = current.tx_bytes - baseline.tx_bytes;
+        let rx_growth = current.rx_bytes - baseline.rx_bytes;
+        // Exclude idle time before transmission and all progress through the
+        // latest receive. Retransmissions alone must never postpone retirement.
+        if tx_growth == 0 || rx_growth > 0 {
+            *self = Self {
+                since: now,
+                baseline: Some(current),
+            };
+        }
+        path_is_stalled(elapsed, required, tx_growth, rx_growth).then_some(PathStallEvidence {
+            path_id: current.path_id,
+            elapsed_ms: elapsed.as_millis(),
+            tx_growth,
+            rx_growth,
+            lost_growth: current.lost_packets.saturating_sub(baseline.lost_packets),
+            relay_unhealthy,
+        })
+    }
+}
+
+/// Decides whether the selected path has stopped carrying data.
 ///
-/// Path updates are accepted only from the current primary connection while the
-/// external session state is `Connected`. Draining or replaced connection IDs are
-/// ignored, including after the primary has already been cleared.
-fn should_apply_path_refresh(
-    primary_connection_id: Option<usize>,
-    event_connection_id: usize,
-    state: SessionState,
-) -> bool {
-    primary_connection_id == Some(event_connection_id) && state == SessionState::Connected
+/// A full window with outgoing traffic and zero incoming bytes is evidence of
+/// a stall. Packet loss alone is common even on working relays. Any incoming
+/// traffic counts, including unrelated packets, so an asymmetric failure can
+/// still run to the delivery deadline ([`unknown_delivery_outcome`]).
+#[must_use]
+fn path_is_stalled(elapsed: Duration, required: Duration, tx_growth: u64, rx_growth: u64) -> bool {
+    elapsed >= required && tx_growth > 0 && rx_growth == 0
+}
+
+/// Classifies a failed delivery for connection retirement.
+///
+/// Returns the diagnostic reason exactly for the failures whose outcome is
+/// unknown, and `None` for every deterministic failure. The rule is exhaustive on
+/// purpose: a new [`DeliveryError`] variant must decide here whether it leaves a
+/// connection usable.
+///
+/// Retired: a timeout (the frame may have reached the peer, and the receipt that
+/// would prove it never arrived), a transport failure (the exchange ended
+/// mid-flight), and a stalled path (the local write reported success and the
+/// peer's path carried nothing). The next message must not ride a connection
+/// whose state is unknown, because the protocol has no deduplication and no
+/// resend.
+///
+/// Not retired: admission and validation failures never reached a connection,
+/// `Rejected` and `ProtocolViolation` are the peer's deterministic answers to
+/// this message, and `ShutDown` means there is no session left to recover.
+/// Retiring for any of these would turn a deterministic rejection into a re-dial
+/// loop.
+#[must_use]
+fn unknown_delivery_outcome(error: &DeliveryError) -> Option<&'static str> {
+    match error {
+        DeliveryError::TimedOut => Some("delivery_timed_out"),
+        DeliveryError::Transport(_) => Some("delivery_transport_failed"),
+        DeliveryError::PathStalled => Some("delivery_path_stalled"),
+        DeliveryError::NotAContact
+        | DeliveryError::Validation(_)
+        | DeliveryError::QueueFull
+        | DeliveryError::ShutDown
+        | DeliveryError::PeerNotConnected
+        | DeliveryError::PeerConnectionPending
+        | DeliveryError::Rejected(_)
+        | DeliveryError::ProtocolViolation => None,
+    }
+}
+
+/// Candidate connection and whether it currently owns the peer's selected path.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct CandidateSelection {
+    connection_id: usize,
+    has_selected_path: bool,
+}
+
+/// The candidate promotion rule's decision.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Promotion {
+    connection_id: usize,
+    /// Number of candidates that reported a selected path.
+    selected_count: usize,
+    /// Whether more than one candidate reported a selected path.
+    ambiguous: bool,
+}
+
+/// Picks the candidate that must become primary when the primary owns none.
+///
+/// If multiple candidates report a selected path, keep their existing order
+/// and flag the tie for diagnostics.
+#[must_use]
+fn candidate_to_promote(
+    primary_has_selected_path: bool,
+    candidates: &[CandidateSelection],
+) -> Option<Promotion> {
+    if primary_has_selected_path {
+        return None;
+    }
+    let mut chosen = None;
+    let mut selected_count = 0_usize;
+    for candidate in candidates {
+        if !candidate.has_selected_path {
+            continue;
+        }
+        if chosen.is_none() {
+            chosen = Some(candidate.connection_id);
+        }
+        selected_count += 1;
+    }
+    Some(Promotion {
+        connection_id: chosen?,
+        selected_count,
+        ambiguous: selected_count > 1,
+    })
+}
+
+/// Connection-wide QUIC progress. Raw UDP counters include datagrams that
+/// fail decoding. Keepalives can arrive as either PING or an ACK of our PING.
+#[derive(Clone, Copy)]
+struct ReceivedFrames {
+    acks: u64,
+    path_acks: u64,
+    ping: u64,
+    stream: u64,
+}
+
+impl ReceivedFrames {
+    fn read(connection: &Connection) -> Self {
+        let frames = connection.stats().frame_rx;
+        Self {
+            acks: frames.acks,
+            path_acks: frames.path_acks,
+            ping: frames.ping,
+            stream: frames.stream,
+        }
+    }
+
+    fn advanced_since(self, previous: Self) -> bool {
+        self.acks > previous.acks
+            || self.path_acks > previous.path_acks
+            || self.ping > previous.ping
+            || self.stream > previous.stream
+    }
+}
+
+/// After a peer changes UDP ports, a working primary can carry streams
+/// without owning Iroh's selected route. This evidence only affects path
+/// loss, never the displayed route, receipt validation or delivery deadline.
+struct PathLiveness {
+    last_progress: Instant,
+    received: ReceivedFrames,
+}
+
+impl PathLiveness {
+    fn new(connection: &Connection) -> Self {
+        Self {
+            last_progress: Instant::now(),
+            received: ReceivedFrames::read(connection),
+        }
+    }
+
+    fn observe(&mut self, now: Instant, selected: bool, received: ReceivedFrames) {
+        if selected || received.advanced_since(self.received) {
+            self.last_progress = now;
+        }
+        self.received = received;
+    }
+
+    fn lost_for(&self, now: Instant, threshold: Duration) -> Option<Duration> {
+        let elapsed = now.saturating_duration_since(self.last_progress);
+        (elapsed > threshold).then_some(elapsed)
+    }
+}
+
+/// Decides the local NAT-traversal hold after excluding peer selection.
+///
+/// Retention exists only to let the peer that lost the primary selection run
+/// iroh's NAT traversal, which needs both a relay to fall back on and direct-IP
+/// transports to hole-punch over. When the primary already reports a direct path
+/// the candidate is kept only for `candidate_grace`, because that snapshot may
+/// belong to a connection the transport is abandoning. A primary that is not
+/// direct keeps the candidate for the full `standby_hold` window.
+#[must_use]
+fn candidate_hold(
+    plan: TransportPlan,
+    primary_path: SelectedPathKind,
+    candidate_grace: Duration,
+    standby_hold: Duration,
+) -> Option<Duration> {
+    if !plan.relay || !plan.direct_ip {
+        return None;
+    }
+    if primary_path == SelectedPathKind::DirectIp {
+        Some(candidate_grace)
+    } else {
+        Some(standby_hold)
+    }
 }
 
 fn spawn_connection_tasks(
@@ -1456,7 +2225,6 @@ fn spawn_connection_tasks(
                             }
                         }
                         Err(error) => {
-                            let _ = accept_control.send(SessionControl::AcceptLoopStopped);
                             logging::log_warn(
                                 "session",
                                 "accept_loop_stopped",
@@ -1479,7 +2247,7 @@ fn spawn_connection_tasks(
     tokio::spawn(async move {
         let reason = monitor_connection.closed().await;
         let _ = monitor_control.send(SessionControl::ConnectionClosed {
-            connection_id,
+            connection: monitor_connection,
             reason: format!("{reason:?}"),
         });
     });
@@ -1511,8 +2279,15 @@ fn spawn_connection_tasks(
                 fields = fields.detail("path_events_missed", missed.to_string());
             }
             logging::log_event("session", "peer_connection_path_event", fields);
+            let selected = match event {
+                PathEvent::Selected { id, .. } => Some(id),
+                _ => None,
+            };
             if path_control
-                .send(SessionControl::PathChanged { connection_id })
+                .send(SessionControl::PathChanged {
+                    connection: connection.clone(),
+                    selected,
+                })
                 .is_err()
             {
                 break;
@@ -1521,12 +2296,8 @@ fn spawn_connection_tasks(
     });
 }
 
-/// Spawns one outbound exchange while retaining completion ownership in `SessionActor`.
-///
-/// The task performs network I/O only; it forwards the result to the actor through
-/// [`SessionControl::OutboundFinished`] after resolving the command completion. This
-/// preserves the actor's ownership of queue capacity, active-delivery tracking, and
-/// connection lifecycle regardless of whether one stream succeeds or fails.
+/// Resolve the receipt before queueing cleanup so a subsequent connection
+/// close cannot replace an already observed receipt with a transport error.
 fn spawn_outbound_stream(
     peer: EndpointId,
     inner: Arc<TransportInner>,
@@ -1538,11 +2309,12 @@ fn spawn_outbound_stream(
     tokio::spawn(async move {
         let message_id = command.message_id;
         let result = run_outbound_stream(peer, inner, connection, command.clone()).await;
-        finish_command(&command, result.clone()).await;
+        let retirement = result.as_ref().err().and_then(unknown_delivery_outcome);
+        finish_command(&command, result).await;
         let _ = control.send(SessionControl::OutboundFinished {
             message_id,
             connection_id,
-            result,
+            retirement,
         });
     })
 }
@@ -1577,6 +2349,16 @@ async fn run_outbound_stream(
                     .to_string(),
             ),
     );
+    #[cfg(test)]
+    if inner.force_path_stall.load(Ordering::Acquire) {
+        // A loopback path cannot be black-holed, and its deliveries complete in
+        // microseconds, so the detector could never see one in flight. While the
+        // test seam is set the exchange parks here instead: the local write path
+        // stays open, the peer never answers, and only the session's retirement of
+        // the connection ends the wait by aborting this task. This is compiled out
+        // of production builds.
+        std::future::pending::<()>().await;
+    }
     let (send, recv) = match with_deadline(
         command.deadline,
         connection.open_bi(),
@@ -1700,14 +2482,6 @@ async fn finish_command(command: &QueuedDelivery, result: Result<DeliveryReceipt
     }
 }
 
-async fn force_finish_command(
-    command: &QueuedDelivery,
-    result: Result<DeliveryReceipt, DeliveryError>,
-) {
-    command.cancellation.cancel();
-    resolve_once(&command.completion, result).await;
-}
-
 /// Records a failed delivery exchange after delivery policy reset its stream.
 ///
 /// The delivery layer has already issued its idempotent reset before returning the
@@ -1737,48 +2511,226 @@ fn log_stream_reset(
 mod tests {
     use super::*;
 
-    #[test]
-    fn path_refresh_accepts_only_primary_connected_connection() {
-        assert!(should_apply_path_refresh(
-            Some(7),
-            7,
-            SessionState::Connected
-        ));
-        assert!(!should_apply_path_refresh(
-            Some(7),
-            8,
-            SessionState::Connected
-        ));
-        assert!(!should_apply_path_refresh(None, 7, SessionState::Connected));
-        assert!(!should_apply_path_refresh(
-            Some(7),
-            7,
-            SessionState::Connecting
-        ));
-        assert!(!should_apply_path_refresh(
-            Some(7),
-            7,
-            SessionState::Disconnected
-        ));
+    /// Drive the actor directly so the close monitor cannot win the race with
+    /// either the release timer or the next queued delivery.
+    #[tokio::test]
+    async fn closed_primary_precedes_timed_release_and_queued_dispatch() {
+        use crate::network::chat::{
+            CHAT_ALPN, ChatTransport, tests::direct_loopback_endpoint_addr,
+        };
+        use crate::network::identity::peer_id_from_secret;
+        use crate::protocol::ChatFrame;
+
+        let secret = iroh::SecretKey::from_bytes(&[165; 32]);
+        let remote = iroh::Endpoint::builder(iroh::endpoint::presets::N0)
+            .secret_key(secret.clone())
+            .alpns(vec![CHAT_ALPN.to_vec()])
+            .relay_mode(iroh::RelayMode::Disabled)
+            .clear_ip_transports()
+            .bind_addr("127.0.0.1:0")
+            .unwrap()
+            .bind()
+            .await
+            .unwrap();
+        let (transport, _, _, _events) = ChatTransport::start_with_config(
+            iroh::SecretKey::from_bytes(&[166; 32]),
+            [],
+            Default::default(),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        let inner = transport.inner();
+        inner
+            .contacts
+            .replace_peer_ids([peer_id_from_secret(&secret)])
+            .await
+            .unwrap();
+        transport.set_force_standby_retention(true);
+        let (control, control_rx) = mpsc::unbounded_channel();
+        let mut actor = SessionActor::new(
+            remote.id(),
+            inner.clone(),
+            mpsc::channel(1).1,
+            control_rx,
+            control,
+            None,
+            Arc::new(AtomicUsize::new(1)),
+            watch::channel(ContactConnectionState::NotConnected).0,
+            false,
+        );
+        let addr = direct_loopback_endpoint_addr(&remote).await;
+        let connect = || async {
+            tokio::join!(inner.endpoint.connect(addr.clone(), CHAT_ALPN), async {
+                remote.accept().await.unwrap().await.unwrap()
+            })
+        };
+        let (first, _peer1) = connect().await;
+        let (second, _peer2) = connect().await;
+        for connection in [first.unwrap(), second.unwrap()] {
+            actor
+                .attach_connection(connection, ConnectionOrigin::Outbound)
+                .await;
+        }
+        let standby = actor.standby.first_mut().unwrap();
+        standby.hold_until = Some(Instant::now());
+        let replacement = standby.attached;
+        actor
+            .primary
+            .as_ref()
+            .unwrap()
+            .connection
+            .close(0u32.into(), b"before timer");
+        actor.release_expired_standby().await;
+        assert_eq!(actor.primary.as_ref().unwrap().attached, replacement);
+        assert_eq!(actor.dial.failures, 0);
+
+        let (third, _peer3) = connect().await;
+        let duplicate = third.unwrap();
+        actor
+            .attach_connection(duplicate.clone(), ConnectionOrigin::Outbound)
+            .await;
+        duplicate.close(0u32.into(), b"lost duplicate");
+        let message_id = MessageId::new([1; 16]);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        actor.queue.push_back(QueuedDelivery {
+            envelope: WireEnvelope::new(ChatFrame::text(message_id, 1, "queued").unwrap()),
+            message_id,
+            completion: Arc::new(Mutex::new(Some(tx))),
+            cancellation: Arc::new(DeliveryCancellation::new()),
+            deadline,
+            queued_at: Instant::now(),
+        });
+        actor
+            .primary
+            .as_ref()
+            .unwrap()
+            .connection
+            .close(0u32.into(), b"before dispatch");
+        actor.start_next_if_possible().await;
+        assert!(actor.active.is_none());
+        assert_eq!(actor.queue.front().unwrap().deadline, deadline);
+        assert_eq!(actor.queued.load(Ordering::Acquire), 1);
+        assert_eq!(actor.dial.failures, 1);
+        let DialWork::Scheduled(retry) = actor.dial.work else {
+            panic!("primary loss must schedule recovery");
+        };
+        actor
+            .connection_closed(duplicate, "lost duplicate".into())
+            .await;
+        assert_eq!(actor.dial.failures, 1);
+        assert!(matches!(actor.dial.work, DialWork::Scheduled(at) if at == retry));
+        actor.finish_shutdown(DeliveryError::ShutDown).await;
+        transport.shutdown().await.unwrap();
+        remote.close().await;
     }
 
-    /// Retention is a direct-path tactic, so it must be off wherever a direct
-    /// path is impossible or already in use.
+    /// Retention must be off wherever a direct path is impossible, and the hold
+    /// window must follow whether the primary is already direct.
     #[test]
-    fn standby_is_retained_only_while_a_direct_path_is_still_possible() {
-        let auto = IrohPathMode::Auto.transport_plan();
-        let relay_only = IrohPathMode::RelayOnly.transport_plan();
-        let direct_only = IrohPathMode::DirectOnly.transport_plan();
+    fn candidate_hold_covers_every_mode_and_primary_path_kind() {
+        let grace = Duration::from_millis(10);
+        let hold = Duration::from_millis(60);
+        for kind in [
+            SelectedPathKind::DirectIp,
+            SelectedPathKind::Relay,
+            SelectedPathKind::Custom,
+            SelectedPathKind::Unknown,
+        ] {
+            for (mode, retains) in [
+                (IrohPathMode::Auto, true),
+                (IrohPathMode::RelayOnly, false),
+                (IrohPathMode::DirectOnly, false),
+            ] {
+                let result = candidate_hold(mode.transport_plan(), kind, grace, hold);
+                let expected = if !retains {
+                    None
+                } else if kind == SelectedPathKind::DirectIp {
+                    Some(grace)
+                } else {
+                    Some(hold)
+                };
+                assert_eq!(result, expected, "{mode:?} primary={kind:?}");
+            }
+        }
+    }
 
-        assert!(should_hold_standby(auto, SelectedPathKind::Relay));
-        assert!(should_hold_standby(auto, SelectedPathKind::Unknown));
-        assert!(should_hold_standby(auto, SelectedPathKind::Custom));
-        assert!(!should_hold_standby(auto, SelectedPathKind::DirectIp));
+    /// The primary keeps a selected route even when a candidate reports it
+    /// too. Only a tie among eligible replacements is ambiguous.
+    #[test]
+    fn candidate_promotion_follows_the_transports_selected_path() {
+        let candidates = |selected: &[usize]| -> Vec<CandidateSelection> {
+            [10_usize, 11, 12]
+                .into_iter()
+                .map(|connection_id| CandidateSelection {
+                    connection_id,
+                    has_selected_path: selected.contains(&connection_id),
+                })
+                .collect()
+        };
 
-        // Without IP transports Iroh cannot hole-punch at all, and without
-        // relays there is no slower path to improve on.
-        assert!(!should_hold_standby(relay_only, SelectedPathKind::Relay));
-        assert!(!should_hold_standby(direct_only, SelectedPathKind::Relay));
+        assert_eq!(candidate_to_promote(true, &candidates(&[10])), None);
+        assert_eq!(candidate_to_promote(false, &candidates(&[])), None);
+        assert_eq!(
+            candidate_to_promote(false, &candidates(&[11])),
+            Some(Promotion {
+                connection_id: 11,
+                selected_count: 1,
+                ambiguous: false,
+            })
+        );
+        assert_eq!(
+            candidate_to_promote(false, &candidates(&[12, 10])),
+            Some(Promotion {
+                connection_id: 10,
+                selected_count: 2,
+                ambiguous: true,
+            })
+        );
+    }
+
+    #[test]
+    fn path_loss_requires_both_missing_selection_and_no_primary_progress() {
+        let start = Instant::now();
+        let threshold = Duration::from_millis(200);
+        let baseline = ReceivedFrames {
+            acks: 3,
+            path_acks: 4,
+            ping: 5,
+            stream: 6,
+        };
+        for update in [
+            ReceivedFrames {
+                ping: 6,
+                ..baseline
+            },
+            ReceivedFrames {
+                acks: 4,
+                ..baseline
+            },
+            ReceivedFrames {
+                path_acks: 5,
+                ..baseline
+            },
+            ReceivedFrames {
+                stream: 7,
+                ..baseline
+            },
+        ] {
+            let mut health = PathLiveness {
+                last_progress: start,
+                received: baseline,
+            };
+            let active = start + threshold;
+            health.observe(active, false, update);
+            assert_eq!(health.lost_for(active + threshold, threshold), None);
+            let expired = threshold + Duration::from_millis(1);
+            health.observe(active + expired, false, update);
+            assert_eq!(health.lost_for(active + expired, threshold), Some(expired));
+            health.observe(active + expired, true, update);
+            assert_eq!(health.lost_for(active + expired, threshold), None);
+        }
     }
 
     /// Backoff must grow geometrically per consecutive failure and cap out.
@@ -1814,30 +2766,220 @@ mod tests {
         assert_eq!(jitter(Duration::ZERO), Duration::ZERO);
     }
 
-    /// The dial plan must never hold an in-flight attempt and a schedule at once.
-    #[test]
-    fn dial_plan_keeps_attempt_and_schedule_mutually_exclusive() {
+    #[tokio::test]
+    async fn successful_attachment_cancels_backoff_but_preserves_a_running_dial() {
         let mut plan = DialPlan::new();
-        assert!(!plan.in_flight);
-        assert!(plan.next_at.is_none());
-
-        plan.start_attempt();
-        assert!(plan.in_flight);
-        assert!(plan.next_at.is_none());
-
         plan.record_failure("boom".to_owned());
-        assert!(!plan.in_flight);
         assert_eq!(plan.failures, 1);
         assert_eq!(plan.last_error.as_deref(), Some("boom"));
 
         let scheduled = Instant::now() + Duration::from_millis(50);
-        plan.schedule_at(scheduled);
-        assert!(!plan.in_flight);
-        assert_eq!(plan.next_at, Some(scheduled));
+        plan.work = DialWork::Scheduled(scheduled);
+        assert_eq!(plan.next_at(), Some(scheduled));
 
         plan.record_success();
         assert_eq!(plan.failures, 0);
-        assert!(plan.next_at.is_none());
+        assert!(matches!(plan.work, DialWork::Idle));
         assert!(plan.last_error.is_none());
+
+        plan.work = DialWork::InFlight(Box::pin(async { Err(DialError::TimedOut) }));
+        plan.record_success();
+        assert!(matches!(plan.work, DialWork::InFlight(_)));
+        assert!(matches!(
+            plan.next_event().await,
+            SessionControl::DialFinished {
+                result: Err(DialError::TimedOut)
+            }
+        ));
+        assert!(matches!(plan.work, DialWork::Idle));
+    }
+
+    /// A plan that may use a relay must get the longer budget, and a plan without
+    /// relays must keep the short one.
+    #[test]
+    fn dial_budget_follows_the_transport_plan() {
+        let config = super::super::ChatTransportConfig {
+            dial_timeout: Duration::from_secs(7),
+            relay_dial_timeout: Duration::from_secs(70),
+            ..Default::default()
+        };
+        assert_eq!(dial_timeout_for(false, config), Duration::from_secs(7));
+        assert_eq!(dial_timeout_for(true, config), Duration::from_secs(70));
+
+        // The shipped defaults must be the constants, with the relay budget the
+        // longer one, so a configured relay handshake is never cut short by the
+        // direct budget.
+        let shipped = super::super::ChatTransportConfig::default();
+        assert_eq!(dial_timeout_for(false, shipped), shipped.dial_timeout);
+        assert_eq!(dial_timeout_for(true, shipped), shipped.relay_dial_timeout);
+        assert!(shipped.relay_dial_timeout > shipped.dial_timeout);
+    }
+
+    fn counters(path_id: u32, tx_bytes: u64, rx_bytes: u64) -> SelectedPathCounters {
+        SelectedPathCounters {
+            path_id: path_id.into(),
+            rtt: Duration::ZERO,
+            tx_bytes,
+            rx_bytes,
+            tx_datagrams: 0,
+            rx_datagrams: 0,
+            lost_packets: 0,
+        }
+    }
+
+    #[test]
+    fn queued_selection_detour_resets_only_the_affected_stall_window() {
+        let start = Instant::now();
+        let required = Duration::from_secs(10);
+        let mut window = PathStallWindow {
+            since: start,
+            baseline: Some(counters(0, 0, 0)),
+        };
+        let returned = start + required / 2;
+        window.observe_route(Some(1u32.into()), Some(counters(0, 5, 0)), returned);
+        window.observe_route(Some(0u32.into()), Some(counters(0, 6, 0)), start + required);
+        assert_eq!(window.since, returned);
+        let sample = Some(counters(0, 6, 0));
+        assert!(
+            window
+                .observe(sample, start + required, required, false)
+                .is_none()
+        );
+        assert!(
+            window
+                .observe(sample, returned + required, required, false)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn stall_window_restarts_on_receive_but_not_retransmission() {
+        let start = Instant::now();
+        let required = Duration::from_secs(10);
+        let mut window = PathStallWindow {
+            since: start,
+            baseline: Some(counters(0, 0, 0)),
+        };
+        let mut sample = |seconds, tx| {
+            window.observe(
+                Some(counters(0, tx, 1)),
+                start + Duration::from_secs(seconds),
+                required,
+                false,
+            )
+        };
+        assert!(sample(2, 100).is_none());
+        assert!(sample(10, 200).is_none());
+        assert!(sample(11, 300).is_none());
+        let evidence = sample(12, 300).expect("ten seconds without a response");
+        assert_eq!(evidence.elapsed_ms, required.as_millis());
+        assert_eq!(evidence.tx_growth, 200);
+        assert_eq!(evidence.rx_growth, 0);
+    }
+
+    #[test]
+    fn stall_window_never_compares_different_paths_or_spans_selection_gaps() {
+        let start = Instant::now();
+        let required = Duration::from_secs(10);
+        let mut window = PathStallWindow {
+            since: start,
+            baseline: Some(counters(0, 100, 30)),
+        };
+        let mut sample = |seconds, current| {
+            window.observe(
+                current,
+                start + Duration::from_secs(seconds),
+                required,
+                false,
+            )
+        };
+        assert!(sample(10, Some(counters(1, 200, 30))).is_none());
+        assert!(sample(19, Some(counters(1, 250, 30))).is_none());
+        assert!(sample(20, None).is_none());
+        assert!(sample(21, Some(counters(1, 300, 30))).is_none());
+        assert!(sample(30, Some(counters(1, 400, 30))).is_none());
+        let evidence = sample(31, Some(counters(1, 400, 30))).expect("new window elapsed");
+        assert_eq!(evidence.tx_growth, 100);
+        assert_eq!(evidence.path_id, 1u32.into());
+    }
+
+    #[test]
+    fn stall_window_excludes_time_before_selection_and_idle_time() {
+        let start = Instant::now();
+        let required = Duration::from_secs(10);
+        let mut window = PathStallWindow {
+            since: start,
+            baseline: None,
+        };
+        let mut sample = |seconds, tx| {
+            window.observe(
+                Some(counters(0, tx, 20)),
+                start + Duration::from_secs(seconds),
+                required,
+                false,
+            )
+        };
+        assert!(sample(5, 100).is_none());
+        assert!(sample(14, 100).is_none());
+        assert!(sample(15, 110).is_none());
+        assert!(sample(23, 110).is_none());
+        assert_eq!(sample(24, 110).expect("no reply").tx_growth, 10);
+    }
+
+    /// The stall verdict must fire only on evidence, and never for a slow path
+    /// that is still carrying acknowledgements.
+    #[test]
+    fn path_stall_truth_table() {
+        let required = Duration::from_millis(200);
+        let early = Duration::from_millis(199);
+        let due = Duration::from_millis(200);
+
+        for (tx, rx) in [(0, 0), (4096, 0), (0, 4096), (4096, 4096)] {
+            assert!(
+                !path_is_stalled(early, required, tx, rx),
+                "nothing may be stalled before the window: tx={tx} rx={rx}"
+            );
+        }
+        // Stalled by traffic that produced no acknowledged progress.
+        assert!(path_is_stalled(due, required, 4096, 0));
+        // A slow but working path is never stalled: one received byte, including
+        // an acknowledgement, clears the only fact the verdict rests on.
+        assert!(!path_is_stalled(due, required, 4096, 1));
+        // No traffic at all is not evidence: nothing can be attributed to the
+        // path, so the no-selected-path fallback handles that case instead.
+        assert!(!path_is_stalled(due, required, 0, 0));
+    }
+
+    /// Retirement follows a fixed, exhaustive rule over the delivery errors.
+    #[test]
+    fn only_unknown_delivery_outcomes_retire_the_connection() {
+        assert_eq!(
+            unknown_delivery_outcome(&DeliveryError::TimedOut),
+            Some("delivery_timed_out")
+        );
+        assert_eq!(
+            unknown_delivery_outcome(&DeliveryError::Transport("reset".to_owned())),
+            Some("delivery_transport_failed")
+        );
+        assert_eq!(
+            unknown_delivery_outcome(&DeliveryError::PathStalled),
+            Some("delivery_path_stalled")
+        );
+        for deterministic in [
+            DeliveryError::NotAContact,
+            DeliveryError::PeerConnectionPending,
+            DeliveryError::PeerNotConnected,
+            DeliveryError::QueueFull,
+            DeliveryError::ShutDown,
+            DeliveryError::ProtocolViolation,
+            DeliveryError::Rejected(super::super::RejectionCode::UnknownContact),
+            DeliveryError::Validation(crate::protocol::ValidationError::TextTooLarge),
+        ] {
+            assert_eq!(
+                unknown_delivery_outcome(&deterministic),
+                None,
+                "{deterministic:?} must not retire a connection"
+            );
+        }
     }
 }

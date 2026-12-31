@@ -295,10 +295,12 @@ fn message_meta_spans(
         ),
     ];
     if let Some(label) = delivery_label(message) {
-        spans.push(Span::styled(
-            format!(" · {label}"),
-            Style::new().fg(theme.muted),
-        ));
+        let color = match message.delivery {
+            Some(DeliveryState::Unconfirmed) => theme.amber,
+            Some(DeliveryState::Rejected | DeliveryState::Failed) => theme.danger,
+            _ => theme.muted,
+        };
+        spans.push(Span::styled(format!(" · {label}"), Style::new().fg(color)));
     }
     spans
 }
@@ -309,7 +311,7 @@ fn delivery_label(message: &MessageView) -> Option<&'static str> {
         Some(DeliveryState::Pending) => Some("Pending"),
         Some(DeliveryState::Delivered) => Some("Delivered"),
         Some(DeliveryState::Rejected) => Some("Rejected"),
-        Some(DeliveryState::TimedOut) => Some("Timed out"),
+        Some(DeliveryState::Unconfirmed) => Some("Unconfirmed"),
         Some(DeliveryState::Failed) => Some("Failed"),
         None => None,
     }
@@ -445,11 +447,26 @@ mod tests {
     }
 
     #[test]
-    fn outgoing_pending_and_delivered_messages_have_distinct_labels() {
-        let pending = message(MessageSender::Local, Some(DeliveryState::Pending));
-        let delivered = message(MessageSender::Local, Some(DeliveryState::Delivered));
-        assert!(render_messages(&[pending]).contains("Pending"));
-        assert!(render_messages(&[delivered]).contains("Delivered"));
+    fn outgoing_messages_distinguish_receipts_from_uncertain_outcomes() {
+        for (state, label) in [
+            (DeliveryState::Pending, "Pending"),
+            (DeliveryState::Delivered, "Delivered"),
+            (DeliveryState::Rejected, "Rejected"),
+            (DeliveryState::Unconfirmed, "Unconfirmed"),
+            (DeliveryState::Failed, "Failed"),
+        ] {
+            let outgoing = message(MessageSender::Local, Some(state));
+            assert!(render_messages(&[outgoing]).contains(label), "{label}");
+        }
+    }
+
+    #[test]
+    fn incoming_control_sequences_cannot_reach_terminal_cells() {
+        let mut incoming = message(MessageSender::Contact, None);
+        incoming.body = "before\u{1b}]52;c;payload\u{7}after".into();
+        let text = render_messages(&[incoming]);
+        assert!(text.contains("before") && text.contains("after"));
+        assert!(!text.contains(['\u{1b}', '\u{7}']));
     }
 
     #[test]
@@ -459,7 +476,7 @@ mod tests {
         assert!(!text.contains("Pending"));
         assert!(!text.contains("Delivered"));
         assert!(!text.contains("Rejected"));
-        assert!(!text.contains("Timed out"));
+        assert!(!text.contains("Unconfirmed"));
         assert!(!text.contains("Failed"));
     }
 

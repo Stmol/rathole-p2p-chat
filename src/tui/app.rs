@@ -21,11 +21,13 @@ use super::{
     action::{Action, ChatMode, Panel, SidebarTab},
     components::{
         editor::TextEditor,
-        overlay::{ContextMenu, MenuAction, Overlay},
+        overlay::{ContextMenu, MenuAction, Overlay, transport_menu_label},
         props::{
             self, ChatProps, DetailsProps, FooterProps, InputContext, OverlayProps, SidebarProps,
         },
-        state::{CONNECTING_FRAME_COUNT, ChatState, DetailsState, OverlayState, SidebarState},
+        state::{
+            CONNECTING_FRAME_COUNT, ChatState, DetailsState, Drafts, OverlayState, SidebarState,
+        },
     },
     config::UiConfig,
     model::{
@@ -239,7 +241,10 @@ impl TuiApp {
             .and_then(|id| self.data.chats.get(id))
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let editor = id.as_ref().and_then(|id| self.chat.drafts.get(id));
+        let editor = id
+            .as_ref()
+            .and_then(|id| self.chat.drafts.get(id))
+            .map(Drafts::visible);
         let draft = editor.map(TextEditor::text).unwrap_or("");
         let cursor = editor
             .map(TextEditor::cursor)
@@ -284,10 +289,26 @@ impl TuiApp {
     }
 
     pub(crate) fn footer_props(&self) -> FooterProps<'_> {
+        let draft_hint = || {
+            if self.focus != Panel::Chat
+                || self.chat.mode != ChatMode::Insert
+                || self.overlay_open()
+            {
+                return None;
+            }
+            let drafts = self.chat.drafts.get(&self.active_contact()?.peer_id)?;
+            if drafts.has_saved() {
+                Some("Ctrl+R Switch drafts  Enter Send")
+            } else if drafts.pending() {
+                Some("Waiting for queue admission")
+            } else {
+                None
+            }
+        };
         FooterProps {
             focus: self.focus,
             chat_mode: self.chat.mode,
-            status: self.status.as_deref(),
+            status: self.status.as_deref().or_else(draft_hint),
         }
     }
 
@@ -358,6 +379,14 @@ impl TuiApp {
             Action::MoveCursorToEnd if self.chat.mode == ChatMode::Insert => {
                 self.edit_active_chat(TextEditor::move_to_end);
                 self.chat.cursor_visible = true;
+            }
+            Action::SwitchDraft if self.chat.mode == ChatMode::Insert => {
+                if let Some(id) = self.active_id()
+                    && let Some(drafts) = self.chat.drafts.get_mut(&id)
+                {
+                    drafts.switch();
+                    self.chat.cursor_visible = true;
+                }
             }
             Action::SubmitDraft if !self.chat_props().draft.is_empty() => self.submit_draft(),
             _ => {}
@@ -434,7 +463,7 @@ impl TuiApp {
 
     fn active_editor_mut(&mut self) -> Option<&mut TextEditor> {
         let id = self.active_id()?;
-        Some(self.chat.drafts.entry(id).or_default())
+        Some(self.chat.drafts.entry(id).or_default().editor())
     }
 
     fn edit_active_chat(&mut self, mutate: impl FnOnce(&mut TextEditor)) {
@@ -493,10 +522,10 @@ impl TuiApp {
                     ];
                     if let Some(id) = self.active_contact().map(ContactView::id) {
                         let reconnect = MenuAction::Reconnect(id.clone());
-                        let reconnectable = self.menu_action_enabled(&reconnect);
+                        let reconnectable = Self::menu_action_enabled(&self.data, &reconnect);
                         actions.push((reconnect, "Reconnect", reconnectable));
                         let action = MenuAction::RemoveContact(id);
-                        let removable = self.menu_action_enabled(&action);
+                        let removable = Self::menu_action_enabled(&self.data, &action);
                         actions.push((action, "Remove contact", removable));
                     }
                     Some(actions)
@@ -511,7 +540,7 @@ impl TuiApp {
                         IrohPathMode::DirectOnly,
                     ] {
                         let action = MenuAction::SetTransportMode(mode);
-                        let selectable = self.menu_action_enabled(&action);
+                        let selectable = Self::menu_action_enabled(&self.data, &action);
                         actions.push((action, transport_menu_label(mode), selectable));
                     }
                     actions.push((MenuAction::AddRelay, "Add relay", true));
@@ -532,7 +561,7 @@ impl TuiApp {
                             },
                             true,
                         ));
-                        let removable = self.menu_action_enabled(&remove);
+                        let removable = Self::menu_action_enabled(&self.data, &remove);
                         actions.push((remove, "Remove relay", removable));
                     }
                     Some(actions)
@@ -543,7 +572,7 @@ impl TuiApp {
                     .active_contact()
                     .map(|contact| MenuAction::ClearChat(contact.id()));
                 action.map(|action| {
-                    let clearable = self.menu_action_enabled(&action);
+                    let clearable = Self::menu_action_enabled(&self.data, &action);
                     vec![(action, "Clear chat", clearable)]
                 })
             }
@@ -556,29 +585,21 @@ impl TuiApp {
         }
     }
 
-    fn menu_action_enabled(&self, action: &MenuAction) -> bool {
+    fn menu_action_enabled(data: &TuiData, action: &MenuAction) -> bool {
         match action {
             MenuAction::CopyOwnId | MenuAction::AddContact | MenuAction::AddRelay => true,
-            MenuAction::SetTransportMode(mode) => self.data.transport_mode != *mode,
-            MenuAction::ToggleRelay(url) => self.data.relays.iter().any(|relay| &relay.url == url),
-            MenuAction::Reconnect(id) => self
-                .data
+            MenuAction::SetTransportMode(mode) => data.transport_mode != *mode,
+            MenuAction::ToggleRelay(url) => data.relays.iter().any(|relay| &relay.url == url),
+            MenuAction::Reconnect(id)
+            | MenuAction::RemoveContact(id)
+            | MenuAction::ClearChat(id) => data
                 .contacts
                 .iter()
-                .find(|contact| &contact.id() == id)
-                .is_some_and(|contact| {
-                    contact.connection_state == ContactConnectionState::NotConnected
-                }),
-            MenuAction::RemoveContact(id) | MenuAction::ClearChat(id) => self
-                .data
-                .contacts
-                .iter()
-                .find(|contact| &contact.id() == id)
+                .find(|contact| &contact.peer_id == id)
                 .is_some_and(|contact| {
                     contact.connection_state != ContactConnectionState::Connecting
                 }),
-            MenuAction::RemoveRelay(url) => self
-                .data
+            MenuAction::RemoveRelay(url) => data
                 .relays
                 .iter()
                 .find(|relay| &relay.url == url)
@@ -622,7 +643,7 @@ impl TuiApp {
             Action::Activate => match self.overlay.overlay.clone() {
                 Some(Overlay::Context(menu)) => {
                     if let Some((action, _, _)) = menu.actions.get(menu.selected).cloned() {
-                        if !self.menu_action_enabled(&action) {
+                        if !Self::menu_action_enabled(&self.data, &action) {
                             return;
                         }
                         match action {
@@ -645,10 +666,8 @@ impl TuiApp {
                                 self.pending_effect = Some(UiEffect::SetTransportMode(mode));
                                 self.overlay.overlay = None;
                             }
-                            MenuAction::Reconnect(id) => {
-                                // Requesting a reconnect is not destructive, so it
-                                // is dispatched directly without a confirmation step.
-                                self.pending_effect = Some(UiEffect::RetryContact(id));
+                            MenuAction::Reconnect(_) => {
+                                self.apply_menu_action(action);
                                 self.overlay.overlay = None;
                             }
                             MenuAction::ToggleRelay(url) => {
@@ -682,7 +701,7 @@ impl TuiApp {
                     action,
                     confirm_selected: true,
                 }) => {
-                    if self.menu_action_enabled(&action) {
+                    if Self::menu_action_enabled(&self.data, &action) {
                         self.apply_menu_action(action);
                     }
                     self.overlay.overlay = None;
@@ -749,8 +768,7 @@ impl TuiApp {
     ///
     /// Validation happens here so the user gets an inline error instead of a
     /// status line, and so the application layer only receives well-formed input.
-    /// Whether the relay is reachable is not checked: that is reported later by
-    /// the per-relay connection status.
+    /// Valid syntax does not establish reachability.
     fn submit_add_relay(&mut self) {
         let Some(Overlay::AddRelay { editor, .. }) = self.overlay.overlay.clone() else {
             return;
@@ -760,7 +778,7 @@ impl TuiApp {
             self.set_add_relay_error("Relay URL must not be empty");
             return;
         }
-        if let Err(error) = text.parse::<iroh::RelayUrl>() {
+        if let Err(error) = crate::network::chat::parse_public_relay_url(&text) {
             self.set_add_relay_error(&format!("Invalid relay URL: {error}"));
             return;
         }
@@ -864,6 +882,16 @@ impl TuiApp {
             UiCommand::RelaysReplaced(relays) => {
                 self.data.relays = relays;
                 self.clamp_relay_selection();
+                if let Some(Overlay::Context(menu)) = &self.overlay.overlay
+                    && menu.actions.iter().any(|(action, _, _)| {
+                        matches!(
+                            action,
+                            MenuAction::ToggleRelay(_) | MenuAction::RemoveRelay(_)
+                        )
+                    })
+                {
+                    self.overlay.overlay = None;
+                }
             }
             UiCommand::TransportModeChanged(mode) => {
                 self.data.transport_mode = mode;
@@ -897,8 +925,22 @@ impl TuiApp {
                 delivery,
             } => self.settle_outgoing_message(peer_id, message_id, delivery),
             UiCommand::SendRejected { peer_id, message } => {
-                self.chat.pending_send.remove(&peer_id);
-                self.status = Some(message);
+                let drafts = self.chat.drafts.get_mut(&peer_id);
+                let saved = drafts.is_some_and(|drafts| {
+                    drafts.rejected();
+                    drafts.has_saved()
+                });
+                self.status = Some(
+                    if saved
+                        && self.focus == Panel::Chat
+                        && self.chat.mode == ChatMode::Insert
+                        && self.active_id().as_ref() == Some(&peer_id)
+                    {
+                        format!("Ctrl+R Switch drafts | {message}")
+                    } else {
+                        message
+                    },
+                );
             }
             UiCommand::IncomingMessage {
                 peer_id,
@@ -937,6 +979,11 @@ impl TuiApp {
                 }
             }
         }
+        if let Some(Overlay::Context(menu)) = &mut self.overlay.overlay {
+            for (action, _, enabled) in &mut menu.actions {
+                *enabled = Self::menu_action_enabled(&self.data, action);
+            }
+        }
     }
 
     fn select_contact(&mut self, peer_id: &PeerId) {
@@ -959,7 +1006,6 @@ impl TuiApp {
         self.data.chats.remove(peer_id);
         self.chat.drafts.remove(peer_id);
         self.chat.scroll.remove(peer_id);
-        self.chat.pending_send.remove(peer_id);
         self.sidebar.contact_index = self.clamped_contact_index();
         self.details.contacts_scroll = 0;
     }
@@ -975,8 +1021,9 @@ impl TuiApp {
             return;
         }
 
-        self.chat.pending_send.remove(&peer_id);
-        self.chat.drafts.remove(&peer_id);
+        if let Some(drafts) = self.chat.drafts.get_mut(&peer_id) {
+            drafts.admitted();
+        }
         self.data
             .chats
             .entry(peer_id)
@@ -1001,7 +1048,9 @@ impl TuiApp {
         };
 
         if let Some(message) = messages.iter_mut().find(|message| {
-            message.message_id == message_id && message.sender == MessageSender::Local
+            message.message_id == message_id
+                && message.sender == MessageSender::Local
+                && message.delivery == Some(DeliveryState::Pending)
         }) {
             message.delivery = Some(delivery);
         }
@@ -1045,18 +1094,12 @@ impl TuiApp {
         let Some(peer_id) = self.active_id() else {
             return;
         };
-        if self.chat.pending_send.contains(&peer_id) {
-            return;
-        }
-        let Some(body) = self
+        let drafts = self
             .chat
             .drafts
-            .get(&peer_id)
-            .map(|editor| editor.text().to_owned())
-        else {
-            return;
-        };
-        if body.is_empty() {
+            .get_mut(&peer_id)
+            .expect("a visible draft is required for submission");
+        if drafts.pending() {
             return;
         }
         match self
@@ -1077,7 +1120,8 @@ impl TuiApp {
             Some(ContactConnectionState::Connected) => {}
             None => return,
         }
-        self.chat.pending_send.insert(peer_id.clone());
+        self.status = None;
+        let body = drafts.submit();
         self.pending_effect = Some(UiEffect::SendText { peer_id, body });
     }
 
@@ -1093,19 +1137,6 @@ impl TuiApp {
             .contacts
             .iter()
             .any(|contact| &contact.peer_id == peer_id)
-    }
-}
-
-/// Short transport-mode label used in the relay context menu.
-///
-/// Separate from [`IrohPathMode::display_label`] because the menu needs a compact
-/// label that also reads as an action, while the details panel needs a
-/// descriptive mode name.
-fn transport_menu_label(mode: IrohPathMode) -> &'static str {
-    match mode {
-        IrohPathMode::Auto => "Transport: auto",
-        IrohPathMode::RelayOnly => "Transport: relay only",
-        IrohPathMode::DirectOnly => "Transport: direct only",
     }
 }
 
@@ -1161,7 +1192,7 @@ fn log_ui_command_applied(command: &UiCommand) {
             LogFields::default()
                 .peer(peer_id)
                 .message(message_id)
-                .status(delivery_state_name(*delivery)),
+                .status(delivery.as_str()),
         ),
         UiCommand::SendRejected { peer_id, message } => (
             "ui_command_send_rejected_applied",
@@ -1196,16 +1227,6 @@ fn log_ui_command_applied(command: &UiCommand) {
         ),
     };
     logging::log_event("tui", event, fields);
-}
-
-fn delivery_state_name(delivery: DeliveryState) -> &'static str {
-    match delivery {
-        DeliveryState::Pending => "pending",
-        DeliveryState::Delivered => "delivered",
-        DeliveryState::Rejected => "rejected",
-        DeliveryState::TimedOut => "timed_out",
-        DeliveryState::Failed => "failed",
-    }
 }
 
 fn move_index(current: usize, delta: i16, len: usize) -> usize {
@@ -1371,6 +1392,90 @@ mod tests {
             })
         );
         assert_eq!(app.chat_props().draft, "hello");
+        for action in [
+            Action::MoveCursor(-1),
+            Action::Backspace,
+            Action::Delete,
+            Action::ExitInsert,
+            Action::EnterInsert,
+            Action::SwitchDraft,
+            Action::SubmitDraft,
+        ] {
+            app.update(action);
+            assert_eq!(app.chat_props().draft, "hello");
+            assert_eq!(app.chat_props().cursor, 5);
+            assert_eq!(app.take_effect(), None);
+        }
+    }
+
+    #[test]
+    fn late_admission_keeps_only_the_next_draft_with_its_cursor() {
+        let peer = peer_id_for_test(32);
+        let mut contact = ContactView::from_peer_id(peer.clone());
+        contact.connection_state = ContactConnectionState::Connected;
+        let mut app = app_with_contacts(vec![contact]);
+        enter_draft(&mut app, "one");
+        app.update(Action::SubmitDraft);
+        assert!(matches!(app.take_effect(), Some(UiEffect::SendText { .. })));
+        app.update(Action::Paste("one👋".into()));
+        app.update(Action::MoveCursor(-1));
+        app.apply_command(UiCommand::OutgoingQueued {
+            peer_id: peer,
+            message_id: MessageId::new([32; 16]),
+            sent_at_unix_ms: 0,
+            body: "one".into(),
+        });
+        assert_eq!(app.chat_props().draft, "one👋");
+        assert_eq!(app.chat_props().cursor, 3);
+        app.update(Action::SubmitDraft);
+        assert!(
+            matches!(app.take_effect(), Some(UiEffect::SendText {body, ..}) if body == "one👋")
+        );
+    }
+
+    #[test]
+    fn repeated_rejection_keeps_both_drafts_separate_until_manual_admission() {
+        let peer = peer_id_for_test(33);
+        let mut contact = ContactView::from_peer_id(peer.clone());
+        contact.connection_state = ContactConnectionState::Connected;
+        let mut app = app_with_contacts(vec![contact]);
+        enter_draft(&mut app, "👋");
+        app.update(Action::SubmitDraft);
+        assert!(matches!(app.take_effect(), Some(UiEffect::SendText { .. })));
+        app.update(Action::Paste("abc".into()));
+        app.update(Action::MoveCursor(-1));
+        app.update(Action::SubmitDraft);
+        let rejection = UiCommand::SendRejected {
+            peer_id: peer.clone(),
+            message: "Message queue is full".into(),
+        };
+        app.apply_command(rejection.clone());
+        assert_eq!(app.take_effect(), None);
+        assert!(app.footer_props().status.unwrap().contains("Ctrl+R"));
+        for _ in 0..3 {
+            assert_eq!(app.chat_props().draft, "abc");
+            assert_eq!(app.chat_props().cursor, 2);
+            app.update(Action::SwitchDraft);
+            assert_eq!(app.chat_props().draft, "👋");
+            assert_eq!(app.chat_props().cursor, 1);
+            app.update(Action::SubmitDraft);
+            assert!(
+                matches!(app.take_effect(), Some(UiEffect::SendText {body, ..}) if body == "👋")
+            );
+            app.apply_command(rejection.clone());
+        }
+        app.update(Action::SubmitDraft);
+        assert!(matches!(app.take_effect(), Some(UiEffect::SendText {body, ..}) if body == "abc"));
+        app.apply_command(UiCommand::OutgoingQueued {
+            peer_id: peer,
+            message_id: MessageId::new([33; 16]),
+            sent_at_unix_ms: 0,
+            body: "abc".into(),
+        });
+        assert_eq!(app.chat_props().draft, "👋");
+        app.update(Action::SwitchDraft);
+        assert_eq!(app.chat_props().draft, "👋");
+        assert_eq!(app.take_effect(), None);
     }
 
     #[test]
@@ -1447,17 +1552,62 @@ mod tests {
     #[test]
     fn send_rejected_preserves_draft_and_clears_pending_admission() {
         let peer = peer_id_for_test(1);
-        let mut app = app_with_contacts(vec![ContactView::from_peer_id(peer.clone())]);
+        let mut contact = ContactView::from_peer_id(peer.clone());
+        contact.connection_state = ContactConnectionState::Connected;
+        let mut app = app_with_contacts(vec![contact]);
         enter_draft(&mut app, "hello");
         app.update(Action::SubmitDraft);
-        let _ = app.take_effect();
+        assert!(matches!(app.take_effect(), Some(UiEffect::SendText { .. })));
         app.apply_command(UiCommand::SendRejected {
             peer_id: peer.clone(),
             message: "Message queue is full".into(),
         });
         assert_eq!(app.chat_props().draft, "hello");
-        assert!(!app.chat.pending_send.contains(&peer));
+        assert!(!app.chat.drafts[&peer].pending());
         assert_eq!(app.status(), Some("Message queue is full"));
+        app.update(Action::SubmitDraft);
+        assert!(matches!(app.take_effect(), Some(UiEffect::SendText { .. })));
+        assert_eq!(app.status(), None);
+    }
+
+    #[test]
+    fn recovery_never_resubmits_or_confirms_an_unconfirmed_message() {
+        let peer = peer_id_for_test(35);
+        let message_id = MessageId::new([35; 16]);
+        let mut contact = ContactView::from_peer_id(peer.clone());
+        contact.connection_state = ContactConnectionState::Connected;
+        let mut app = app_with_contacts(vec![contact]);
+        enter_draft(&mut app, "hello");
+        app.update(Action::SubmitDraft);
+        assert!(matches!(app.take_effect(), Some(UiEffect::SendText { .. })));
+        app.apply_command(UiCommand::OutgoingQueued {
+            peer_id: peer.clone(),
+            message_id,
+            sent_at_unix_ms: 0,
+            body: "hello".into(),
+        });
+        app.apply_command(UiCommand::OutgoingSettled {
+            peer_id: peer.clone(),
+            message_id,
+            delivery: DeliveryState::Unconfirmed,
+        });
+        for state in [
+            ContactConnectionState::Connecting,
+            ContactConnectionState::Connected,
+        ] {
+            app.apply_command(connection_state_changed(peer.clone(), state));
+        }
+        app.update(Action::SubmitDraft);
+        assert_eq!(app.take_effect(), None);
+        app.apply_command(UiCommand::OutgoingSettled {
+            peer_id: peer.clone(),
+            message_id,
+            delivery: DeliveryState::Delivered,
+        });
+        assert_eq!(
+            app.data.chats[&peer][0].delivery,
+            Some(DeliveryState::Unconfirmed)
+        );
     }
 
     #[test]
@@ -1475,9 +1625,9 @@ mod tests {
     fn removed_contact_clears_chat_editor_scroll_and_pending_send_state() {
         let peer = peer_id_for_test(32);
         let mut app = app_with_contacts(vec![ContactView::from_peer_id(peer.clone())]);
-        app.chat.drafts.insert(peer.clone(), TextEditor::default());
+        enter_draft(&mut app, "pending");
+        app.chat.drafts.get_mut(&peer).unwrap().submit();
         app.chat.scroll.insert(peer.clone(), 3);
-        app.chat.pending_send.insert(peer.clone());
         app.data.chats.insert(peer.clone(), Vec::new());
 
         app.apply_command(UiCommand::ContactRemoved(peer.clone()));
@@ -1491,7 +1641,6 @@ mod tests {
         assert!(!app.data.chats.contains_key(&peer));
         assert!(!app.chat.drafts.contains_key(&peer));
         assert!(!app.chat.scroll.contains_key(&peer));
-        assert!(!app.chat.pending_send.contains(&peer));
     }
 
     #[test]
@@ -1571,9 +1720,8 @@ mod tests {
         assert_eq!(app.take_effect(), Some(UiEffect::RetryContact(peer)));
     }
 
-    /// A connected contact has nothing to reconnect, so the action is disabled.
     #[test]
-    fn connected_contact_menu_disables_reconnect() {
+    fn connected_contact_can_request_recovery_unless_a_dial_is_in_progress() {
         let peer = peer_id_for_test(61);
         let mut contact = ContactView::from_peer_id(peer.clone());
         contact.connection_state = ContactConnectionState::Connected;
@@ -1589,10 +1737,25 @@ mod tests {
             .find(|(action, _, _)| matches!(action, MenuAction::Reconnect(_)))
             .expect("reconnect entry");
         assert_eq!(*label, "Reconnect");
-        assert!(!enabled, "a connected contact must not offer reconnect");
-        assert_eq!(action, &MenuAction::Reconnect(peer));
+        assert!(enabled, "the current path may no longer carry messages");
+        assert_eq!(action, &MenuAction::Reconnect(peer.clone()));
 
         app.update(Action::Navigate(2));
+        app.update(Action::Activate);
+        assert_eq!(
+            app.take_effect(),
+            Some(UiEffect::RetryContact(peer.clone()))
+        );
+        app.update(Action::OpenContextMenu);
+        app.update(Action::Navigate(2));
+        app.apply_command(connection_state_changed(
+            peer,
+            ContactConnectionState::Connecting,
+        ));
+        let Some(Overlay::Context(menu)) = app.overlay.overlay.as_ref() else {
+            panic!("expected an open context menu");
+        };
+        assert!(!menu.actions[menu.selected].2);
         app.update(Action::Activate);
         assert!(app.take_effect().is_none());
     }
@@ -1836,6 +1999,19 @@ mod tests {
         assert_eq!(app.data.relays.len(), 2);
         assert!(!app.data.relays[1].enabled);
         assert_eq!(app.sidebar_props().selected, 1);
+
+        app.update(Action::OpenContextMenu);
+        app.update(Action::Navigate(4));
+        app.apply_command(UiCommand::ContactAdded(ContactView::from_peer_id(
+            peer_id_for_test(70),
+        )));
+        let mut relays = app.data.relays.clone();
+        relays[1].enabled = true;
+        app.apply_command(UiCommand::RelaysReplaced(relays));
+        assert!(!app.overlay_open());
+        app.update(Action::Activate);
+        assert_eq!(app.take_effect(), None);
+        app.update(Action::SelectSidebarTab(SidebarTab::Relays));
 
         // The shorter list can no longer address index 1.
         app.apply_command(UiCommand::RelaysReplaced(vec![RelayView {

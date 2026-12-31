@@ -11,25 +11,28 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use iroh::{
-    Endpoint, EndpointAddr, EndpointId, SecretKey,
+    Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey, TransportAddr,
+    address_lookup::AddrFilter,
     endpoint::{Connection, presets},
 };
+use iroh_mdns_address_lookup::MdnsAddressLookup;
+use n0_future::{FuturesUnordered, StreamExt};
 #[cfg(test)]
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-// Relay selection is only configured when a real endpoint is built: the test
-// endpoint always disables relays, so this import is production-only.
-#[cfg(not(test))]
-use iroh::RelayMode;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 #[cfg(test)]
 use tokio::sync::OwnedSemaphorePermit;
-use tokio::sync::{Mutex, Semaphore, mpsc, oneshot};
+use tokio::sync::{Mutex, Semaphore, mpsc, oneshot, watch};
 use tokio::time;
 
 use super::framing::{read_single_document, write_document};
+use super::relay_health::{RelayHistory, spawn_watcher};
 use super::session::{PeerSession, QueuedDelivery};
 use super::{
     CHAT_ALPN, ChatClient, ChatStartError, ChatTransport, ChatTransportConfig, CompletionSlot,
@@ -42,8 +45,33 @@ use crate::logging::{self, LogFields};
 use crate::network::identity::peer_id_to_endpoint_id;
 use crate::protocol::{ChatFrame, MessageId, RejectionCode, WireEnvelope};
 
+#[derive(Debug, thiserror::Error)]
+pub(super) enum DialError {
+    #[error("connection dial timed out")]
+    TimedOut,
+    #[error("timed out waiting for an outbound dial slot")]
+    CapacityTimeout,
+    #[error("{0}")]
+    Transport(String),
+}
+
+enum InboundRefusal {
+    UnknownContact,
+    SessionLimit,
+}
+
+// Iroh 1.7 exposes the QUIC HANDSHAKE_DONE counter but not noq's confirmation
+// future. Poll only while dialing, within the original timeout and permit.
+const CONFIRMATION_POLL: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// Local ordering of handshake and attach events for a single endpoint. The
+/// remote identity is unknown at accept time, so this cannot be per contact.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) struct HandshakeOrder(u64);
+
 pub(super) struct TransportInner {
     pub(super) endpoint: Endpoint,
+    handshake_order: AtomicU64,
     pub(super) contacts: ContactAllowlist,
     pub(super) incoming_tx: mpsc::Sender<IncomingText>,
     pub(super) connection_events_tx: mpsc::UnboundedSender<super::PeerConnectionEvent>,
@@ -53,6 +81,12 @@ pub(super) struct TransportInner {
     pub(super) inbound_connection_admissions: Arc<Semaphore>,
     pub(super) outbound_dials: Arc<Semaphore>,
     pub(super) config: ChatTransportConfig,
+    /// Latest app-owned home-relay health of this endpoint.
+    ///
+    /// Written only by the relay health watcher task and sampled by sessions
+    /// at attach and stall detection. The value describes relay connectivity, not
+    /// the selected path, and never triggers a connection change by itself.
+    pub(super) relay_health: watch::Sender<RelayHistory>,
     #[cfg(test)]
     pub(super) test_routes: Mutex<HashMap<EndpointId, EndpointAddr>>,
     #[cfg(test)]
@@ -63,12 +97,35 @@ pub(super) struct TransportInner {
     pub(super) standby_connections: AtomicUsize,
     #[cfg(test)]
     pub(super) standby_active: AtomicUsize,
-    /// Test-only override of the standby decision.
+    /// Connection attachments used by deliveries, in dispatch order.
     ///
-    /// The test endpoint binds a loopback-only endpoint with relays disabled, so
-    /// its selected path is always direct and the production predicate can never
-    /// retain anything. This flag lets the retention state machine itself be
-    /// exercised without pretending a relay path exists.
+    /// Test-only: the tests that prove a failed delivery never reuses its
+    /// connection assert that the next delivery runs on a different connection,
+    /// and the session's diagnostics do not otherwise expose which connection
+    /// carried which message. A standard mutex is used because the recording call
+    /// site is synchronous; only the actor that spawns deliveries writes it.
+    #[cfg(test)]
+    pub(super) delivery_connections: std::sync::Mutex<Vec<HandshakeOrder>>,
+    /// Number of primary retirements caused by the stall detector.
+    ///
+    /// Test-only: the detector's only other effect is a warning event, and a
+    /// healthy session must produce none of either.
+    #[cfg(test)]
+    pub(super) path_stall_retirements: AtomicUsize,
+    /// Test-only override of the stall evidence.
+    ///
+    /// The test endpoint runs on loopback, where a black-holed path cannot exist
+    /// and the transport counters always grow in both directions, so a delivery
+    /// there also completes before any health tick. This flag makes the stall
+    /// evaluation read synthetic growth that satisfies
+    /// [`super::session::path_is_stalled`], and parks each outbound exchange until
+    /// the session retires its connection, which is what a black-holed path looks
+    /// like from the sending process. It is compiled out of production builds, so
+    /// it cannot change production behaviour.
+    #[cfg(test)]
+    pub(super) force_path_stall: AtomicBool,
+    /// Test the full local hold on loopback, where a direct primary would
+    /// otherwise shorten the timer. Peer-controlled release is unchanged.
     #[cfg(test)]
     pub(super) force_standby_retention: AtomicBool,
 }
@@ -83,6 +140,7 @@ impl TransportInner {
     ) -> Self {
         Self {
             endpoint,
+            handshake_order: AtomicU64::new(0),
             contacts,
             incoming_tx,
             connection_events_tx,
@@ -92,6 +150,7 @@ impl TransportInner {
             inbound_connection_admissions: Arc::new(Semaphore::new(MAX_INBOUND_HANDLERS)),
             outbound_dials: Arc::new(Semaphore::new(MAX_OUTBOUND_DIALS)),
             config,
+            relay_health: watch::channel(RelayHistory::default()).0,
             #[cfg(test)]
             test_routes: Mutex::new(HashMap::new()),
             #[cfg(test)]
@@ -103,8 +162,39 @@ impl TransportInner {
             #[cfg(test)]
             standby_active: AtomicUsize::new(0),
             #[cfg(test)]
+            delivery_connections: std::sync::Mutex::new(Vec::new()),
+            #[cfg(test)]
+            path_stall_retirements: AtomicUsize::new(0),
+            #[cfg(test)]
+            force_path_stall: AtomicBool::new(false),
+            #[cfg(test)]
             force_standby_retention: AtomicBool::new(false),
         }
+    }
+
+    pub(super) fn next_handshake_order(&self) -> HandshakeOrder {
+        HandshakeOrder(
+            self.handshake_order
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+                    value.checked_add(1)
+                })
+                .expect("endpoint handshake order exhausted"),
+        )
+    }
+
+    /// Records the connection a delivery was spawned on.
+    #[cfg(test)]
+    pub(super) fn record_delivery_connection(&self, attached: HandshakeOrder) {
+        self.delivery_connections
+            .lock()
+            .expect("test-only delivery connection log is never poisoned")
+            .push(attached);
+    }
+
+    /// Records that the stall detector retired a primary connection.
+    #[cfg(test)]
+    pub(super) fn record_path_stall_retirement(&self) {
+        self.path_stall_retirements.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Records that a session retained a non-preferred connection as a candidate.
@@ -142,11 +232,11 @@ impl TransportInner {
         &self,
         peer: EndpointId,
         deadline: tokio::time::Instant,
-    ) -> Result<Connection, String> {
+    ) -> Result<Connection, DialError> {
         let permit = time::timeout_at(deadline, self.outbound_dials.clone().acquire_owned())
             .await
-            .map_err(|_| "connection dial timed out".to_owned())?
-            .map_err(|_| "outbound dial semaphore closed".to_owned())?;
+            .map_err(|_| DialError::CapacityTimeout)?
+            .expect("the transport never closes its dial semaphore");
 
         #[cfg(test)]
         {
@@ -159,7 +249,7 @@ impl TransportInner {
 
         if tokio::time::Instant::now() >= deadline {
             drop(permit);
-            return Err("connection dial timed out".to_owned());
+            return Err(DialError::CapacityTimeout);
         }
 
         let addr = self.dial_addr_for(peer).await;
@@ -170,12 +260,21 @@ impl TransportInner {
                 .peer_str(peer.to_string())
                 .detail("path_mode", self.config.path_mode.as_str()),
         );
-        let connection = time::timeout_at(deadline, self.endpoint.connect(addr, CHAT_ALPN))
-            .await
-            .map_err(|_| "connection dial timed out".to_owned())?
-            .map_err(|error| error.to_string());
+        let connection = time::timeout_at(deadline, async {
+            let connection = self.endpoint.connect(addr, CHAT_ALPN).await
+                .map_err(|error| DialError::Transport(error.to_string()))?;
+            // A freshly restarted client can finish TLS before its peer even
+            // receives the final flight. Wait for transport confirmation, not
+            // application presence or a message receipt (RFC 9001 §4.1.2).
+            while connection.stats().frame_rx.handshake_done == 0 {
+                tokio::select! {
+                    error = connection.closed() => return Err(DialError::Transport(error.to_string())),
+                    _ = time::sleep(CONFIRMATION_POLL) => {}
+                }
+            }
+            Ok(connection)
+        }).await.map_err(|_| DialError::TimedOut)??;
         drop(permit);
-        let connection = connection?;
         self.log_connection_snapshot(
             "transport",
             "connection_dial_succeeded",
@@ -225,18 +324,18 @@ impl TransportInner {
             fields = fields.stream(stream_id);
         }
         if let Some(path) = connection.paths().iter().find(|path| path.is_selected()) {
-            let stats = path.stats();
+            let counters = super::path_diagnostics::path_counters(&path);
             let selected =
                 super::path_diagnostics::selected_path_from_transport_addr(path.remote_addr());
             fields = fields
                 .detail("path_kind", selected.kind.as_str())
                 .detail("path_id", path.id().to_string())
-                .detail("rtt_ms", stats.rtt.as_millis().to_string())
-                .detail("udp_tx_bytes", stats.udp_tx.bytes.to_string())
-                .detail("udp_tx_datagrams", stats.udp_tx.datagrams.to_string())
-                .detail("udp_rx_bytes", stats.udp_rx.bytes.to_string())
-                .detail("udp_rx_datagrams", stats.udp_rx.datagrams.to_string())
-                .detail("lost_packets", stats.lost_packets.to_string());
+                .detail("rtt_ms", counters.rtt.as_millis().to_string())
+                .detail("udp_tx_bytes", counters.tx_bytes.to_string())
+                .detail("udp_tx_datagrams", counters.tx_datagrams.to_string())
+                .detail("udp_rx_bytes", counters.rx_bytes.to_string())
+                .detail("udp_rx_datagrams", counters.rx_datagrams.to_string())
+                .detail("lost_packets", counters.lost_packets.to_string());
             if let Some(remote) = selected.remote_address {
                 fields = fields.detail("path_remote", remote);
             }
@@ -250,26 +349,37 @@ impl TransportInner {
         let _ = self.connection_events_tx.send(event);
     }
 
-    async fn session_for_inbound(self: &Arc<Self>, peer: EndpointId) -> Option<PeerSession> {
+    async fn session_for_inbound(
+        self: &Arc<Self>,
+        peer: EndpointId,
+    ) -> Result<PeerSession, InboundRefusal> {
         let mut sessions = self.sessions.lock().await;
-        if let Some(session) = sessions.get(&peer) {
-            return Some(session.clone());
+        // Removal takes this same lock after revoking authorization. Checking
+        // earlier would allow a delayed handshake to recreate a removed session.
+        if !self.contacts.contains(&peer).await {
+            return Err(InboundRefusal::UnknownContact);
         }
-        let permit = self.inbound_sessions.clone().try_acquire_owned().ok()?;
+        if let Some(session) = sessions.get(&peer) {
+            return Ok(session.clone());
+        }
+        let permit = self
+            .inbound_sessions
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| InboundRefusal::SessionLimit)?;
         let session = PeerSession::spawn(peer, self.clone(), Some(permit), false);
         sessions.insert(peer, session.clone());
-        Some(session)
+        Ok(session)
     }
 
-    pub(super) async fn ensure_outbound_session(self: &Arc<Self>, peer: EndpointId) -> PeerSession {
-        let mut sessions = self.sessions.lock().await;
-        if let Some(session) = sessions.get(&peer) {
-            session.request_outbound_dial();
-            return session.clone();
-        }
-        let session = PeerSession::spawn(peer, self.clone(), None, true);
-        sessions.insert(peer, session.clone());
-        session
+    /// An inbound handshake can win the race with contact initialization.
+    /// Existing actors already own their connection and recovery schedule.
+    pub(super) async fn ensure_outbound_session(self: &Arc<Self>, peer: EndpointId) {
+        self.sessions
+            .lock()
+            .await
+            .entry(peer)
+            .or_insert_with(|| PeerSession::spawn(peer, self.clone(), None, true));
     }
 
     async fn take_removed_sessions(&self, peers: &HashSet<EndpointId>) -> Vec<PeerSession> {
@@ -294,6 +404,28 @@ impl TransportInner {
     }
 }
 
+/// Direct-only discovery publishes the public endpoint ID on the LAN. Keep
+/// public addresses, shared carrier/VPN space and relay URLs out of its records.
+fn lan_addresses() -> AddrFilter {
+    AddrFilter::new(|addresses| {
+        std::borrow::Cow::Owned(
+            addresses
+                .iter()
+                .filter(|address| match address {
+                    TransportAddr::Ip(std::net::SocketAddr::V4(addr)) => {
+                        addr.ip().is_private() || addr.ip().is_link_local()
+                    }
+                    TransportAddr::Ip(std::net::SocketAddr::V6(addr)) => {
+                        addr.ip().is_unicast_link_local()
+                    }
+                    _ => false,
+                })
+                .cloned()
+                .collect(),
+        )
+    })
+}
+
 /// Builds the production Iroh endpoint builder for one transport configuration.
 ///
 /// This is the single place that translates Rathole's transport policy into Iroh
@@ -308,7 +440,6 @@ impl TransportInner {
 /// The mode's [`TransportPlan`] drives both decisions — which preset is used and
 /// whether direct IP transports are removed — so the mapping from user-visible
 /// mode to transport composition has exactly one definition.
-#[cfg(not(test))]
 fn endpoint_builder(
     secret_key: SecretKey,
     config: &ChatTransportConfig,
@@ -320,12 +451,13 @@ fn endpoint_builder(
             mode: config.path_mode.as_str(),
         });
     }
-    // Both presets return the same builder type, so the mode only selects which
-    // default relay and address-lookup configuration is applied first.
     let mut builder = if plan.relay {
-        Endpoint::builder(presets::N0)
+        Endpoint::builder(presets::N0).relay_mode(RelayMode::custom(relays.iter().cloned()))
     } else {
+        // The default pkarr publisher filters out IP addresses. With relays
+        // disabled, two fresh clients otherwise have no advertised route.
         Endpoint::builder(presets::N0DisableRelay)
+            .address_lookup(MdnsAddressLookup::builder().addr_filter(lan_addresses()))
     };
     builder = builder
         .secret_key(secret_key)
@@ -333,15 +465,7 @@ fn endpoint_builder(
     if !plan.direct_ip {
         builder = builder.clear_ip_transports();
     }
-    let relay_mode = if plan.relay {
-        RelayMode::custom(relays.iter().cloned())
-    } else {
-        // `RelayMode::Disabled` removes relay transports outright, so it also
-        // undoes the relay transport that `presets::N0DisableRelay` already
-        // leaves out.
-        RelayMode::Disabled
-    };
-    Ok(builder.relay_mode(relay_mode))
+    Ok(builder)
 }
 
 /// Converts configured relay servers into the relay URLs Iroh accepts.
@@ -356,15 +480,11 @@ pub fn relay_urls_from_servers(
 ) -> Result<Vec<iroh::RelayUrl>, ChatStartError> {
     servers
         .iter()
-        .filter(|server| server.enabled)
-        .map(|server| {
-            server
-                .url
-                .parse::<iroh::RelayUrl>()
-                .map_err(|error| ChatStartError::UnusableRelay {
-                    url: server.url.clone(),
-                    reason: error.to_string(),
-                })
+        .enumerate()
+        .filter(|(_, server)| server.enabled)
+        .map(|(index, server)| {
+            super::parse_public_relay_url(&server.url)
+                .map_err(|reason| ChatStartError::UnusableRelay { index, reason })
         })
         .collect()
 }
@@ -424,11 +544,16 @@ pub(super) async fn bind(
         config,
     ));
     for peer in inner.contacts.snapshot().await {
-        let _ = inner.ensure_outbound_session(peer).await;
+        inner.ensure_outbound_session(peer).await;
     }
     let accept_task = tokio::spawn(accept_loop(inner.clone()));
+    let relay_health_task = spawn_watcher(
+        inner.endpoint.clone(),
+        inner.relay_transports_enabled(),
+        inner.relay_health.clone(),
+    );
     Ok((
-        ChatTransport::new(inner.clone(), accept_task),
+        ChatTransport::new(inner.clone(), accept_task, relay_health_task),
         ChatClient::new(inner),
         incoming_rx,
         connection_events_rx,
@@ -436,7 +561,18 @@ pub(super) async fn bind(
 }
 
 async fn accept_loop(inner: Arc<TransportInner>) {
-    while let Some(incoming) = inner.endpoint.accept().await {
+    // Keep handshakes owned by the accept loop. Joining this loop during
+    // shutdown must prevent any later insertion into the session map.
+    let mut handshakes = FuturesUnordered::new();
+    loop {
+        let incoming = tokio::select! {
+            incoming = inner.endpoint.accept() => match incoming {
+                Some(incoming) => incoming,
+                None => break,
+            },
+            _ = handshakes.next(), if !handshakes.is_empty() => continue,
+        };
+        let started = inner.next_handshake_order();
         // Read the transport-level origin before the handshake starts. It is the
         // only attribution available when the handshake itself fails, which is
         // exactly the case that otherwise leaves an unattributable rejection in
@@ -461,8 +597,7 @@ async fn accept_loop(inner: Arc<TransportInner>) {
             continue;
         };
         let inner = inner.clone();
-        tokio::spawn(async move {
-            let _admission = admission;
+        handshakes.push(async move {
             let connection = match incoming.await {
                 Ok(connection) => connection,
                 Err(error) => {
@@ -487,31 +622,34 @@ async fn accept_loop(inner: Arc<TransportInner>) {
                     .connection(connection_id)
                     .direction("inbound"),
             );
-            if !inner.contacts.contains(&peer).await {
-                logging::log_warn(
-                    "transport",
-                    "connection_rejected",
-                    LogFields::default()
+            let session = match inner.session_for_inbound(peer).await {
+                Ok(session) => session,
+                Err(refusal) => {
+                    let fields = LogFields::default()
                         .peer_str(peer.to_string())
-                        .connection(connection_id)
-                        .reason("unknown_contact"),
-                );
-                handle_unauthorised_connection(connection).await;
-                return;
-            }
-            drop(_admission);
-            let Some(session) = inner.session_for_inbound(peer).await else {
-                logging::log_warn(
-                    "transport",
-                    "connection_rejected",
-                    LogFields::default()
-                        .peer_str(peer.to_string())
-                        .connection(connection_id)
-                        .reason("inbound_session_budget"),
-                );
-                connection.close(0u32.into(), b"inbound session budget exceeded");
-                return;
+                        .connection(connection_id);
+                    match refusal {
+                        InboundRefusal::UnknownContact => {
+                            logging::log_warn(
+                                "transport",
+                                "connection_rejected",
+                                fields.reason("unknown_contact"),
+                            );
+                            handle_unauthorised_connection(connection).await;
+                        }
+                        InboundRefusal::SessionLimit => {
+                            logging::log_warn(
+                                "transport",
+                                "connection_rejected",
+                                fields.reason("inbound_session_budget"),
+                            );
+                            connection.close(0u32.into(), b"inbound session budget exceeded");
+                        }
+                    }
+                    return;
+                }
             };
+            drop(admission);
             logging::log_event(
                 "transport",
                 "connection_authorized",
@@ -519,7 +657,7 @@ async fn accept_loop(inner: Arc<TransportInner>) {
                     .peer_str(peer.to_string())
                     .connection(connection_id),
             );
-            session.attach_inbound(connection);
+            session.attach_inbound(connection, started);
         });
     }
 }
@@ -565,33 +703,68 @@ async fn handle_unauthorised_connection(connection: Connection) {
         message_id,
         RejectionCode::UnknownContact,
     ));
-    if write_document(&mut send, &rejected).await.is_ok() {
-        if send.finish().is_ok() {
-            let _ = time::timeout(INBOUND_STREAM_TIMEOUT, send.stopped()).await;
+    let fields = LogFields::default()
+        .peer_str(peer.to_string())
+        .connection(connection_id)
+        .message(&message_id)
+        .stream(stream_id)
+        .reason("unknown_contact");
+    let reply = async {
+        write_document(&mut send, &rejected).await?;
+        send.finish()?;
+        if let Some(code) = send.stopped().await? {
+            anyhow::bail!("peer stopped rejection stream with code {code}");
         }
-        logging::log_event(
+        Ok::<(), anyhow::Error>(())
+    };
+    match time::timeout(INBOUND_STREAM_TIMEOUT, reply).await {
+        Ok(Ok(())) => logging::log_event("transport", "rejection_sent", fields),
+        Ok(Err(error)) => logging::log_warn("transport", "rejection_failed", fields.error(error)),
+        Err(_) => logging::log_warn(
             "transport",
-            "rejection_sent",
-            LogFields::default()
-                .peer_str(peer.to_string())
-                .connection(connection_id)
-                .message(&message_id)
-                .stream(stream_id)
-                .reason("unknown_contact"),
-        );
+            "rejection_failed",
+            fields.error("rejection write timed out"),
+        ),
     }
     connection.close(0u32.into(), b"unauthorised");
+}
+
+/// Finish every session even when one actor failed. Reporting a worker error
+/// must never skip cleanup of another peer or the endpoint.
+async fn stop_sessions(
+    sessions: Vec<PeerSession>,
+    reason: DeliveryError,
+    failures: &mut Vec<String>,
+) {
+    for session in sessions {
+        if let Err(error) = session.shutdown(reason.clone()).await {
+            failures.push(format!("peer session: {error}"));
+        }
+    }
+}
+
+fn shutdown_result(failures: Vec<String>) -> Result<(), ChatStartError> {
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(ChatStartError::Shutdown(failures.join(", ")))
+    }
 }
 
 impl ChatTransport {
     pub(super) fn new(
         inner: Arc<TransportInner>,
         accept_task: tokio::task::JoinHandle<()>,
+        relay_health_task: tokio::task::JoinHandle<()>,
     ) -> Self {
-        Self { inner, accept_task }
+        Self {
+            inner,
+            accept_task,
+            relay_health_task,
+        }
     }
 
-    /// Starts a transport with the default configuration and no custom relays.
+    /// Starts a transport with the shipped relay set and default mode.
     pub async fn start(
         secret_key: SecretKey,
         contacts: impl IntoIterator<Item = PeerId>,
@@ -608,16 +781,15 @@ impl ChatTransport {
             secret_key,
             contacts,
             ChatTransportConfig::default(),
-            Vec::new(),
+            relay_urls_from_servers(&crate::domain::relay::built_in_relays())?,
         )
         .await
     }
 
     /// Starts the chat transport for one configuration and relay set.
     ///
-    /// `relays` carries the locally enabled relay URLs. An empty list selects
-    /// Iroh's built-in relay map, so callers without relay configuration keep the
-    /// default behaviour.
+    /// `relays` carries the locally enabled relay URLs. An empty list is only
+    /// valid for a mode that disables relays.
     pub async fn start_with_config(
         secret_key: SecretKey,
         contacts: impl IntoIterator<Item = PeerId>,
@@ -657,43 +829,60 @@ impl ChatTransport {
             .replace_peer_ids(contacts)
             .await
             .map_err(|error| ChatStartError::InvalidContact(error.to_string()))?;
-        for session in self.inner.take_removed_sessions(&removed).await {
-            session.shutdown(DeliveryError::NotAContact).await;
-        }
+        let mut failures = Vec::new();
+        stop_sessions(
+            self.inner.take_removed_sessions(&removed).await,
+            DeliveryError::NotAContact,
+            &mut failures,
+        )
+        .await;
         for peer in added {
-            let _ = self.inner.ensure_outbound_session(peer).await;
+            self.inner.ensure_outbound_session(peer).await;
         }
         logging::log_event(
             "transport",
             "contact_allowlist_replaced",
             LogFields::default().detail("removed_count", removed.len().to_string()),
         );
-        Ok(())
+        shutdown_result(failures)
     }
 
     pub async fn shutdown(self) -> Result<(), ChatStartError> {
-        let Self { inner, accept_task } = self;
+        let Self {
+            inner,
+            accept_task,
+            relay_health_task,
+        } = self;
         logging::log_event(
             "transport",
             "transport_shutdown_requested",
             LogFields::default(),
         );
-        accept_task.abort();
-        match accept_task.await {
-            Ok(()) => {}
-            Err(error) if error.is_cancelled() => {}
-            Err(error) => return Err(ChatStartError::Shutdown(error.to_string())),
+        let mut failures = Vec::new();
+        for (name, task) in [
+            ("accept loop", accept_task),
+            ("relay health watcher", relay_health_task),
+        ] {
+            task.abort();
+            if let Err(error) = task.await
+                && !error.is_cancelled()
+            {
+                failures.push(format!("{name}: {error}"));
+            }
         }
-        for session in inner.take_all_sessions().await {
-            session.shutdown(DeliveryError::ShutDown).await;
-        }
+        stop_sessions(
+            inner.take_all_sessions().await,
+            DeliveryError::ShutDown,
+            &mut failures,
+        )
+        .await;
         inner.endpoint.close().await;
         logging::log_event(
             "transport",
             "transport_shutdown_completed",
-            LogFields::default(),
+            LogFields::default().status(if failures.is_empty() { "ok" } else { "error" }),
         );
-        Ok(())
+        shutdown_result(failures)
     }
 
     #[cfg(test)]
@@ -712,10 +901,31 @@ impl ChatTransport {
     }
 
     #[cfg(test)]
+    pub(crate) async fn abort_session_for_test(&self, peer: EndpointId) {
+        let session = self.inner.sessions.lock().await[&peer].clone();
+        session.abort_actor().await;
+    }
+
+    #[cfg(test)]
     pub(crate) async fn drop_session_for_test(&self, peer: EndpointId) {
         let session = self.inner.sessions.lock().await.remove(&peer);
         if let Some(session) = session {
-            session.shutdown(DeliveryError::ShutDown).await;
+            session
+                .shutdown(DeliveryError::ShutDown)
+                .await
+                .expect("test session shutdown");
+        }
+    }
+
+    /// Closes a session's primary connection through iroh's normal close path.
+    ///
+    /// Used by tests that need the actor to observe a real `ConnectionClosed`
+    /// event for the primary, rather than a synthetic selection change.
+    #[cfg(test)]
+    pub(crate) async fn drop_primary_for_test(&self, peer: EndpointId) {
+        let session = self.inner.sessions.lock().await.get(&peer).cloned();
+        if let Some(session) = session {
+            session.request_primary_drop();
         }
     }
 
@@ -729,7 +939,7 @@ impl ChatTransport {
         self.inner.dial_peak_occupancy.load(Ordering::Acquire)
     }
 
-    /// Number of non-preferred connections retained as direct-path candidates.
+    /// Includes both timed candidates and alternatives waiting for the peer.
     #[cfg(test)]
     pub(crate) fn standby_connection_count(&self) -> usize {
         self.inner.standby_connections.load(Ordering::Acquire)
@@ -747,6 +957,32 @@ impl ChatTransport {
         self.inner
             .force_standby_retention
             .store(forced, Ordering::Release);
+    }
+
+    /// Overrides the stall evidence for this test transport.
+    ///
+    /// While set, every stall evaluation reads synthetic counter growth that
+    /// satisfies the stall predicate, so the detector's retirement and recovery
+    /// can be exercised on loopback.
+    #[cfg(test)]
+    pub(crate) fn set_force_path_stall(&self, forced: bool) {
+        self.inner.force_path_stall.store(forced, Ordering::Release);
+    }
+
+    /// Number of primary retirements caused by the stall detector.
+    #[cfg(test)]
+    pub(crate) fn path_stall_retirement_count(&self) -> usize {
+        self.inner.path_stall_retirements.load(Ordering::Acquire)
+    }
+
+    /// Attachment order identifies connections even after Iroh recycles a stable ID.
+    #[cfg(test)]
+    pub(super) fn delivery_connection_ids(&self) -> Vec<HandshakeOrder> {
+        self.inner
+            .delivery_connections
+            .lock()
+            .expect("test-only delivery connection log is never poisoned")
+            .clone()
     }
 }
 
@@ -766,10 +1002,10 @@ impl ChatClient {
     /// Requests an immediate outbound reconnect attempt for one local contact.
     ///
     /// This is the explicit user-facing recovery action. It is meaningful only
-    /// for a contact whose session exists and is not connected: an unknown or
-    /// removed contact returns [`DeliveryError::NotAContact`], while a session
-    /// that is already connected or already dialing simply ignores the request
-    /// and the call still succeeds.
+    /// for a contact whose session exists: an unknown or removed contact returns
+    /// [`DeliveryError::NotAContact`]. A live primary is retired first, so the
+    /// call is a deterministic manual exit even while the session reports
+    /// `Connected`; the call still succeeds when an attempt is already in flight.
     ///
     /// The call does not wait for the attempt's outcome. The resulting state and
     /// recovery diagnostics are published through the transport's connection
@@ -929,4 +1165,60 @@ pub(super) async fn exhaust_inbound_handler_budget(
         );
     }
     permits
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::network::chat::IrohPathMode;
+
+    #[tokio::test]
+    async fn a_late_handshake_cannot_recreate_a_removed_session() {
+        let remote = SecretKey::from_bytes(&[8; 32]);
+        let peer = crate::network::identity::peer_id_from_secret(&remote);
+        let (transport, _, _, _) = ChatTransport::start(SecretKey::from_bytes(&[9; 32]), [peer])
+            .await
+            .unwrap();
+        transport.replace_contacts([]).await.unwrap();
+        let inner = transport.inner();
+        assert!(matches!(
+            inner.session_for_inbound(remote.public()).await,
+            Err(InboundRefusal::UnknownContact)
+        ));
+        assert!(inner.session_state(remote.public()).await.is_none());
+        transport.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn direct_lookup_excludes_public_shared_and_relay_addresses() {
+        let local = TransportAddr::Ip("192.168.10.8:4343".parse().unwrap());
+        let addresses = vec![
+            local.clone(),
+            TransportAddr::Ip("100.64.1.1:4343".parse().unwrap()),
+            TransportAddr::Ip("203.0.113.1:4343".parse().unwrap()),
+            TransportAddr::Ip("[2001:db8::1]:4343".parse().unwrap()),
+            TransportAddr::Relay("https://relay.example.test.".parse().unwrap()),
+        ];
+        assert_eq!(*lan_addresses().apply(&addresses), [local]);
+    }
+
+    #[test]
+    fn production_builder_requires_an_enabled_relay_only_for_relay_modes() {
+        for mode in [
+            IrohPathMode::Auto,
+            IrohPathMode::RelayOnly,
+            IrohPathMode::DirectOnly,
+        ] {
+            let config = ChatTransportConfig {
+                path_mode: mode,
+                ..Default::default()
+            };
+            let result = endpoint_builder(SecretKey::from_bytes(&[1; 32]), &config, &[]);
+            if mode.uses_relay() {
+                assert!(matches!(result, Err(ChatStartError::NoEnabledRelay { .. })));
+            } else {
+                result.expect("direct-only mode does not need relay configuration");
+            }
+        }
+    }
 }

@@ -24,18 +24,25 @@ The repository shortcuts also configure diagnostic log locations:
 just run          # alias: just r
 just dev          # alias: just d; build, sign, and run the dev binary
 just run-relay    # alias: just rr; force relay-only Iroh paths
+just run-direct   # alias: just rd; direct IP with local mDNS announcements
 ```
 
 ### Signed development launch on macOS
 
-`just dev` is the normal local development command. It builds
-`target/debug/rathole`, signs it, and starts the same file with the file-backed
-development identity. Signing prevents macOS from treating every rebuilt
-debug executable as a new network process because its code hash changes.
+`just dev` and `just run-direct` share `just build-client`. On macOS it builds
+`target/<host>/debug/rathole` for the tuple from `rustc --print host-tuple`,
+signs a private staging copy, verifies the signature
+and atomically replaces `target/debug/signed/rathole`. An error stops the
+launch. Cargo can rebuild its own binary without modifying a running signed
+client. Other platforms run the Cargo binary directly.
 
-The direct `cargo run` and `just run` commands remain raw Cargo launches. Use
-`just dev` for routine local iteration with the macOS Application Firewall or
-LuLu enabled.
+`just dev` selects development storage. For direct-only testing with this
+profile use `RATHOLE_IROH_PATH_MODE=direct-only just dev`. `just run-direct`
+selects direct-only transport and inherits the storage profile, normally the
+keychain. Signing identity and chat identity are independent.
+
+`cargo run`, `just run`, `just run-relay` and test executables do not use
+this signing step. They may trigger separate firewall prompts after rebuilds.
 
 Create a persistent local code-signing identity in Keychain Access with the
 certificate type `Code Signing` and the name `Rathole Local Development`, or
@@ -53,10 +60,12 @@ APPLE_CODESIGN_IDENTITY="Apple Development: Developer Name (TEAMID)" just dev
 RATHOLE_CODESIGN_IDENTIFIER="org.rathole.rathole.dev" just dev
 ```
 
-Approve the first signed `just dev` run in the macOS firewall and create the
-matching allow rule in LuLu. Keep the signing certificate and identifier stable
-across rebuilds; do not replace this with an ad hoc `codesign --sign -`
-signature, because that does not provide a persistent code-signing identity.
+Keep the certificate and identifier stable so macOS can recognize the app
+across rebuilds. Empty values and ad hoc signing (`-`) are rejected. The
+recipe does not grant network access. Check any incoming connection prompt
+against the client you launched before allowing it. A pending prompt for
+another build can delay the decision. See the
+[firewall checks](diagnostics.md#macos-incoming-connection-prompts).
 
 Use the standard repository checks before handing off a change:
 

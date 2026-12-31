@@ -67,6 +67,28 @@ impl TomlRelayRepository {
     pub fn path(&self) -> &Path {
         &self.path
     }
+
+    /// Validate disabled entries too. Errors name the row, since the text
+    /// being refused can itself contain a password or access token.
+    fn validate(&self, relays: &[RelayServer]) -> Result<()> {
+        let mut seen = HashSet::new();
+        for (index, relay) in relays.iter().enumerate() {
+            let url =
+                crate::network::chat::parse_public_relay_url(&relay.url).map_err(|error| {
+                    anyhow::anyhow!(
+                        "relays file {} contains an unusable relays[{index}].url: {error}",
+                        self.path.display()
+                    )
+                })?;
+            if !seen.insert(url) {
+                anyhow::bail!(
+                    "relays file {} contains a duplicate relay URL at index {index}",
+                    self.path.display()
+                );
+            }
+        }
+        Ok(())
+    }
 }
 
 impl RelayRepository for TomlRelayRepository {
@@ -81,11 +103,13 @@ impl RelayRepository for TomlRelayRepository {
             }
         };
 
-        let document: RelaysFile = toml::from_str(&contents).with_context(|| {
-            format!(
-                "relays file {} does not match the supported schema (version {})",
+        // The TOML error's Display includes the original input line.
+        let document: RelaysFile = toml::from_str(&contents).map_err(|error: toml::de::Error| {
+            anyhow::anyhow!(
+                "relays file {} does not match the supported schema (version {}, byte range {:?})",
                 self.path.display(),
-                RELAYS_FILE_VERSION
+                RELAYS_FILE_VERSION,
+                error.span()
             )
         })?;
 
@@ -101,28 +125,7 @@ impl RelayRepository for TomlRelayRepository {
             );
         }
 
-        // The transport must receive URLs it can use without a second validation
-        // pass, so reject unusable entries here, naming each offender.
-        let mut seen = HashSet::new();
-        for relay in &document.relays {
-            relay.url.parse::<iroh::RelayUrl>().map_err(|error| {
-                anyhow::anyhow!(
-                    "relays file {} contains the unusable relay URL {:?}: {error}",
-                    self.path.display(),
-                    relay.url
-                )
-            })?;
-            // Duplicate URLs would make enable/disable ambiguous, because the UI
-            // and the transport both address a relay by its URL.
-            if !seen.insert(relay.url.as_str()) {
-                anyhow::bail!(
-                    "relays file {} contains the duplicate relay URL {:?}",
-                    self.path.display(),
-                    relay.url
-                );
-            }
-        }
-
+        self.validate(&document.relays)?;
         Ok(document.relays)
     }
 
@@ -130,6 +133,7 @@ impl RelayRepository for TomlRelayRepository {
         let mut relays = relays.to_vec();
         relays.sort_by(|left, right| left.url.cmp(&right.url));
         relays.dedup_by(|left, right| left.url == right.url);
+        self.validate(&relays)?;
         let document = toml::to_string_pretty(&RelaysFile {
             version: RELAYS_FILE_VERSION,
             built_in_version: BUILT_IN_RELAY_SET_VERSION,
@@ -234,9 +238,9 @@ enabled = true
         assert!(repository.load().is_err());
     }
 
-    /// An unusable URL must be reported with the offending value.
+    /// The URL itself can contain secrets even when the relay is disabled.
     #[test]
-    fn unusable_relay_url_is_rejected_with_the_offending_value() {
+    fn unusable_relay_url_is_rejected_with_the_field_and_without_secrets() {
         let directory = tempfile::tempdir().unwrap();
         let repository = repository_for(&directory);
         std::fs::write(
@@ -246,8 +250,25 @@ enabled = true
         .unwrap();
 
         let error = repository.load().unwrap_err().to_string();
-        assert!(error.contains("not a relay"), "{error}");
+        assert!(error.contains("relays[0].url"), "{error}");
         assert!(error.contains("unusable"), "{error}");
+
+        let relay = RelayServer {
+            enabled: false,
+            ..RelayServer::new(
+                "https://relay.example.test/?token=private",
+                RelaySource::User,
+            )
+        };
+        let error = repository
+            .replace(std::slice::from_ref(&relay))
+            .unwrap_err();
+        assert!(!format!("{error:#}").contains("private"));
+        let file = std::fs::read_to_string(repository.path()).unwrap();
+        assert!(!file.contains("private"));
+        std::fs::write(repository.path(), file.replace("not a relay", &relay.url)).unwrap();
+        let error = repository.load().unwrap_err();
+        assert!(!format!("{error:#}").contains("private"));
     }
 
     #[test]
