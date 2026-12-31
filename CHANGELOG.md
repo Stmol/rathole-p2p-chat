@@ -25,7 +25,7 @@
 
 - The TUI now uses public Nostr accounts for adding friends and sharing IDs. Device menus show roles and local numbers. Existing device-only contacts remain available, but manual peer ID entry and copying have been removed.
 
-- **One-way upgrade to SQLite v4.** Local display names stay on this installation. Clients limited to v3 or earlier cannot reopen the upgraded database.
+- **One-way upgrade to SQLite v5.** Clients limited to v4 or earlier cannot reopen the database. The offline upgrade preserves local display names, device list approvals, confirmations and remaining retries. It leaves public profile publication and background refresh off.
 
 - **Profile compatibility.** Chat startup upgrades `config.toml` to v2 with [separate Nostr preferences](docs/development.md#nostr-preferences). SQLite retains discovery evidence and per-relay publication decisions. Earlier readers cannot open the upgraded files. Publication stays off until explicitly approved. CLI discovery still uses only the specified relay and never schedules retries.
 

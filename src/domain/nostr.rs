@@ -106,6 +106,16 @@ impl Relay {
         Ok(relay)
     }
 
+    /// Persistent consent cannot discard a hint's DNS restrictions or
+    /// record a one-shot destination's routing data.
+    pub(crate) fn ensure_persistable(&self) -> Result<()> {
+        ensure!(
+            Self::saved(self.as_str())? == *self,
+            "cannot persist a request-local relay hint"
+        );
+        Ok(())
+    }
+
     pub fn url(&self) -> &Url {
         &self.url
     }

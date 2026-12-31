@@ -573,3 +573,75 @@ async fn durable_retry_precedes_renewal_and_expiry_stops_wakeups() {
     worker.schedule(book.status_at(expired).unwrap().as_ref(), expired);
     assert!(worker.wake.is_none());
 }
+
+#[tokio::test]
+async fn metadata_consent_never_wakes_the_roster_worker_or_consumes_its_budget() {
+    use crate::storage::sqlite::discovery::Kind;
+    use nostr::event::{EventBuilder, FinalizeEvent};
+
+    let home = tempfile::tempdir().unwrap();
+    let mut book = open(&home);
+    let (_server, relay) = LocalRelay::start(book.current().unwrap().local.account()).await;
+    let relays = [relay];
+    configure(&mut book, &relays);
+    let now = Timestamp::from_secs(100);
+    let (identity, mut repo) = account::bootstrap(PROFILE, &book.lock).unwrap();
+    let event = EventBuilder::new(nostr::event::Kind::Metadata, "{}")
+        .custom_created_at(now)
+        .finalize(identity.authority.signer().unwrap())
+        .unwrap();
+    let approved = repo
+        .approve_publication(
+            book.current().unwrap(),
+            Kind::Metadata,
+            &serde_json::to_string(&event).unwrap(),
+            &relays,
+            true,
+            now,
+        )
+        .unwrap();
+    drop((repo, identity, book));
+
+    let mut app = Fixture::start(open(&home)).await;
+    assert!(app.session.profile.wake.is_none());
+    assert!(app.view().publication.is_none());
+    let book = &mut app.session.repository;
+    assert!(book.reserve_publication().unwrap().is_empty());
+    assert_eq!(book.current().unwrap(), &approved);
+    book.review_publication(relays.to_vec(), Retry::Once)
+        .unwrap()
+        .approve(book)
+        .unwrap();
+    drop(book.reserve_publication().unwrap());
+    app.close().await;
+
+    let mut app = Fixture::start(open(&home)).await;
+    app.advance().await;
+    assert!(app.session.profile.sending.is_empty());
+    let book = &mut app.session.repository;
+    assert_eq!(
+        book.publication_status().unwrap().unwrap().targets[0].attempts,
+        1
+    );
+    book.stop_publication().unwrap();
+    assert_eq!(
+        book.current()
+            .unwrap()
+            .discovery
+            .publication(Kind::Metadata),
+        approved.discovery.publication(Kind::Metadata)
+    );
+    configure(book, &[]);
+    configure(book, &relays);
+    app.close().await;
+    let book = open(&home);
+    let target = &book
+        .current()
+        .unwrap()
+        .discovery
+        .publication(Kind::Metadata)
+        .unwrap()
+        .targets[0];
+    assert!(!target.enabled);
+    assert_eq!(target.attempt, 0);
+}

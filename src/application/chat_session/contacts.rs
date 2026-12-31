@@ -13,7 +13,7 @@ use crate::{
         identity::{AccountId, PeerId},
     },
     network::chat::{ChatClient, PeerConnectionEvent},
-    storage::sqlite::{Edit, Snapshot},
+    storage::sqlite::{Edit, Snapshot, discovery::Kind},
     tui::{ContactView, DeliveryState, DeviceView},
 };
 
@@ -28,7 +28,11 @@ impl ContactRepository for ContactBook {
         self
     }
     fn has_publication(&self) -> anyhow::Result<bool> {
-        Ok(self.current()?.discovery.publication.is_some())
+        Ok(self
+            .current()?
+            .discovery
+            .publication(Kind::Roster)
+            .is_some())
     }
     fn apply(&mut self, edit: Edit) -> Result<(Contacts, Option<anyhow::Error>), WriteFailure> {
         let warning = self.write(|db, expected| db.apply(expected, edit))?;

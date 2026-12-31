@@ -1,9 +1,16 @@
+mod v4;
 use super::*;
 use crate::{
     domain::{contact::ContactKind, identity::AccountId},
     invitation::{request::Request, test_roster},
     network::identity::{generate_secret, peer_id_from_secret},
-    storage::{sqlite::Role, test_process},
+    storage::{
+        sqlite::{
+            Role,
+            discovery::{self, Kind::Roster},
+        },
+        test_process,
+    },
 };
 use nostr::{key::Keys, types::Timestamp};
 use rusqlite::params;
@@ -13,8 +20,17 @@ thread_local! {
     static FAILURE:Cell<Option<&'static str>> = const { Cell::new(None) };
 }
 
+pub(in crate::storage) fn diverge_after_commit() {
+    FAILURE.set(Some("diverge"));
+}
+
 pub(super) fn interrupt(db: &Connection, phase: &str) -> Result<()> {
     match FAILURE.get() {
+        Some("diverge") if phase == "committed" => {
+            FAILURE.set(None);
+            db.execute("UPDATE local SET display_name='Changed after commit'", [])?;
+            anyhow::bail!("injected ambiguous commit")
+        }
         Some("crash") if phase == "rewrite" => {
             db.cache_flush()?;
             std::process::exit(76)
@@ -39,6 +55,13 @@ pub(in crate::storage) fn empty_v3(path: &Path, local: &LocalIdentity) {
         .unwrap();
     schema::add_discovery(&db).unwrap();
     snapshot::read_v3(&db).unwrap();
+}
+
+pub(in crate::storage) fn empty_v4(path: &Path, local: &LocalIdentity) {
+    empty_v3(path, local);
+    let db = connect(path).unwrap();
+    schema::add_display_name(&db).unwrap();
+    snapshot::read_v4(&db).unwrap();
 }
 
 fn owner() -> LocalIdentity {
@@ -100,8 +123,7 @@ fn upgrade(dir: &Path, local: &LocalIdentity) -> Result<Repository> {
     })
 }
 
-#[test]
-fn each_role_preserves_history_and_distinct_grants() {
+fn roles() -> [LocalIdentity; 3] {
     let device = generate_secret();
     let keys = Keys::generate();
     let id = AccountId::from_public_key(keys.public_key()).unwrap();
@@ -116,7 +138,12 @@ fn each_role_preserves_history_and_distinct_grants() {
         Role::Pending(Request::create(id, &device).unwrap()),
     )
     .unwrap();
-    for local in [owner(), linked, pending] {
+    [owner(), linked, pending]
+}
+
+#[test]
+fn each_role_preserves_history_and_distinct_grants() {
+    for local in roles() {
         let dir = tempfile::tempdir().unwrap();
         let profile = ProfileLock::acquire(dir.path()).unwrap();
         let path = dir.path().join("store.db");
@@ -161,7 +188,7 @@ fn each_role_preserves_history_and_distinct_grants() {
 fn failed_rewrite_and_ambiguous_commit_reconcile_the_actual_database() {
     for (phase, message) in [
         ("rewrite", "verified intact SQLite v1"),
-        ("committed", "verified complete SQLite v4"),
+        ("committed", "verified complete SQLite v5"),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let profile = ProfileLock::acquire(dir.path()).unwrap();
@@ -310,31 +337,35 @@ fn decisions_changed_during_credential_check_are_never_overwritten() {
     );
 }
 
-/// Populate public evidence through the production codecs, then require the
-/// exact v3 manifest before exercising the one-way upgrade.
-fn v3_fixture(path: &Path) -> Snapshot {
+fn with_friend(repo: &mut Repository) -> Snapshot {
     use crate::{
-        domain::{account_profile::Outcome, nostr::Relay},
-        invitation::VerifiedInvitation,
+        domain::contact::Alias,
         network::{discovery::evidence::Evidence, nip05::Identifier},
-        storage::sqlite::evidence::Binding,
+        storage::sqlite::{Edit, evidence::Binding},
     };
     use nostr::event::{EventBuilder, FinalizeEvent, Kind};
 
-    let local = owner();
-    let Role::Owner(Some(json)) = local.role() else {
-        unreachable!()
-    };
-    let event = VerifiedInvitation::parse(json).unwrap();
     let now = Timestamp::from_secs(100);
-    let mut repo = Repository::create(path, &local).unwrap();
     let friend = Keys::generate();
     let peer = generate_secret();
-    let invitation = test_roster(&friend, &[&peer], &[], 100);
+    let removed = generate_secret();
+    let withdrawn = peer_id_from_secret(&generate_secret());
+    let invitation = test_roster(&friend, &[&peer, &removed], &[withdrawn], 100);
     let current = repo
         .accept_with_clock(invitation, || now, |_, _| Ok(()))
         .unwrap();
     let id = current.owner(&peer_id_from_secret(&peer)).unwrap().contact;
+    let grant = current.owner(&peer_id_from_secret(&removed)).unwrap();
+    let current = repo.apply(&current, Edit::Remove(grant.id)).unwrap();
+    let current = repo
+        .apply(
+            &current,
+            Edit::Rename(id, Alias::new("Private".into()).unwrap()),
+        )
+        .unwrap();
+    let current = repo
+        .apply(&current, Edit::Add(peer_id_from_secret(&removed)))
+        .unwrap();
     let account = AccountId::from_public_key(friend.public_key()).unwrap();
     let name = Identifier::parse("bob@example.test").unwrap();
     let profile = EventBuilder::new(
@@ -355,31 +386,77 @@ fn v3_fixture(path: &Path) -> Snapshot {
             Some(&Binding {
                 account,
                 name,
-                proof,
+                proof: proof.clone(),
             }),
         )
         .unwrap();
+    let competing = EventBuilder::new(Kind::Metadata, r#"{"name":"Other"}"#)
+        .custom_created_at(now)
+        .finalize(&friend)
+        .unwrap();
+    let conflict = Evidence::parse(account, &serde_json::to_string(&competing).unwrap()).unwrap();
+    repo.remember(&current, account, &[proof, conflict])
+        .unwrap()
+}
+
+fn with_consent(repo: &mut Repository, current: &Snapshot) -> Snapshot {
+    use crate::domain::{
+        account_profile::Outcome,
+        nostr::{NostrPolicy, NostrRow, Relay},
+        relay::RelaySource,
+    };
+    let Role::Owner(Some(json)) = current.local.role() else {
+        unreachable!()
+    };
+    let now = Timestamp::from_secs(100);
     let relays = [
         Relay::saved("wss://a.example/").unwrap(),
         Relay::saved("wss://b.example/").unwrap(),
+        Relay::saved("wss://c.example/").unwrap(),
+        Relay::saved("wss://d.example/").unwrap(),
     ];
     let mut current = repo
-        .approve_publication(&current, &event, &relays, true, now)
+        .approve_publication(current, Roster, json, &relays, true, now)
         .unwrap();
     for (relay, outcome) in relays.iter().zip([Outcome::Accepted, Outcome::Unconfirmed]) {
-        current = repo.reserve(&current, relay, now).unwrap();
+        current = repo.reserve(&current, Roster, relay, now).unwrap();
         let reservation = current
             .discovery
-            .publication
-            .as_ref()
+            .publication(Roster)
             .unwrap()
             .reservation(relay)
             .unwrap();
         current = repo
-            .finish_attempt(&current, &reservation, outcome, now)
+            .finish_attempt(&current, &reservation, outcome, Timestamp::from_secs(102))
             .unwrap();
     }
+    let current = repo.reserve(&current, Roster, &relays[2], now).unwrap();
+    let rows =
+        relays.map(|relay| NostrRow::new(relay.as_str(), RelaySource::User, true, true).unwrap());
+    let before = NostrPolicy::new(1, rows.to_vec()).unwrap();
+    let after = NostrPolicy::new(1, rows[..3].to_vec()).unwrap();
+    repo.restrict_publication(&current, &before, &after)
+        .unwrap()
+}
+
+fn restore_v4(path: &Path, current: &Snapshot) {
+    let db = connect(path).unwrap();
+    discovery::downgrade(&db, &current.discovery).unwrap();
+    db.execute_batch("DROP TABLE refresh_checks; DROP TABLE refresh_relays; DROP TABLE profiles;")
+        .unwrap();
+    db.pragma_update(None, "user_version", schema::V4_VERSION)
+        .unwrap();
+    assert_eq!(&snapshot::read_v4(&db).unwrap(), current);
+}
+
+/// Populate public evidence through the production codecs, then require the
+/// exact v3 manifest before exercising the one-way upgrade.
+fn v3_fixture(path: &Path) -> Snapshot {
+    let mut repo = Repository::create(path, &owner()).unwrap();
+    let current = with_friend(&mut repo);
+    let current = with_consent(&mut repo, &current);
     drop(repo);
+    restore_v4(path, &current);
     let db = connect(path).unwrap();
     db.execute("ALTER TABLE local DROP COLUMN display_name", [])
         .unwrap();
@@ -429,19 +506,22 @@ fn check_profile_upgrade(fixture: fn(&Path) -> Snapshot, version: i64) {
                 let db = connect(&path).unwrap();
                 assert_eq!(schema::version(&db).unwrap(), version);
                 let retained = match Source::read(&db).unwrap() {
-                    Source::V2(snapshot) | Source::V3(snapshot) => snapshot,
+                    Source::V2(snapshot) | Source::V3(snapshot) | Source::V4(snapshot) => snapshot,
                     Source::V1(_) => panic!("contact identities lost"),
                 };
                 assert_eq!(*retained, original);
                 drop(attempt().unwrap());
             }
             Some(_) => assert!(
-                format!("{:#}", result.err().unwrap()).contains("verified complete SQLite v4")
+                format!("{:#}", result.err().unwrap()).contains("verified complete SQLite v5")
             ),
         }
         let mut repo = Repository::open(&path).unwrap();
         assert_eq!(repo.load().unwrap(), original);
-        assert!(original.display_name.is_none());
+        assert_eq!(
+            original.display_name.is_some(),
+            version == schema::V4_VERSION
+        );
         let name = Alias::new("New name".into()).unwrap();
         let saved = repo.set_display_name(&original, name.clone()).unwrap();
         original.display_name = Some(name);

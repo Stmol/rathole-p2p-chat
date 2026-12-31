@@ -6,9 +6,10 @@ use std::{fs, path::Path, time::Duration};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, MAIN_DB, OpenFlags, limits::Limit, params};
 
-use super::{LocalIdentity, Role, discovery};
+use super::{LocalIdentity, Role, discovery, evidence, profiles};
 
-pub(super) const VERSION: i64 = 4;
+pub(super) const VERSION: i64 = 5;
+pub(super) const V4_VERSION: i64 = 4;
 pub(super) const V3_VERSION: i64 = 3;
 pub(super) const V2_VERSION: i64 = 2;
 pub(super) const LEGACY: i64 = 1;
@@ -100,7 +101,8 @@ pub(super) fn install_v2(db: &Connection, local: &LocalIdentity) -> Result<()> {
 pub(super) fn install(db: &Connection, local: &LocalIdentity) -> Result<()> {
     install_v2(db, local)?;
     add_discovery(db)?;
-    add_display_name(db)
+    add_display_name(db)?;
+    add_public_profiles(db, &discovery::State::default())
 }
 
 pub(super) fn add_discovery(db: &Connection) -> Result<()> {
@@ -113,6 +115,13 @@ const DISPLAY_NAME: &str = "display_name TEXT";
 
 pub(super) fn add_display_name(db: &Connection) -> Result<()> {
     db.execute(&format!("ALTER TABLE local ADD COLUMN {DISPLAY_NAME}"), [])?;
+    db.pragma_update(None, "user_version", V4_VERSION)?;
+    Ok(())
+}
+
+pub(super) fn add_public_profiles(db: &Connection, verified: &discovery::State) -> Result<()> {
+    discovery::upgrade(db, verified)?;
+    profiles::install(db)?;
     db.pragma_update(None, "user_version", VERSION)?;
     Ok(())
 }
@@ -135,6 +144,10 @@ pub(super) fn verify(db: &Connection) -> Result<()> {
     verify_profile(db, VERSION)
 }
 
+pub(super) fn verify_v4(db: &Connection) -> Result<()> {
+    verify_profile(db, V4_VERSION)
+}
+
 pub(super) fn verify_v3(db: &Connection) -> Result<()> {
     verify_profile(db, V3_VERSION)
 }
@@ -144,7 +157,7 @@ fn verify_profile(db: &Connection, version: i64) -> Result<()> {
     // SQLite inserts the new column immediately before the final closing
     // parenthesis, retaining the whitespace of the historical definition.
     let updated;
-    if version == VERSION {
+    if version >= V4_VERSION {
         let local = tables
             .iter_mut()
             .find(|row| row.0 == "local")
@@ -153,7 +166,13 @@ fn verify_profile(db: &Connection, version: i64) -> Result<()> {
         updated = format!("{columns}, {DISPLAY_NAME}){suffix}");
         local.1 = &updated;
     }
-    tables.extend(discovery::TABLES);
+    if version == VERSION {
+        tables.extend(evidence::TABLES);
+        tables.extend(discovery::V5_TABLES);
+        tables.extend(profiles::TABLES);
+    } else {
+        tables.extend(discovery::TABLES);
+    }
     tables.sort_unstable_by_key(|row| row.0);
     verify_schema(db, version, &tables, &INDEXES)
 }

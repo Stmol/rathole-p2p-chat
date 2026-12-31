@@ -16,6 +16,7 @@ mod decisions;
 pub mod discovery;
 pub(crate) mod evidence;
 mod ownership;
+pub mod profiles;
 pub(super) mod schema;
 mod snapshot;
 #[cfg(test)]
@@ -33,6 +34,10 @@ use crate::{
     domain::identity::{AccountId, PeerId},
     invitation::{MAX_EVENT_BYTES, VerifiedInvitation, canonical_peer, request::Request},
 };
+
+fn seconds(time: nostr::types::Timestamp) -> Result<i64> {
+    i64::try_from(time.as_secs()).with_context(|| format!("timestamp {time} outside SQLite range"))
+}
 
 /// Public proof bytes, without file delimiters. A pending request proves
 /// device consent only and cannot accompany contact decisions.
@@ -153,6 +158,7 @@ pub struct Snapshot {
     permissions: BTreeMap<PeerId, Grant>,
     counters: (i64, i64),
     pub(crate) discovery: discovery::State,
+    pub profiles: profiles::State,
 }
 
 impl Snapshot {

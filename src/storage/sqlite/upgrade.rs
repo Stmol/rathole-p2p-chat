@@ -1,6 +1,9 @@
 //! Schema conversion is separate from adoption. An older candidate stays byte
 //! identical until its recorded digest is retired. Only the holder of both
-//! profile locks can request conversion of an adopted file.
+//! profile locks can request conversion of an adopted file. Only a verified
+//! legacy roster decision can seed publication. Profiles and refresh start
+//! empty. Compare all decisions, including endpoint ownership, before commit
+//! and again after reopening under both locks.
 
 #[cfg(test)]
 pub(in crate::storage) mod tests;
@@ -25,7 +28,7 @@ pub(in crate::storage) fn current(path: &Path) -> Result<Option<Repository>> {
     let db = connect(path)?;
     if matches!(
         schema::version(&db)?,
-        schema::LEGACY | schema::V2_VERSION | schema::V3_VERSION
+        schema::LEGACY | schema::V2_VERSION | schema::V3_VERSION | schema::V4_VERSION
     ) {
         return Ok(None);
     }
@@ -43,6 +46,10 @@ fn initial_projection(candidate: Snapshot) -> Result<Projection> {
     ensure!(
         candidate.discovery == Default::default(),
         "unexpected discovery history in migration candidate"
+    );
+    ensure!(
+        candidate.profiles == Default::default(),
+        "unexpected public profile data in migration candidate"
     );
     let contacts = candidate
         .approvals
@@ -80,6 +87,7 @@ pub(in crate::storage) fn projection(path: &Path) -> Result<Projection> {
         schema::LEGACY => snapshot::read_v1(&tx)?,
         schema::V2_VERSION => initial_projection(snapshot::read_v2(&tx)?)?,
         schema::V3_VERSION => initial_projection(snapshot::read_v3(&tx)?)?,
+        schema::V4_VERSION => initial_projection(snapshot::read_v4(&tx)?)?,
         schema::VERSION => initial_projection(snapshot::read(&tx)?)?,
         version => anyhow::bail!("unsupported SQLite schema version {version}"),
     };
@@ -94,6 +102,7 @@ enum Source {
     V1(Projection),
     V2(Box<Snapshot>),
     V3(Box<Snapshot>),
+    V4(Box<Snapshot>),
 }
 
 impl Source {
@@ -102,6 +111,7 @@ impl Source {
             schema::LEGACY => Ok(Self::V1(snapshot::read_v1(db)?)),
             schema::V2_VERSION => Ok(Self::V2(Box::new(snapshot::read_v2(db)?))),
             schema::V3_VERSION => Ok(Self::V3(Box::new(snapshot::read_v3(db)?))),
+            schema::V4_VERSION => Ok(Self::V4(Box::new(snapshot::read_v4(db)?))),
             version => anyhow::bail!("unexpected SQLite upgrade source version {version}"),
         }
     }
@@ -109,7 +119,7 @@ impl Source {
     fn local(&self) -> &LocalIdentity {
         match self {
             Self::V1(source) => &source.local,
-            Self::V2(source) | Self::V3(source) => &source.local,
+            Self::V2(source) | Self::V3(source) | Self::V4(source) => &source.local,
         }
     }
 }
@@ -127,11 +137,14 @@ fn convert(db: &mut Connection, source: &Source, proposed: &mut Option<Snapshot>
                 schema::install(&tx, &source.local)?;
                 snapshot::populate(&tx, source)?
             }
-            Source::V2(previous) | Source::V3(previous) => {
+            Source::V2(previous) | Source::V3(previous) | Source::V4(previous) => {
                 if matches!(source, Source::V2(_)) {
                     schema::add_discovery(&tx)?;
                 }
-                schema::add_display_name(&tx)?;
+                if !matches!(source, Source::V4(_)) {
+                    schema::add_display_name(&tx)?;
+                }
+                schema::add_public_profiles(&tx, &previous.discovery)?;
                 let upgraded = snapshot::read(&tx)?;
                 ensure!(
                     &upgraded == previous.as_ref(),
@@ -142,7 +155,9 @@ fn convert(db: &mut Connection, source: &Source, proposed: &mut Option<Snapshot>
         };
         if matches!(source, Source::V1(_)) {
             ensure!(
-                next.discovery == Default::default() && next.display_name.is_none(),
+                next.discovery == Default::default()
+                    && next.profiles == Default::default()
+                    && next.display_name.is_none(),
                 "upgrade created unexpected profile data"
             );
         }

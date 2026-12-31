@@ -220,8 +220,7 @@ fn withdrawal_and_file_outcomes_match_reopened_decisions() {
             .current()
             .unwrap()
             .discovery
-            .publication
-            .as_ref()
+            .publication(Kind::Roster)
             .unwrap();
         assert_eq!(
             publication.targets[0].enabled,
@@ -465,6 +464,8 @@ async fn opt_out_deselection_and_expiry_prevent_dispatch_without_granting_new_co
     assert!(book.reserve_at(at(105)).unwrap().is_empty());
     let proof = approve(&mut book, &relays, Retry::Once);
     let expires = VerifiedInvitation::parse(&proof).unwrap().expires_at();
+    drop(book);
+    let mut book = open(&home);
     assert_eq!(
         book.status_at(at(expires - 86_400))
             .unwrap()

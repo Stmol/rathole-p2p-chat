@@ -23,7 +23,10 @@ use crate::{
     storage::{
         ProfileLock, StorageProfile, account,
         settings::{NostrSave, SettingsStore},
-        sqlite::{LocalIdentity, Role, Snapshot, discovery::Reservation},
+        sqlite::{
+            LocalIdentity, Role, Snapshot,
+            discovery::{Kind, Reservation},
+        },
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -130,7 +133,12 @@ impl ContactBook {
 
     fn reconcile_publication(&mut self) -> Result<NostrPolicy> {
         let settings = policy(&self.lock, self.profile)?;
-        if self.current()?.discovery.publication.is_some() {
+        if self
+            .current()?
+            .discovery
+            .publication(Kind::Roster)
+            .is_some()
+        {
             self.offline(|db, expected| db.restrict_publication(expected, &settings, &settings))?;
         }
         Ok(settings)
@@ -188,11 +196,16 @@ impl ContactBook {
 
     pub fn stop_publication(&mut self) -> Result<()> {
         self.cancel_publications();
-        self.offline(|db, expected| db.revoke_publication(expected))
+        self.offline(|db, expected| db.revoke_publication(expected, Kind::Roster))
     }
 
     pub fn publication_status(&mut self) -> Result<Option<Status>> {
-        if self.current()?.discovery.publication.is_none() {
+        if self
+            .current()?
+            .discovery
+            .publication(Kind::Roster)
+            .is_none()
+        {
             return Ok(None);
         }
         self.reconcile_publication()?;
@@ -201,7 +214,7 @@ impl ContactBook {
 
     pub(in crate::application) fn status_at(&self, now: Timestamp) -> Result<Option<Status>> {
         let snapshot = self.current()?;
-        let Some(job) = &snapshot.discovery.publication else {
+        let Some(job) = snapshot.discovery.publication(Kind::Roster) else {
             return Ok(None);
         };
         let Role::Owner(Some(proof)) = snapshot.local.role() else {
@@ -272,12 +285,11 @@ impl ContactBook {
         let mut work = Vec::new();
         for row in status.targets {
             if row.due.is_some_and(|time| time <= now) {
-                self.offline(|db, expected| db.reserve(expected, &row.relay, now))?;
+                self.offline(|db, expected| db.reserve(expected, Kind::Roster, &row.relay, now))?;
                 let reservation = self
                     .current()?
                     .discovery
-                    .publication
-                    .as_ref()
+                    .publication(Kind::Roster)
                     .expect("committed publication reservation")
                     .reservation(&row.relay)?;
                 let (sender, cancel) = watch::channel(());
@@ -373,7 +385,8 @@ impl Review {
         book.offline(|db, expected| {
             db.approve_publication(
                 expected,
-                &self.event,
+                Kind::Roster,
+                &self.event.json(),
                 &self.relays,
                 self.retry == Retry::RetryTransient,
                 now,
@@ -491,13 +504,13 @@ pub struct Receipt {
 
 impl Receipt {
     pub fn relay(&self) -> &Relay {
-        &self.reservation.relay
+        self.reservation.relay()
     }
 }
 
 impl Submission {
     pub fn relay(&self) -> &Relay {
-        &self.reservation.relay
+        self.reservation.relay()
     }
 
     async fn eligible(&self, clock: fn() -> Timestamp) -> Result<VerifiedInvitation> {
@@ -513,12 +526,11 @@ impl Submission {
             drop(identity);
             snapshot
                 .discovery
-                .publication
-                .as_ref()
+                .publication(Kind::Roster)
                 .context("publication consent withdrawn")?
                 .pending(&reservation)?;
             ensure!(
-                policy(&lock, profile)?.can_publish(&reservation.relay),
+                policy(&lock, profile)?.can_publish(reservation.relay()),
                 "publication relay disabled"
             );
             Ok(event)

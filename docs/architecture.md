@@ -60,6 +60,20 @@ Both profiles refuse to create a replacement device when a public account pin ex
 
 ## Profile and publication
 
+After adoption, SQLite upgrades run offline under both locks. The writer
+rechecks the verified source in an immediate transaction, compares all
+decisions and endpoint owners before commit, then reopens and compares
+again. In v5, each publication kind has its own generation, exact approved
+event and per-relay reservations. Only kind 32187 inherits old consent
+and only that kind participates in application retries.
+
+The signed profile cache is independent of discovery history, private
+names, aliases and approved events. The repository permits a cache entry
+for an established local account or an active verified friend. Removing
+the final grant clears that friend's cache and refresh schedule atomically.
+Refresh destinations require their own consent. The repository stores
+these decisions without starting a background fetch.
+
 The session owns one locked `ContactBook`. It serializes name edits, roster issuance, approval, reservation, opt-out and receipt writes with contact edits. The verified local name belongs to this installation only. Startup drops the signing authority before starting chat. Primary operations reacquire credentials under the existing lock only for local checks and signing. Neither a pending review nor a socket retains a signer. A linked device can share the account and edit its name but has no owner controls.
 
 The TUI receives a public snapshot. The application keeps one consumable review, identified separately for sharing and publication. Replacing or dismissing it drops pending hint validation. Only selected public candidates undergo DNS checks. Confirmation must match the request, account and ordered selection. The session owns one lazy clipboard for all copies. A bare npub needs no network access.

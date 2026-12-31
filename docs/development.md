@@ -142,15 +142,22 @@ use mode `0600`.
    `profile-migration.json` as a completion record. Keep it and the marker
    with the database. Relay settings and `config.initialized` stay separate.
 
-**Existing SQLite profiles** upgrade to schema v4. Fresh profiles
-start at v4. The `sqlite-v1` marker still records the original switch to
+**Existing SQLite profiles** upgrade to schema v5. Fresh profiles
+start at v5. The `sqlite-v1` marker still records the original switch to
 SQLite and stays unchanged. Rathole finishes any interrupted adoption
 before upgrading the installed database. Under both locks it verifies the
 old schema, decisions and credentials. It assigns local contact and grant
 IDs for v1 or preserves every existing ID, counter and alias. Upgrading
-v1 or v2 creates empty discovery tables. Upgrading v3 preserves signed
-evidence, address bindings, consent, publication attempts and acknowledgements.
-The same transaction adds an unset local name to the account record.
+v1 or v2 creates empty discovery history. Upgrading v3 or v4 preserves
+signed evidence and address bindings. A v4 local name stays private.
+Earlier versions start with no name.
+
+The upgrade works offline and leaves relay settings and credentials intact.
+Only existing device list consent carries over to kind 32187, with the
+exact signed bytes, disabled destinations, attempts, acknowledgements
+and retry timing. Stopped publication stays stopped. Kind 0 publication
+and background refresh start off, even if a signed address proof exists.
+The profile cache and scheduled checks start empty.
 Rathole reopens the database and compares the complete result before use.
 Independent devices stay independent, including those in an old signed
 roster. The settings file upgrades independently.
@@ -170,11 +177,11 @@ verification. If Rathole reports changed sources, conflicting artifacts or
 an incomplete database, leave the files in place. Never promote staging
 files manually, delete journals or clear markers to force a new import.
 
-If an upgrade error reports an intact v1, v2 or v3 database, restarting retries
-the upgrade. If the error reports a verified complete v4 database after
+If an upgrade error reports an intact v1–v4 database, restarting retries
+the upgrade. If the error reports a verified complete v5 database after
 an uncertain commit, restarting continues with that database. If neither
 state can be verified, keep the profile offline and follow the recovery
-instructions below. Older clients cannot open v4.
+instructions below. Clients limited to v4 or earlier cannot open v5.
 
 **After adoption**, a missing database, inconsistent evidence or lost
 credentials stops startup. With all clients stopped, restore only a verified

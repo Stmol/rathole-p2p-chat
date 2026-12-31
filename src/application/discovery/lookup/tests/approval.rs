@@ -210,6 +210,7 @@ fn named_conversion_is_atomic_and_accepted_withdrawal_survives_restart() {
                 withdrawn.clone().confirm(account, now)?,
                 action,
                 None,
+                None,
                 || now,
             )?;
             Err(UncertainCommit {

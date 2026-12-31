@@ -121,7 +121,7 @@ impl Repository {
                         .find(|grant| grant.id == id)
                         .with_context(|| format!("unknown grant {}", id.get()))?;
                     db.execute("DELETE FROM grants WHERE id=?1", [id.get()])?;
-                    retire_independent(db, grant.contact)?;
+                    retire_if_inactive(db, grant.contact)?;
                 }
                 Edit::RemoveContact(id) => {
                     ensure!(
@@ -129,7 +129,7 @@ impl Repository {
                         "no active grants for contact {}",
                         id.get()
                     );
-                    retire_independent(db, id)?;
+                    retire_if_inactive(db, id)?;
                 }
                 Edit::Rename(id, alias) => set_alias(db, id, Some(alias.as_str()))?,
                 Edit::ClearAlias(id) => set_alias(db, id, None)?,
@@ -192,9 +192,23 @@ fn set_alias(db: &Connection, id: ContactId, alias: Option<&str>) -> Result<()> 
     Ok(())
 }
 
-fn retire_independent(db: &Connection, contact: ContactId) -> Result<()> {
+fn retire_if_inactive(db: &Connection, contact: ContactId) -> Result<()> {
+    if db
+        .prepare("SELECT 1 FROM grants WHERE contact=?1")?
+        .exists([contact.get()])?
+    {
+        return Ok(());
+    }
     db.execute(
-        "DELETE FROM discovery_bindings WHERE contact=?1 AND NOT EXISTS (SELECT 1 FROM grants WHERE contact=?1)",
+        "DELETE FROM profiles WHERE account=(SELECT account FROM contacts WHERE id=?1)",
+        [contact.get()],
+    )?;
+    db.execute(
+        "DELETE FROM refresh_checks WHERE contact=?1",
+        [contact.get()],
+    )?;
+    db.execute(
+        "DELETE FROM discovery_bindings WHERE contact=?1",
         [contact.get()],
     )?;
     db.execute(

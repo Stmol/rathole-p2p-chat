@@ -22,9 +22,9 @@ The first client is a Rust terminal application. Future compatible clients may b
 that opens your identity moves public account data and contacts into
 `rathole.db`. Rathole verifies existing permissions and saves the original
 public files in `legacy-backup/`. Older clients cannot open the migrated
-account. Existing SQLite profiles upgrade to schema v4. Chat startup
+account. Existing SQLite profiles upgrade offline to schema v5. Chat startup
 also upgrades `config.toml` to version 2. Clients limited to SQLite
-schema v3 or earlier, or TOML v1, cannot read the corresponding upgraded file.
+schema v4 or earlier, or TOML v1, cannot read the corresponding upgraded file.
 Keep using the current client and see
 [profile migration and recovery](docs/development.md#profile-migration-and-recovery)
 if startup fails.

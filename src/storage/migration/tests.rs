@@ -133,13 +133,20 @@ fn adopted_v1(path: &Path) {
 
 #[test]
 fn older_candidates_are_retired_before_upgrade() {
-    for (phase, v3) in [
-        ("staging", false),
-        ("verified", false),
-        ("installed", false),
-        ("marker", false),
-        ("verified", true),
-        ("marker", true),
+    use super::upgrade::tests::{empty_v3, empty_v4, fixture};
+    for (phase, create) in [
+        (
+            "staging",
+            fixture as fn(&Path, &crate::storage::sqlite::LocalIdentity),
+        ),
+        ("verified", fixture),
+        ("installed", fixture),
+        ("marker", fixture),
+        ("verified", empty_v3),
+        ("marker", empty_v3),
+        ("staging", empty_v4),
+        ("verified", empty_v4),
+        ("marker", empty_v4),
     ] {
         let home = tempfile::tempdir().unwrap();
         let path = home.path();
@@ -162,11 +169,7 @@ fn older_candidates_are_retired_before_upgrade() {
         } else {
             DATABASE
         });
-        if v3 {
-            upgrade::tests::empty_v3(&candidate, &local);
-        } else {
-            upgrade::tests::fixture(&candidate, &local);
-        }
+        create(&candidate, &local);
         let digest = files::digest(&candidate).unwrap();
         let progress = if phase == "staging" {
             Phase::Staging(evidence)
@@ -186,13 +189,51 @@ fn older_candidates_are_retired_before_upgrade() {
         assert!(complete(path).unwrap());
         assert_eq!(files::digest(&path.join(DATABASE)).unwrap(), digest);
         assert!(!path.join(ROSTER).exists());
+        let progress = fs::read(path.join(PROGRESS)).unwrap();
+        fs::write(path.join("config.toml"), "untouched").unwrap();
         assert_eq!(launch(path).unwrap().account_id, id);
         let mut repo = repository(path).unwrap();
         let current = repo.load().unwrap();
         assert_eq!(current.local, local);
         assert!(current.display_name.is_none());
+        assert_eq!(current.profiles, Default::default());
+        assert_eq!(current.discovery, Default::default());
+        assert_eq!(launch(path).unwrap().account_id, id);
+        assert_eq!(fs::read(path.join(PROGRESS)).unwrap(), progress);
+        assert_eq!(fs::read(path.join(MARKER)).unwrap(), ADOPTED.as_bytes());
+        assert_eq!(fs::read(path.join("config.toml")).unwrap(), b"untouched");
         assert!(complete(path).unwrap());
     }
+}
+
+#[test]
+fn inconsistent_reopen_stops_bootstrap_without_repairing_or_replacing_credentials() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path();
+    let lock = ProfileLock::acquire(path).unwrap();
+    let stores = Credentials {
+        device: Box::<MemoryDevice>::default(),
+        owner: OwnerStore::Memory(Default::default()),
+    };
+    let plan = stores.plan(path).unwrap();
+    stores.device.save(&plan.new_device.unwrap()).unwrap();
+    stores.owner.save(&plan.new_owner.unwrap()).unwrap();
+    let database = path.join(DATABASE);
+    upgrade::tests::empty_v4(&database, &plan.local);
+    write_public(&path.join(MARKER), ADOPTED.as_bytes()).unwrap();
+    record(path, Phase::Complete).unwrap();
+    // MemoryDevice rejects a second save. Trap any owner write as well.
+    STOP.set(Some("save-owner"));
+    upgrade::tests::diverge_after_commit();
+    let error = normal(&lock, &stores).err().unwrap();
+    assert!(format!("{error:#}").contains("reopened SQLite upgrade differs"));
+    assert_eq!(STOP.take(), Some("save-owner"));
+    let stored = Repository::open(&database).unwrap().load().unwrap();
+    assert_eq!(stored.local, plan.local);
+    assert_eq!(
+        stored.display_name.unwrap().as_str(),
+        "Changed after commit"
+    );
 }
 
 #[test]
@@ -590,7 +631,11 @@ fn unverified_candidate_must_have_no_extra_identity_history() {
             .execute_batch(sql)
             .unwrap()
     };
-    edit("UPDATE local SET display_name='unexpected'");
+    edit("INSERT INTO refresh_relays(relay) VALUES('wss://unexpected.example/')");
+    assert!(
+        format!("{:#}", launch(path).err().unwrap()).contains("unexpected public profile data")
+    );
+    edit("DELETE FROM refresh_relays; UPDATE local SET display_name='unexpected'");
     assert!(launch(path).is_err());
     edit("UPDATE local SET display_name=NULL; UPDATE contacts SET alias='unexpected'");
     assert!(launch(path).is_err());

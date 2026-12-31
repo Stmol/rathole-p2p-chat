@@ -342,7 +342,7 @@ impl SettingsStore {
             .restrict_publication(expected, self.settings().nostr(), policy.nostr())
             .context("could not reconcile publication permissions")?;
         // Restriction can only change enabled targets to disabled.
-        let withdrawn = committed.discovery.publication != expected.discovery.publication;
+        let withdrawn = committed.discovery != expected.discovery;
         let file = if self.settings().nostr() == policy.nostr() {
             Ok(None)
         } else {

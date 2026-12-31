@@ -546,9 +546,14 @@ impl Decision {
                 }
                 ApprovalAction::Add
                 | ApprovalAction::Update(_)
-                | ApprovalAction::AlreadyAdded(_) => {
-                    db.accept_reviewed(current, confirmed, action, review.binding.as_ref(), now)
-                }
+                | ApprovalAction::AlreadyAdded(_) => db.accept_reviewed(
+                    current,
+                    confirmed,
+                    action,
+                    review.binding.as_ref(),
+                    None,
+                    now,
+                ),
             }
         })
     }

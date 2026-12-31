@@ -6,7 +6,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use anyhow::{Context, Result, ensure};
 use rusqlite::Connection;
 
-use super::{Approval, LocalIdentity, Projection, Role, Snapshot, discovery, ownership, schema};
+use super::{
+    Approval, LocalIdentity, Projection, Role, Snapshot, discovery, ownership, profiles, schema,
+};
 use crate::{
     domain::contact::{Alias, ContactId, ContactKind, Grant, GrantId, LocalContact},
     domain::identity::AccountId,
@@ -119,7 +121,21 @@ fn projection(db: &Connection, grants_query: &str) -> Result<Projection> {
 
 pub(super) fn read(db: &Connection) -> Result<Snapshot> {
     schema::verify(db)?;
-    let mut snapshot = profile(db)?;
+    let mut snapshot = named_contacts(db)?;
+    snapshot.discovery = discovery::read(db, &snapshot)?;
+    snapshot.profiles = profiles::read(db, &snapshot)?;
+    Ok(snapshot)
+}
+
+pub(super) fn read_v4(db: &Connection) -> Result<Snapshot> {
+    schema::verify_v4(db)?;
+    let mut snapshot = named_contacts(db)?;
+    snapshot.discovery = discovery::read_legacy(db, &snapshot)?;
+    Ok(snapshot)
+}
+
+fn named_contacts(db: &Connection) -> Result<Snapshot> {
+    let mut snapshot = contacts(db)?;
     let text: Option<String> =
         db.query_row("SELECT display_name FROM local WHERE id=1", [], |row| {
             row.get(0)
@@ -146,12 +162,8 @@ pub(super) fn check_name(name: &Alias, local: &LocalIdentity) -> Result<()> {
 
 pub(super) fn read_v3(db: &Connection) -> Result<Snapshot> {
     schema::verify_v3(db)?;
-    profile(db)
-}
-
-fn profile(db: &Connection) -> Result<Snapshot> {
     let mut snapshot = contacts(db)?;
-    snapshot.discovery = discovery::read(db, &snapshot)?;
+    snapshot.discovery = discovery::read_legacy(db, &snapshot)?;
     Ok(snapshot)
 }
 
@@ -257,6 +269,7 @@ fn contacts(db: &Connection) -> Result<Snapshot> {
         permissions,
         counters,
         discovery: discovery::State::default(),
+        profiles: profiles::State::default(),
     })
 }
 

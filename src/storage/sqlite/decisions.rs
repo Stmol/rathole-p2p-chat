@@ -4,7 +4,10 @@
 use anyhow::{Context, Result, ensure};
 use nostr::types::Timestamp;
 
-use super::{LocalIdentity, Repository, Role, Snapshot, evidence::Binding, ownership, schema};
+use super::{
+    LocalIdentity, Repository, Role, Snapshot, discovery, evidence::Binding, ownership,
+    profiles::CachedProfile, schema,
+};
 use crate::{
     domain::{
         contact::{Alias, ApprovalAction, ApprovalRefusal, ContactKind},
@@ -58,7 +61,7 @@ impl Repository {
             "active device-only contact; separate conversion approval is required"
         );
         before_save(&next, &restored)?;
-        self.save_approval(&expected, &next, action, None, now)
+        self.save_approval(&expected, &next, action, None, None, now)
     }
 
     pub(crate) fn accept_reviewed(
@@ -67,12 +70,13 @@ impl Repository {
         invitation: ConfirmedInvitation,
         action: ApprovalAction,
         binding: Option<&Binding>,
+        profile: Option<&CachedProfile>,
         now: impl Fn() -> Timestamp,
     ) -> Result<Snapshot> {
         let next = invitation
             .into_verified(now())
             .context(ApprovalRefusal::Stale)?;
-        self.save_approval(expected, &next, action, binding, now)
+        self.save_approval(expected, &next, action, binding, profile, now)
     }
 
     fn save_approval(
@@ -81,6 +85,7 @@ impl Repository {
         next: &VerifiedInvitation,
         action: ApprovalAction,
         binding: Option<&Binding>,
+        profile: Option<&CachedProfile>,
         now: impl Fn() -> Timestamp,
     ) -> Result<Snapshot> {
         self.edit(|db, current| {
@@ -96,6 +101,13 @@ impl Repository {
             };
             if let Some(binding) = binding {
                 binding.save(db, current, id)?;
+            }
+            if let Some(profile) = profile {
+                ensure!(
+                    profile.metadata().account() == next.account(),
+                    "profile belongs to another account"
+                );
+                profile.save(db, current)?;
             }
             Ok(())
         })
@@ -208,7 +220,10 @@ impl Repository {
                     anyhow::bail!("profile has signed roster history; use a clean profile")
                 }
             }
-            // A pending device cannot inherit the prior owner's local name.
+            // A pending device cannot inherit the prior owner's profile or consent.
+            discovery::invalidate(db, discovery::Kind::Metadata)?;
+            db.execute("DELETE FROM profiles", [])?;
+            db.execute("DELETE FROM refresh_relays", [])?;
             db.execute("UPDATE local SET display_name=NULL WHERE id=1", [])?;
             schema::save_identity(db, &pending)
         })
@@ -269,7 +284,7 @@ impl Repository {
                 event.ensure_successor(&prior)?;
             }
             // A new signed roster never inherits a previous release decision.
-            super::discovery::invalidate(db)?;
+            discovery::invalidate(db, discovery::Kind::Roster)?;
             schema::save_identity(db, &next)
         })
         .map(drop)
