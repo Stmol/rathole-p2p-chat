@@ -48,6 +48,8 @@ Reliability and transport-selection work for the alpha line.
 
 ### Fixed
 
+- The TUI now attempts to restore the screen, cursor, paste mode and raw mode even when startup fails or a panic unwinds. Cleanup errors no longer prevent later restoration steps.
+
 - Two clients that both failed their single startup dial could remain permanently disconnected, because neither side ever dialed again and recovery depended entirely on the remote peer.
 - Simultaneous dials no longer cause both clients to close each other's primary after ten seconds. One side waits for the other to select the surviving connection. A close during delivery preserves a live alternative for the next text. The interrupted text is never replayed.
 - A restarted peer can replace a stale connection even while it still reports a route. Outbound dials wait for QUIC handshake confirmation within the existing time limit. A working connection can survive a temporary lack of route selection after the peer changes UDP ports.

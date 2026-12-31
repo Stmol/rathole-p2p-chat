@@ -11,6 +11,7 @@ mod config;
 mod input;
 mod layout;
 mod model;
+mod session;
 mod theme;
 mod ui;
 
@@ -21,11 +22,7 @@ use std::{
 
 use crate::logging::{self, LogFields};
 use anyhow::Result;
-use crossterm::{
-    event::{self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyEventKind},
-    execute,
-    terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
-};
+use crossterm::event::{self, Event, KeyEventKind};
 use ratatui::{Terminal, backend::CrosstermBackend};
 use tokio::sync::mpsc::error::TrySendError;
 
@@ -34,40 +31,21 @@ pub(crate) use model::{ContactView, DeliveryState, RelayView, TuiData};
 
 /// Runs the terminal UI until the application requests quit.
 ///
-/// Enables raw mode and the alternate screen, runs the event loop, and restores
-/// terminal state on every exit path. `created` selects the first-run identity
+/// `created` selects the first-run identity
 /// modal; the session bridge remains responsible for interpreting effects.
+///
+/// # Errors
+/// Reports setup, event loop and restoration failures together.
 pub(crate) fn run(
     data: TuiData,
     effect_tx: tokio::sync::mpsc::Sender<UiEffect>,
     command_rx: std::sync::mpsc::Receiver<UiCommand>,
     created: bool,
 ) -> Result<()> {
-    enable_raw_mode()?;
-
-    let mut stdout = io::stdout();
-    if let Err(error) = execute!(stdout, EnterAlternateScreen, EnableBracketedPaste) {
-        let _ = disable_raw_mode();
-        return Err(error.into());
-    }
-
-    let backend = CrosstermBackend::new(stdout);
-    let mut terminal = match Terminal::new(backend) {
-        Ok(terminal) => terminal,
-        Err(error) => {
-            let _ = disable_raw_mode();
-            return Err(error.into());
-        }
-    };
-
-    let result = run_loop(&mut terminal, data, effect_tx, command_rx, created);
-    let restore_result = restore_terminal(&mut terminal);
-
-    match (result, restore_result) {
-        (Err(error), _) => Err(error),
-        (Ok(()), Err(error)) => Err(error.into()),
-        (Ok(()), Ok(())) => Ok(()),
-    }
+    session::run(|| {
+        let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+        run_loop(&mut terminal, data, effect_tx, command_rx, created)
+    })
 }
 
 fn run_loop(
@@ -204,13 +182,6 @@ fn dispatch_effect(app: &mut TuiApp, effect_tx: &tokio::sync::mpsc::Sender<UiEff
         },
         _ => UiCommand::ShowStatus(message.to_owned()),
     });
-}
-
-fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::Result<()> {
-    let _ = execute!(terminal.backend_mut(), DisableBracketedPaste);
-    disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-    terminal.show_cursor()
 }
 
 #[cfg(test)]
