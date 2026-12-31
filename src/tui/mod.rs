@@ -27,7 +27,7 @@ use ratatui::{Terminal, backend::CrosstermBackend};
 use tokio::sync::mpsc::error::TrySendError;
 
 pub(crate) use app::{TuiApp, UiCommand, UiEffect};
-pub(crate) use model::{ContactView, DeliveryState, RelayView, TransportMode, TuiData};
+pub(crate) use model::{ContactView, DeliveryState, DeviceView, RelayView, TransportMode, TuiData};
 
 /// Runs the terminal UI until the application requests quit.
 ///
@@ -133,13 +133,14 @@ fn dispatch_effect(app: &mut TuiApp, effect_tx: &tokio::sync::mpsc::Sender<UiEff
             "ui_effect_persist_contact_dispatched",
             LogFields::default().peer(peer_id),
         ),
-        UiEffect::RemoveContact(peer_id) => (
-            "ui_effect_remove_contact_dispatched",
-            LogFields::default().peer(peer_id),
+        UiEffect::RemoveContact(id) => ("ui_effect_remove_contact_dispatched", contact_log(*id)),
+        UiEffect::RemoveDevice(grant) => (
+            "ui_effect_remove_device_dispatched",
+            contact_log(grant.contact).detail("grant_id", grant.id.get().to_string()),
         ),
-        UiEffect::RetryContact(peer_id) => (
+        UiEffect::RetryContact(grant) => (
             "ui_effect_retry_contact_dispatched",
-            LogFields::default().peer(peer_id),
+            contact_log(grant.contact).detail("grant_id", grant.id.get().to_string()),
         ),
         UiEffect::SetTransportMode(mode) => (
             "ui_effect_set_transport_mode_dispatched",
@@ -155,9 +156,9 @@ fn dispatch_effect(app: &mut TuiApp, effect_tx: &tokio::sync::mpsc::Sender<UiEff
             "ui_effect_copy_text_dispatched",
             LogFields::default().detail("text_bytes", text.len().to_string()),
         ),
-        UiEffect::SendText { peer_id, body } => (
+        UiEffect::SendText { contact_id, body } => (
             "ui_effect_send_text_dispatched",
-            LogFields::default().peer(peer_id).body_bytes(body.len()),
+            contact_log(*contact_id).body_bytes(body.len()),
         ),
     };
     let (effect, reason, message) = match effect_tx.try_send(effect) {
@@ -170,12 +171,16 @@ fn dispatch_effect(app: &mut TuiApp, effect_tx: &tokio::sync::mpsc::Sender<UiEff
     };
     logging::log_warn("tui", "ui_effect_dropped", fields.reason(reason));
     app.apply_command(match effect {
-        UiEffect::SendText { peer_id, .. } => UiCommand::SendRejected {
-            peer_id,
+        UiEffect::SendText { contact_id, .. } => UiCommand::SendRejected {
+            contact_id,
             message: message.to_owned(),
         },
         _ => UiCommand::ShowStatus(message.to_owned()),
     });
+}
+
+fn contact_log(id: crate::domain::contact::ContactId) -> LogFields {
+    LogFields::default().detail("contact_id", id.get().to_string())
 }
 
 #[cfg(test)]
@@ -193,12 +198,40 @@ mod tests {
         .expect("valid demo account")
     }
 
+    pub(super) fn contact(index: u8) -> ContactView {
+        use crate::domain::{
+            connection::{ContactRecovery, SelectedPath},
+            contact::{ContactId, ContactKind, Grant, GrantId, LocalContact},
+        };
+        let id = ContactId::new(index.into()).unwrap();
+        let peer_id = peer_id_from_secret(&iroh::SecretKey::from_bytes(&[index; 32]));
+        ContactView::new(
+            LocalContact {
+                id,
+                alias: None,
+                kind: ContactKind::Device(peer_id.clone()),
+            },
+            vec![DeviceView {
+                grant: Grant {
+                    contact: id,
+                    id: GrantId::new(index.into()).unwrap(),
+                },
+                peer_id: peer_id.clone(),
+                connection_state: ContactConnectionState::NotConnected,
+                selected_path: SelectedPath::unknown(),
+                connected_since: None,
+                recovery: ContactRecovery::idle(),
+            }],
+            false,
+            &peer_id,
+        )
+    }
+
     fn submitting_app() -> TuiApp {
         let mut app = TuiApp::demo();
-        let mut contact =
-            ContactView::from_peer_id(peer_id_from_secret(&iroh::SecretKey::from_bytes(&[2; 32])));
-        contact.connection_state = ContactConnectionState::Connected;
-        app.apply_command(UiCommand::ContactAdded(contact));
+        let mut contact = contact(2);
+        contact.devices[0].connection_state = ContactConnectionState::Connected;
+        app.apply_command(UiCommand::ContactsReplaced(vec![contact]));
         app.update(Action::EnterInsert);
         app.update(Action::Paste("draft".into()));
         app.update(Action::SubmitDraft);

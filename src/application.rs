@@ -137,7 +137,7 @@ pub async fn run(cli: Cli) -> Result<()> {
             println!();
             let snapshot = database.load()?;
             drop(database);
-            let contacts = snapshot.contacts();
+            let contacts = chat_session::contacts::Contacts::from_snapshot(&snapshot);
             let repository = contacts::ContactBook::new(lock, snapshot);
             logging::log_event(
                 "application",
@@ -170,7 +170,7 @@ pub async fn run(cli: Cli) -> Result<()> {
             let data = TuiData::from_configuration(
                 peer_id,
                 account_id,
-                contacts.clone(),
+                contacts.views(),
                 relay_views(relays),
                 transport_mode,
             );

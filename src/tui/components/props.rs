@@ -58,6 +58,7 @@ pub(crate) struct DetailsProps<'a> {
     pub tab: SidebarTab,
     /// Selected contact, when the contacts tab is active.
     pub contact: Option<&'a ContactView>,
+    pub device_index: usize,
     /// Selected relay, when the relays tab is active.
     pub relay: Option<&'a RelayView>,
     /// Transport mode the live endpoint is actually bound with.

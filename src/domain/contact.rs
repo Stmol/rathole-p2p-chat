@@ -18,10 +18,6 @@ pub(crate) fn removal_allowed(account: Option<AccountId>, state: ContactConnecti
 pub struct Contact {
     /// Canonical peer identity used for storage and transport authorization.
     peer_id: PeerId,
-    /// Only verified local approvals supply account metadata. The v1 device
-    /// document must never confer or preserve an account association.
-    #[serde(skip)]
-    account_id: Option<AccountId>,
 }
 
 impl Contact {
@@ -30,21 +26,7 @@ impl Contact {
     /// The constructor does not perform string parsing. Untrusted text becomes a
     /// [`PeerId`] at the network identity boundary first.
     pub fn new(peer_id: PeerId) -> Self {
-        Self {
-            peer_id,
-            account_id: None,
-        }
-    }
-
-    pub(crate) fn approved(peer_id: PeerId, account_id: AccountId) -> Self {
-        Self {
-            peer_id,
-            account_id: Some(account_id),
-        }
-    }
-
-    pub(crate) fn account_id(&self) -> Option<AccountId> {
-        self.account_id
+        Self { peer_id }
     }
 
     /// Returns the peer identity that addresses this contact.

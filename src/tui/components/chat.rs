@@ -16,7 +16,7 @@ use crate::tui::{
     action::ChatMode,
     components::props::ChatProps,
     config::ChatConfig,
-    model::{DeliveryState, MessageSender, MessageView, short_peer_id},
+    model::{DeliveryState, MessageSender, MessageView},
     theme::{UiTheme, panel_block_with_theme},
 };
 
@@ -73,17 +73,20 @@ pub fn render_chat(
         frame,
         transcript,
         &props,
-        &short_peer_id(&contact.peer_id),
+        &contact.compact_label(),
         config,
         theme,
     );
     render_composer(frame, composer, &props, config, theme);
 }
 
-/// Builds the title line from the selected contact's compact peer ID.
+/// Approval warnings stay visible across typing and connection changes.
 fn chat_title(props: &ChatProps<'_>) -> Line<'static> {
     match props.contact {
-        Some(contact) => Line::from(format!(" {} ", short_peer_id(&contact.peer_id))),
+        Some(contact) if contact.approval_required => {
+            Line::from(format!(" Approval needed · {} ", contact.compact_label()))
+        }
+        Some(contact) => Line::from(format!(" {} ", contact.compact_label())),
         None => Line::from(" Chat "),
     }
 }
@@ -169,6 +172,19 @@ fn render_transcript(
         let message_area = Rect::new(surface_area.x, y, surface_area.width, height);
         render_rail(frame, rail_area, rail);
         frame.render_widget(message_card(message, author, rail, theme), message_area);
+        if message.delivery == Some(DeliveryState::UnknownContact) {
+            // Reserve the bottom padding for the refusal, even when a tall
+            // body clips the metadata and a sibling needs no approval.
+            let [_, reason] =
+                Layout::vertical([Constraint::Min(0), Constraint::Length(CARD_PAD_Y)])
+                    .areas(message_area);
+            frame.render_widget(
+                Paragraph::new(APPROVAL_REFUSAL)
+                    .centered()
+                    .style(Style::new().fg(theme.danger).bg(theme.message)),
+                reason,
+            );
+        }
         y = y.saturating_add(height);
 
         if index + 1 < visible.len() && y.saturating_add(config.message_gap) <= bottom {
@@ -305,12 +321,15 @@ fn message_meta_spans(
     spans
 }
 
-/// Returns the display label for an outgoing delivery state.
+const APPROVAL_REFUSAL: &str = "This device has not approved you";
+
+/// Inline delivery metadata. Approval refusals have a dedicated row.
 fn delivery_label(message: &MessageView) -> Option<&'static str> {
     match message.delivery {
         Some(DeliveryState::Pending) => Some("Pending"),
         Some(DeliveryState::Delivered) => Some("Delivered"),
         Some(DeliveryState::Rejected) => Some("Rejected"),
+        Some(DeliveryState::UnknownContact) => None,
         Some(DeliveryState::Unconfirmed) => Some("Unconfirmed"),
         Some(DeliveryState::Failed) => Some("Failed"),
         None => None,
@@ -413,19 +432,19 @@ mod tests {
 
     use super::*;
     use crate::{
-        network::identity::peer_id_from_secret,
+        tui::tests::contact,
         tui::{
             action::ChatMode,
             components::props::ChatProps,
             config::UiConfig,
-            model::{ContactView, DeliveryState, MessageSender, MessageView},
+            model::{DeliveryState, MessageSender, MessageView},
             theme::UiTheme,
         },
     };
 
     #[test]
     fn empty_chat_invites_live_messaging_without_claiming_persistence() {
-        let contact = ContactView::from_peer_id(peer_id_for_test(5));
+        let contact = contact(5);
         let text = render_chat_props(
             ChatProps {
                 focused: true,
@@ -442,7 +461,7 @@ mod tests {
         );
         assert!(text.contains("No messages yet"));
         assert!(!text.contains("Messaging is not implemented"));
-        assert!(text.contains(&short_peer_id(&contact.peer_id)));
+        assert!(text.contains(&contact.compact_label()));
         assert!(!text.contains("demo"));
     }
 
@@ -452,6 +471,10 @@ mod tests {
             (DeliveryState::Pending, "Pending"),
             (DeliveryState::Delivered, "Delivered"),
             (DeliveryState::Rejected, "Rejected"),
+            (
+                DeliveryState::UnknownContact,
+                "This device has not approved you",
+            ),
             (DeliveryState::Unconfirmed, "Unconfirmed"),
             (DeliveryState::Failed, "Failed"),
         ] {
@@ -482,8 +505,8 @@ mod tests {
 
     #[test]
     fn chat_renders_box_drawing_rails_with_matching_gaps_for_both_senders() {
-        let contact = ContactView::from_peer_id(peer_id_for_test(5));
-        let label = short_peer_id(&contact.peer_id);
+        let contact = contact(5);
+        let label = contact.compact_label();
         let messages = sample_messages();
         let buffer = render_chat_props_buffer(
             ChatProps {
@@ -507,8 +530,8 @@ mod tests {
 
     #[test]
     fn chat_pins_messages_to_the_bottom() {
-        let contact = ContactView::from_peer_id(peer_id_for_test(5));
-        let label = short_peer_id(&contact.peer_id);
+        let contact = contact(5);
+        let label = contact.compact_label();
         let messages = sample_messages();
         let buffer = render_chat_props_buffer(
             ChatProps {
@@ -533,8 +556,8 @@ mod tests {
 
     #[test]
     fn chat_uses_single_row_gap_between_messages() {
-        let contact = ContactView::from_peer_id(peer_id_for_test(5));
-        let label = short_peer_id(&contact.peer_id);
+        let contact = contact(5);
+        let label = contact.compact_label();
         let messages = sample_messages();
         let buffer = render_chat_props_buffer(
             ChatProps {
@@ -567,7 +590,7 @@ mod tests {
 
     #[test]
     fn chat_separates_composer_with_blank_row() {
-        let contact = ContactView::from_peer_id(peer_id_for_test(5));
+        let contact = contact(5);
         let messages = sample_messages();
         let buffer = render_chat_props_buffer(
             ChatProps {
@@ -603,7 +626,7 @@ mod tests {
 
     #[test]
     fn composer_shows_a_highlighted_cursor_in_insert_mode() {
-        let contact = ContactView::from_peer_id(peer_id_for_test(5));
+        let contact = contact(5);
         let draft = "a";
         let buffer = render_chat_props_buffer(
             ChatProps {
@@ -634,7 +657,7 @@ mod tests {
 
     #[test]
     fn empty_insert_composer_renders_a_cursor_without_panicking() {
-        let contact = ContactView::from_peer_id(peer_id_for_test(5));
+        let contact = contact(5);
         let buffer = render_chat_props_buffer(
             ChatProps {
                 focused: true,
@@ -656,10 +679,6 @@ mod tests {
                 .iter()
                 .any(|cell| cell.style().bg == Some(theme.blue))
         );
-    }
-
-    fn peer_id_for_test(byte: u8) -> crate::domain::identity::PeerId {
-        peer_id_from_secret(&iroh::SecretKey::from_bytes(&[byte; 32]))
     }
 
     fn message(sender: MessageSender, delivery: Option<DeliveryState>) -> MessageView {
@@ -692,7 +711,7 @@ mod tests {
     }
 
     fn render_messages(messages: &[MessageView]) -> String {
-        let contact = ContactView::from_peer_id(peer_id_for_test(5));
+        let contact = contact(5);
         render_chat_props(
             ChatProps {
                 focused: true,

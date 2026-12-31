@@ -12,7 +12,10 @@ use ratatui::{
     widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
 };
 
-use crate::domain::identity::{AccountId, PeerId};
+use crate::domain::{
+    contact::{ContactId, Grant},
+    identity::{AccountId, PeerId},
+};
 use crate::network::chat::IrohPathMode;
 use crate::tui::{
     action::{Panel, SidebarTab},
@@ -24,7 +27,7 @@ use crate::tui::{
         state::SettingsError,
     },
     config::OverlayConfig,
-    model::{ContactId, TransportMode, fit_peer_id},
+    model::{TransportMode, fit_peer_id},
     theme::UiTheme,
 };
 
@@ -36,7 +39,10 @@ pub(crate) enum MenuAction {
     ShowIdentity,
     AddContact,
     /// Requests a fresh connection, including when a live path appears stuck.
-    Reconnect(ContactId),
+    Reconnect(Grant),
+    InspectDevice(Grant),
+    CopyDevice(Grant),
+    RemoveDevice(Grant, String),
     RemoveContact(ContactId),
     /// Applies a transport mode by rebuilding the endpoint.
     SetTransportMode(IrohPathMode),
@@ -224,6 +230,7 @@ fn render_context(
             } else if matches!(
                 action,
                 MenuAction::RemoveContact(_)
+                    | MenuAction::RemoveDevice(..)
                     | MenuAction::RemoveRelay(_)
                     | MenuAction::ClearChat(_)
             ) {
@@ -246,6 +253,9 @@ fn render_context(
                     | MenuAction::ShowIdentity
                     | MenuAction::AddContact
                     | MenuAction::AddRelay
+                    | MenuAction::InspectDevice(_)
+                    | MenuAction::CopyDevice(_)
+                    | MenuAction::RemoveDevice(..)
                     | MenuAction::ToggleRelay(_) => "unavailable",
                 };
                 format!("{label} ({hint})")
@@ -483,7 +493,11 @@ fn render_confirm(
     theme: &UiTheme,
 ) {
     let prompt = match action {
-        MenuAction::RemoveContact(_) => "Remove this contact?",
+        MenuAction::RemoveContact(_) => "Remove contact and all devices?",
+        MenuAction::RemoveDevice(..) => "Remove only this device?",
+        MenuAction::InspectDevice(_) | MenuAction::CopyDevice(_) => {
+            unreachable!("device inspection needs no confirmation")
+        }
         MenuAction::RemoveRelay(_) => "Remove this relay?",
         MenuAction::ClearChat(_) => "Clear this chat?",
         MenuAction::ToggleRelay(_) | MenuAction::SetTransportMode(_) => "Apply this change?",
@@ -503,7 +517,10 @@ fn render_confirm(
     frame.render_widget(
         Paragraph::new(vec![
             Line::from(prompt),
-            Line::from(""),
+            Line::from(match action {
+                MenuAction::RemoveDevice(_, label) => label.as_str(),
+                _ => "",
+            }),
             Line::from(vec![
                 Span::raw(" "),
                 confirm_choice_span("Confirm", confirm_selected, true, theme),
@@ -801,10 +818,10 @@ mod tests {
     #[test]
     fn confirm_modal_highlights_only_the_selected_choice() {
         let theme = UiTheme::default();
-        let peer_id = peer_id_from_secret(&iroh::SecretKey::from_bytes(&[21; 32]));
+        let id = ContactId::new(21).unwrap();
 
         let cancel_selected = Overlay::Confirm {
-            action: MenuAction::RemoveContact(peer_id.clone()),
+            action: MenuAction::RemoveContact(id),
             confirm_selected: false,
         };
         let cancel_styles = choice_styles(&render_overlay_buffer(
@@ -828,7 +845,7 @@ mod tests {
         );
 
         let confirm_selected = Overlay::Confirm {
-            action: MenuAction::RemoveContact(peer_id),
+            action: MenuAction::RemoveContact(id),
             confirm_selected: true,
         };
         let confirm_styles = choice_styles(&render_overlay_buffer(

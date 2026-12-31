@@ -1,40 +1,370 @@
-//! Chat authorizes a device operation against the last committed grant.
-//! A verified contact survives removing its last grant.
+//! One conversation per active local identity. The signed primary is not
+//! inferred from grant order. Only continuous grants retain routing evidence.
+
+use std::collections::BTreeMap;
 
 use crate::{
     application::contacts::{ContactBook, WriteFailure},
-    domain::{contact::Contact, identity::PeerId},
-    storage::sqlite::Edit,
+    domain::{
+        connection::{ContactConnectionState, ContactRecovery, SelectedPath},
+        contact::{ContactId, ContactKind, Grant, GrantId, LocalContact},
+        identity::PeerId,
+    },
+    network::chat::{ChatClient, PeerConnectionEvent},
+    storage::sqlite::{Edit, Snapshot},
+    tui::{ContactView, DeliveryState, DeviceView},
 };
 
 pub(crate) trait ContactRepository {
-    fn removal(&self, contact: &Contact) -> anyhow::Result<Edit>;
-    fn apply(&mut self, edit: Edit) -> Result<(Vec<Contact>, Option<anyhow::Error>), WriteFailure>;
+    fn apply(&mut self, edit: Edit) -> Result<(Contacts, Option<anyhow::Error>), WriteFailure>;
 }
 
 impl ContactRepository for ContactBook {
-    fn removal(&self, contact: &Contact) -> anyhow::Result<Edit> {
-        let grant = self
-            .owner(contact.peer_id())?
-            .expect("contact must have a committed grant");
-        Ok(match contact.account_id() {
-            Some(_) => Edit::Remove(grant.id),
-            None => Edit::RemoveContact(grant.contact),
-        })
-    }
-
-    fn apply(&mut self, edit: Edit) -> Result<(Vec<Contact>, Option<anyhow::Error>), WriteFailure> {
+    fn apply(&mut self, edit: Edit) -> Result<(Contacts, Option<anyhow::Error>), WriteFailure> {
         let warning = self.write(|db, expected| db.apply(expected, edit))?;
         Ok((
-            self.current().map_err(WriteFailure::Stop)?.contacts(),
+            Contacts::from_snapshot(self.current().map_err(WriteFailure::Stop)?),
             warning,
         ))
     }
 }
 
-pub(super) fn peers(contacts: &[Contact]) -> Vec<PeerId> {
-    contacts
-        .iter()
-        .map(|contact| contact.peer_id().clone())
-        .collect()
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Contacts(BTreeMap<ContactId, Conversation>);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Conversation {
+    local: LocalContact,
+    primary: PeerId,
+    devices: Vec<DeviceView>,
+    preferred: Option<GrantId>,
+    rejected: Vec<GrantId>,
+}
+
+fn connecting(peer_id: PeerId, grant: Grant) -> DeviceView {
+    DeviceView {
+        grant,
+        peer_id,
+        connection_state: ContactConnectionState::Connecting,
+        selected_path: SelectedPath::unknown(),
+        connected_since: None,
+        recovery: ContactRecovery::idle(),
+    }
+}
+
+impl Contacts {
+    pub(crate) fn from_snapshot(snapshot: &Snapshot) -> Self {
+        let mut contacts = Self::default();
+        for (peer, grant) in snapshot.grants() {
+            let local = snapshot
+                .contact(grant.contact)
+                .expect("verified contact owner");
+            contacts
+                .0
+                .entry(grant.contact)
+                .or_insert_with(|| {
+                    let primary = match local.kind {
+                        ContactKind::Device(ref peer) => peer,
+                        ContactKind::Verified(account) => snapshot
+                            .approval(account)
+                            .expect("verified roster")
+                            .primary(),
+                    };
+                    Conversation {
+                        local: local.clone(),
+                        primary: primary.clone(),
+                        devices: Vec::new(),
+                        preferred: None,
+                        rejected: Vec::new(),
+                    }
+                })
+                .devices
+                .push(connecting(peer.clone(), grant));
+        }
+        contacts
+    }
+
+    pub(crate) fn views(&self) -> Vec<ContactView> {
+        self.0
+            .values()
+            .map(|row| {
+                let connected = row
+                    .devices
+                    .iter()
+                    .filter(|d| d.connection_state.is_connected());
+                let approval = connected.clone().next().is_some()
+                    && connected
+                        .clone()
+                        .all(|d| row.rejected.contains(&d.grant.id));
+                ContactView::new(
+                    row.local.clone(),
+                    row.devices.clone(),
+                    approval,
+                    &row.primary,
+                )
+            })
+            .collect()
+    }
+
+    pub(super) fn peers(&self) -> Vec<(PeerId, Grant)> {
+        self.0
+            .values()
+            .flat_map(|row| row.devices.iter().map(|d| (d.peer_id.clone(), d.grant)))
+            .collect()
+    }
+    pub(super) fn contains(&self, id: ContactId) -> bool {
+        self.0.contains_key(&id)
+    }
+    pub(super) async fn check_removal(
+        &self,
+        client: &ChatClient,
+        id: ContactId,
+    ) -> Result<(), &'static str> {
+        let row = self.0.get(&id).ok_or("Contact was already removed")?;
+        if let ContactKind::Device(peer) = &row.local.kind {
+            let [device] = row.devices.as_slice() else {
+                unreachable!("independent contact must own exactly one device")
+            };
+            let state = client
+                .connection_state(peer, device.grant)
+                .await
+                .ok_or("Device permission changed")?;
+            if !crate::domain::contact::removal_allowed(None, state) {
+                return Err("Cannot remove contact while connecting");
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn verified_device(&self, grant: Grant) -> bool {
+        self.0.get(&grant.contact).is_some_and(|row| {
+            matches!(row.local.kind, ContactKind::Verified(_))
+                && row.devices.iter().any(|d| d.grant == grant)
+        })
+    }
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+    pub(super) fn owner(&self, peer: &PeerId) -> Option<Grant> {
+        self.0
+            .values()
+            .flat_map(|row| &row.devices)
+            .find(|d| &d.peer_id == peer)
+            .map(|d| d.grant)
+    }
+    pub(super) fn peer(&self, grant: Grant) -> Option<&PeerId> {
+        self.0
+            .get(&grant.contact)?
+            .devices
+            .iter()
+            .find(|d| d.grant == grant)
+            .map(|d| &d.peer_id)
+    }
+
+    pub(super) fn replace(&mut self, mut next: Self) {
+        for (id, row) in &mut next.0 {
+            let Some(old) = self.0.remove(id) else {
+                continue;
+            };
+            for device in &mut row.devices {
+                if let Some(prior) = old
+                    .devices
+                    .iter()
+                    .find(|d| d.peer_id == device.peer_id && d.grant == device.grant)
+                {
+                    *device = prior.clone();
+                }
+            }
+            let active = |grant: &GrantId| row.devices.iter().any(|d| d.grant.id == *grant);
+            row.preferred = old.preferred.filter(active);
+            row.rejected = old.rejected.into_iter().filter(active).collect();
+        }
+        *self = next;
+    }
+
+    pub(super) fn reset_connections(&mut self) {
+        for device in self.0.values_mut().flat_map(|row| &mut row.devices) {
+            *device = connecting(device.peer_id.clone(), device.grant);
+        }
+    }
+
+    pub(super) fn observe(&mut self, event: PeerConnectionEvent) -> bool {
+        let Some(device) = self.0.get_mut(&event.grant.contact).and_then(|row| {
+            row.devices
+                .iter_mut()
+                .find(|d| d.peer_id == event.peer_id && d.grant == event.grant)
+        }) else {
+            return false;
+        };
+        device.connection_state = event.state;
+        device.selected_path = event.selected_path;
+        device.connected_since = event.connected_since;
+        device.recovery = ContactRecovery {
+            dial_failures: event.dial_failures,
+            next_dial_at: event.next_dial_at,
+            last_dial_error: event.last_dial_error,
+        };
+        true
+    }
+
+    pub(super) fn settle(&mut self, peer: &PeerId, grant: Grant, delivery: DeliveryState) {
+        if self.peer(grant) != Some(peer) {
+            return;
+        }
+        let row = self.0.get_mut(&grant.contact).expect("active grant");
+        match delivery {
+            DeliveryState::Delivered => {
+                row.preferred = Some(grant.id);
+                row.rejected.retain(|id| *id != grant.id);
+            }
+            DeliveryState::UnknownContact => {
+                row.rejected.retain(|id| *id != grant.id);
+                row.rejected.push(grant.id);
+            }
+            DeliveryState::Rejected | DeliveryState::Unconfirmed | DeliveryState::Failed => {}
+            DeliveryState::Pending => unreachable!("a completed exchange cannot be pending"),
+        }
+    }
+
+    pub(super) async fn destination(
+        &self,
+        client: &ChatClient,
+        id: ContactId,
+    ) -> Option<(PeerId, Grant)> {
+        let row = self.0.get(&id)?;
+        let mut connected = Vec::new();
+        for device in &row.devices {
+            if client.connection_state(&device.peer_id, device.grant).await
+                == Some(ContactConnectionState::Connected)
+            {
+                connected.push(device);
+            }
+        }
+        row.choose(connected)
+    }
+}
+
+impl Conversation {
+    fn choose(&self, connected: Vec<&DeviceView>) -> Option<(PeerId, Grant)> {
+        connected
+            .into_iter()
+            .min_by_key(|device| {
+                let rank = if let Some(position) =
+                    self.rejected.iter().position(|id| *id == device.grant.id)
+                {
+                    3 + position
+                } else if self.preferred == Some(device.grant.id) {
+                    0
+                } else if device.peer_id == self.primary {
+                    1
+                } else {
+                    2
+                };
+                (rank, &device.peer_id)
+            })
+            .map(|device| (device.peer_id.clone(), device.grant))
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+    use crate::{
+        domain::contact::Alias,
+        invitation::test_roster,
+        network::identity::peer_id_from_secret,
+        storage::{ProfileLock, StorageProfile, account},
+    };
+
+    #[test]
+    fn signed_role_and_continuous_grants_determine_route_independently_of_labels() {
+        let home = tempfile::tempdir().unwrap();
+        let lock = ProfileLock::acquire(home.path()).unwrap();
+        let (_, mut db) = account::bootstrap(StorageProfile::DevFile, &lock).unwrap();
+        let mut keys = [(); 3].map(|_| iroh::SecretKey::generate());
+        keys.sort_by_key(peer_id_from_secret);
+        let [low, high, primary] = keys.each_ref().map(peer_id_from_secret);
+        let issued = test_roster(
+            &nostr::key::Keys::generate(),
+            &[&keys[2], &keys[1], &keys[0]],
+            &[],
+            nostr::types::Timestamp::now().as_secs(),
+        );
+        let start = db.accept(issued, |_, _| Ok(())).unwrap();
+        let independent = peer_id_from_secret(&iroh::SecretKey::generate());
+        let mut snapshot = db.apply(&start, Edit::Add(independent.clone())).unwrap();
+        let [p, l, h, d] =
+            [&primary, &low, &high, &independent].map(|peer| snapshot.owner(peer).unwrap());
+        for id in [p.contact, d.contact] {
+            snapshot = db
+                .apply(
+                    &snapshot,
+                    Edit::Rename(id, Alias::new("Bob".into()).unwrap()),
+                )
+                .unwrap();
+        }
+        let mut contacts = Contacts::from_snapshot(&snapshot);
+        let views = contacts.views();
+        assert_eq!(views.len(), 2);
+        assert_eq!(views[0].label(), views[1].label());
+        let choose = |book: &Contacts, connected: &[Grant]| {
+            let row = &book.0[&p.contact];
+            row.choose(
+                row.devices
+                    .iter()
+                    .rev()
+                    .filter(|d| connected.contains(&d.grant))
+                    .collect(),
+            )
+            .map(|(_, g)| g)
+        };
+        let all = [h, l, p];
+        assert_eq!(choose(&contacts, &[]), None);
+        assert_eq!(choose(&contacts, &all), Some(p));
+        assert_eq!(choose(&contacts, &[h, l]), Some(l));
+        contacts.settle(&high, h, DeliveryState::Delivered);
+        assert_eq!(choose(&contacts, &all), Some(h));
+        contacts.settle(&high, h, DeliveryState::UnknownContact);
+        contacts.settle(&primary, p, DeliveryState::UnknownContact);
+        contacts.settle(&low, l, DeliveryState::UnknownContact);
+        contacts.reset_connections();
+        contacts.replace(Contacts::from_snapshot(&snapshot));
+        assert_eq!(choose(&contacts, &[p, l]), Some(p));
+        for state in [
+            DeliveryState::Failed,
+            DeliveryState::Rejected,
+            DeliveryState::Unconfirmed,
+        ] {
+            contacts.settle(&primary, p, state);
+        }
+        assert_eq!(choose(&contacts, &all), Some(h));
+        contacts.settle(&high, h, DeliveryState::UnknownContact);
+        assert_eq!(choose(&contacts, &all), Some(p));
+        contacts.settle(&low, l, DeliveryState::Delivered);
+        assert_eq!(choose(&contacts, &all), Some(l));
+        let reduced = db.apply(&snapshot, Edit::Remove(p.id)).unwrap();
+        contacts.replace(Contacts::from_snapshot(&reduced));
+        assert_eq!(contacts.0[&p.contact].primary, primary);
+        assert_eq!(contacts.0[&p.contact].preferred, Some(l.id));
+        assert_eq!(contacts.0[&p.contact].rejected, [h.id]);
+        assert_eq!(choose(&contacts, &all), Some(l));
+    }
+
+    pub(in crate::application::chat_session) fn device(peer: PeerId, grant: Grant) -> Contacts {
+        let local = LocalContact {
+            id: grant.contact,
+            alias: None,
+            kind: ContactKind::Device(peer.clone()),
+        };
+        Contacts(BTreeMap::from([(
+            local.id,
+            Conversation {
+                local,
+                primary: peer.clone(),
+                devices: vec![connecting(peer, grant)],
+                preferred: None,
+                rejected: vec![],
+            },
+        )]))
+    }
 }

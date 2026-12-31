@@ -102,6 +102,11 @@ pub struct Approval {
 }
 
 impl Approval {
+    /// Signed primary, even when its local grant was removed.
+    pub(crate) fn primary(&self) -> &PeerId {
+        self.event.primary()
+    }
+
     pub fn account(&self) -> AccountId {
         self.event.account()
     }
@@ -162,7 +167,7 @@ impl Snapshot {
         self.identities.values()
     }
 
-    fn approval(&self, account: AccountId) -> Option<&Approval> {
+    pub(crate) fn approval(&self, account: AccountId) -> Option<&Approval> {
         self.approvals.iter().find(|row| row.account() == account)
     }
 }

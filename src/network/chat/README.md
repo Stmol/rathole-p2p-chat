@@ -17,9 +17,29 @@ turning it into a peer-session connection failure.
 
 - The chat endpoint uses the versioned ALPN `rathole/chat/1`.
 - One `ChatTransport` is started for a TUI session and is closed when that session exits.
-- The transport creates one `PeerSession` per locally stored contact.
+- The transport creates one `PeerSession` per approved endpoint grant. Several grants can belong to one local contact.
 - Incoming traffic is authorised from the authenticated Iroh `EndpointId`; an identity field inside CBOR is not trusted.
-- A contact may receive traffic only while it is in the local contact allowlist.
+- The allowlist maps each endpoint to one `Grant` with a contact ID and a unique instance ID. These values never enter v1 frames.
+
+An incoming handshake captures an immutable permission snapshot before it starts.
+After authentication the endpoint must have the same grant in that snapshot
+and in the live map. Session actors own their grant for life, including dials,
+standby connections and queued exchanges. Reassigning an endpoint or regranting
+it to the same contact replaces its actor. Continuous grants keep their actors.
+The session map lock precedes the permission write lock during a durable edit.
+All replaced actors are detached before releasing the session map. Shutdown
+runs outside both locks. A cleanup error cannot restore access.
+
+State queries, manual reconnect and send admission require the expected peer
+and grant. Dispatch checks the actor's grant again. Incoming streams reserve
+queue capacity before checking the grant and publishing under the permission
+read lock. Only publication permits an Accepted reply. During a rebuild the
+application closes the old incoming receiver to new reservations, then drains
+it until every outstanding queue permit has been used or released. It installs
+the new receivers before shutting down the previous transport.
+Incoming text, connection updates and delivery handles retain the original
+peer and grant. The application preserves accepted text and submission outcomes
+and ignores stale connection updates.
 
 `Connected` means that a local Iroh/QUIC connection has completed its handshake. It is not remote presence. Sending is rejected while a contact is `Connecting` or `Not connected`.
 
@@ -63,7 +83,7 @@ Delays start at `DialRetryPolicy::initial_backoff`, double per consecutive failu
 
 Recovery re-establishes the *connection* only. It never re-sends an admitted message whose outcome is unknown: the v1 protocol has no receiver-side deduplication, so a blind resend could duplicate a delivered message.
 
-Removing a contact closes its peer session, cancels active and queued deliveries with `NotAContact`, and stops its recovery schedule. Removal is blocked while the contact is still `Connecting`.
+Revoking grants closes their sessions, cancels outstanding deliveries with `NotAContact`, and stops recovery. A verified contact can be removed even during reconnect.
 
 ## Connections and streams
 

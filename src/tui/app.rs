@@ -8,7 +8,8 @@
 use std::time::Instant;
 
 use crate::domain::{
-    connection::{ContactConnectionState, ContactRecovery, SelectedPath},
+    connection::ContactConnectionState,
+    contact::{ContactId, Grant},
     identity::PeerId,
     relay::RelaySource,
 };
@@ -31,9 +32,10 @@ use super::{
         },
     },
     config::UiConfig,
+    contact_log,
     model::{
-        ContactId, ContactView, DeliveryState, MessageSender, MessageView, RelayView,
-        TransportMode, TuiData, utc_time_label,
+        ContactView, DeliveryState, MessageSender, MessageView, RelayView, TransportMode, TuiData,
+        utc_time_label,
     },
 };
 
@@ -46,9 +48,9 @@ pub(crate) enum UiEffect {
     /// Persists a validated new contact before it appears in the list.
     PersistContact(PeerId),
     /// Removes a contact from storage and the live allowlist.
-    RemoveContact(PeerId),
-    /// Requests an immediate reconnect attempt for one contact.
-    RetryContact(PeerId),
+    RemoveContact(ContactId),
+    RemoveDevice(Grant),
+    RetryContact(Grant),
     /// Applies a new transport mode, rebuilding the endpoint when it changes.
     SetTransportMode(IrohPathMode),
     /// Enables or disables one configured relay, addressed by URL.
@@ -66,7 +68,7 @@ pub(crate) enum UiEffect {
     },
     CopyText(String),
     SendText {
-        peer_id: PeerId,
+        contact_id: ContactId,
         body: String,
     },
 }
@@ -77,12 +79,10 @@ pub(crate) enum UiEffect {
 /// cannot observe a partially applied session update.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum UiCommand {
-    /// Adds a contact row after persistence succeeded.
-    ContactAdded(ContactView),
-    /// Reports that the contact already existed and was not rewritten.
-    ContactAlreadyExists(PeerId),
-    /// Removes a contact row and its local presentation state.
-    ContactRemoved(PeerId),
+    /// Reconcile visible rows without transferring conversation ownership.
+    ContactsReplaced(Vec<ContactView>),
+    ContactAdded(ContactId),
+    ContactAlreadyExists(ContactId),
     /// Clears one in-memory transcript.
     ClearChat(ContactId),
     /// Shows a transient status message in the footer.
@@ -96,32 +96,25 @@ pub(crate) enum UiCommand {
     /// Reports the transport mode the endpoint is actually bound with.
     TransportModeChanged(IrohPathMode),
     OutgoingQueued {
-        peer_id: PeerId,
+        contact_id: ContactId,
         message_id: MessageId,
         sent_at_unix_ms: i64,
         body: String,
     },
     OutgoingSettled {
-        peer_id: PeerId,
+        contact_id: ContactId,
         message_id: MessageId,
         delivery: DeliveryState,
     },
     SendRejected {
-        peer_id: PeerId,
+        contact_id: ContactId,
         message: String,
     },
     IncomingMessage {
-        peer_id: PeerId,
+        contact_id: ContactId,
         message_id: MessageId,
         sent_at_unix_ms: i64,
         body: String,
-    },
-    PeerConnectionStateChanged {
-        peer_id: PeerId,
-        state: ContactConnectionState,
-        selected_path: SelectedPath,
-        connected_since: Option<Instant>,
-        recovery: ContactRecovery,
     },
 }
 
@@ -288,8 +281,11 @@ impl TuiApp {
             SidebarTab::Relays => self.details.relays_scroll,
         };
         let contact = self.active_contact();
+        let device_index = contact.map_or(0, |row| self.device_index(row));
         let connected_for = contact.and_then(|contact| {
             contact
+                .devices
+                .get(device_index)?
                 .connected_since
                 .map(|since| Instant::now().saturating_duration_since(since))
         });
@@ -297,6 +293,7 @@ impl TuiApp {
             focused: self.focus == Panel::Details,
             tab: self.sidebar.tab,
             contact,
+            device_index,
             relay: self.active_relay(),
             transport_mode: self.data.transport_mode,
             connected_for,
@@ -312,7 +309,7 @@ impl TuiApp {
             {
                 return None;
             }
-            let drafts = self.chat.drafts.get(&self.active_contact()?.peer_id)?;
+            let drafts = self.chat.drafts.get(&self.active_id()?)?;
             if drafts.has_saved() {
                 Some("Ctrl+R Switch drafts  Enter Send")
             } else if drafts.pending() {
@@ -436,7 +433,7 @@ impl TuiApp {
             .data
             .contacts
             .iter()
-            .any(|contact| contact.connection_state == ContactConnectionState::Connecting)
+            .any(|contact| contact.connection_state() == ContactConnectionState::Connecting)
         {
             self.sidebar.connecting_frame =
                 (self.sidebar.connecting_frame + 1) % CONNECTING_FRAME_COUNT;
@@ -552,6 +549,14 @@ impl TuiApp {
         }
     }
 
+    fn device_index(&self, contact: &ContactView) -> usize {
+        contact
+            .devices
+            .iter()
+            .position(|device| Some(device.grant) == self.details.device)
+            .unwrap_or(0)
+    }
+
     fn open_context_menu(&mut self) {
         let actions = match self.focus {
             Panel::List | Panel::Details => match self.sidebar.tab {
@@ -560,13 +565,41 @@ impl TuiApp {
                         (MenuAction::CopyOwnId, "Copy my ID", true),
                         (MenuAction::AddContact, "Add contact", true),
                     ];
-                    if let Some(id) = self.active_contact().map(ContactView::id) {
-                        let reconnect = MenuAction::Reconnect(id.clone());
-                        let reconnectable = Self::menu_action_enabled(&self.data, &reconnect);
-                        actions.push((reconnect, "Reconnect", reconnectable));
-                        let action = MenuAction::RemoveContact(id);
+                    if let Some(contact) = self.active_contact() {
+                        let index = self.device_index(contact);
+                        if let Some(device) = contact.devices.get(index) {
+                            let reconnect = MenuAction::Reconnect(device.grant);
+                            let enabled = Self::menu_action_enabled(&self.data, &reconnect);
+                            actions.push((reconnect, "Reconnect", enabled));
+                        }
+                        let action = MenuAction::RemoveContact(contact.id());
                         let removable = Self::menu_action_enabled(&self.data, &action);
                         actions.push((action, "Remove contact", removable));
+                        if let Some(device) = contact.devices.get(index) {
+                            if contact.devices.len() > 1 {
+                                let next = &contact.devices[(index + 1) % contact.devices.len()];
+                                actions.push((
+                                    MenuAction::InspectDevice(next.grant),
+                                    "Next device",
+                                    true,
+                                ));
+                            }
+                            actions.push((
+                                MenuAction::CopyDevice(device.grant),
+                                "Copy device ID",
+                                true,
+                            ));
+                            if contact.account_id.is_some() {
+                                actions.push((
+                                    MenuAction::RemoveDevice(
+                                        device.grant,
+                                        contact.device_label(index),
+                                    ),
+                                    "Remove device",
+                                    true,
+                                ));
+                            }
+                        }
                     }
                     actions.push((MenuAction::ShowIdentity, "My identity", true));
                     Some(actions)
@@ -647,19 +680,31 @@ impl TuiApp {
             MenuAction::RemoveContact(id) => data
                 .contacts
                 .iter()
-                .find(|contact| &contact.peer_id == id)
+                .find(|contact| contact.id() == *id)
                 .is_some_and(|contact| {
                     crate::domain::contact::removal_allowed(
                         contact.account_id,
-                        contact.connection_state,
+                        contact.connection_state(),
                     )
                 }),
-            MenuAction::Reconnect(id) | MenuAction::ClearChat(id) => data
+            MenuAction::InspectDevice(grant)
+            | MenuAction::CopyDevice(grant)
+            | MenuAction::RemoveDevice(grant, _)
+            | MenuAction::Reconnect(grant) => data
                 .contacts
                 .iter()
-                .find(|contact| &contact.peer_id == id)
+                .find(|row| row.id() == grant.contact)
+                .and_then(|row| row.devices.iter().find(|device| device.grant == *grant))
+                .is_some_and(|device| {
+                    !matches!(action, MenuAction::Reconnect(_))
+                        || device.connection_state != ContactConnectionState::Connecting
+                }),
+            MenuAction::ClearChat(id) => data
+                .contacts
+                .iter()
+                .find(|contact| contact.id() == *id)
                 .is_some_and(|contact| {
-                    contact.connection_state != ContactConnectionState::Connecting
+                    contact.connection_state() != ContactConnectionState::Connecting
                 }),
             MenuAction::RemoveRelay(url) => data
                 .relays
@@ -716,7 +761,9 @@ impl TuiApp {
                                 self.pending_effect = Some(UiEffect::SetTransportMode(mode));
                                 self.overlay.overlay = None;
                             }
-                            MenuAction::Reconnect(_) => {
+                            MenuAction::Reconnect(_)
+                            | MenuAction::CopyDevice(_)
+                            | MenuAction::InspectDevice(_) => {
                                 self.apply_menu_action(action);
                                 self.overlay.overlay = None;
                             }
@@ -862,15 +909,13 @@ impl TuiApp {
             return;
         }
 
-        if let Some(index) = self
-            .data
-            .contacts
-            .iter()
-            .position(|contact| contact.peer_id == peer_id)
-        {
-            self.sidebar.contact_index = index;
-            self.sidebar.tab = SidebarTab::Contacts;
-            self.details.contacts_scroll = 0;
+        if let Some(row) = self.data.contacts.iter().find(|contact| {
+            contact
+                .devices
+                .iter()
+                .any(|device| device.peer_id == peer_id)
+        }) {
+            self.select_contact(row.id());
             self.overlay.overlay = None;
             self.status = Some("Contact already exists".to_owned());
             return;
@@ -884,6 +929,24 @@ impl TuiApp {
         match action {
             MenuAction::RemoveContact(id) => {
                 self.pending_effect = Some(UiEffect::RemoveContact(id));
+            }
+            MenuAction::RemoveDevice(grant, _) => {
+                self.pending_effect = Some(UiEffect::RemoveDevice(grant))
+            }
+            MenuAction::InspectDevice(grant) => {
+                self.details.device = Some(grant);
+                self.details.contacts_scroll = 0;
+                self.set_focus(Panel::Details);
+            }
+            MenuAction::CopyDevice(grant) => {
+                let device = self
+                    .active_contact()
+                    .expect("selected contact")
+                    .devices
+                    .iter()
+                    .find(|device| device.grant == grant)
+                    .expect("enabled device action");
+                self.pending_effect = Some(UiEffect::CopyText(device.peer_id.as_str().to_owned()));
             }
             MenuAction::Reconnect(id) => {
                 self.pending_effect = Some(UiEffect::RetryContact(id));
@@ -938,19 +1001,12 @@ impl TuiApp {
                 self.status = None;
                 self.overlay.settings_error = Some(SettingsError { message, scroll: 0 });
             }
-            UiCommand::ContactAdded(contact) => {
-                let id = contact.id();
-                self.data.contacts.push(contact);
-                self.data
-                    .contacts
-                    .sort_by(|left, right| left.peer_id.as_str().cmp(right.peer_id.as_str()));
-                self.select_contact(&id);
-            }
-            UiCommand::ContactAlreadyExists(peer_id) => {
-                self.select_contact(&peer_id);
+            UiCommand::ContactsReplaced(contacts) => self.replace_contacts(contacts),
+            UiCommand::ContactAdded(id) => self.select_contact(id),
+            UiCommand::ContactAlreadyExists(id) => {
+                self.select_contact(id);
                 self.status = Some("Contact already exists".to_owned());
             }
-            UiCommand::ContactRemoved(id) => self.remove_contact_state(&id),
             UiCommand::RelaysReplaced(relays) => {
                 self.data.relays = relays;
                 self.clamp_relay_selection();
@@ -989,7 +1045,7 @@ impl TuiApp {
                     .iter()
                     .find(|contact| contact.id() == id)
                     .is_some_and(|contact| {
-                        contact.connection_state == ContactConnectionState::Connecting
+                        contact.connection_state() == ContactConnectionState::Connecting
                     });
                 if blocked {
                     return;
@@ -1000,18 +1056,21 @@ impl TuiApp {
                 }
             }
             UiCommand::OutgoingQueued {
-                peer_id,
+                contact_id,
                 message_id,
                 sent_at_unix_ms,
                 body,
-            } => self.append_outgoing_message(peer_id, message_id, sent_at_unix_ms, body),
+            } => self.append_outgoing_message(contact_id, message_id, sent_at_unix_ms, body),
             UiCommand::OutgoingSettled {
-                peer_id,
+                contact_id,
                 message_id,
                 delivery,
-            } => self.settle_outgoing_message(peer_id, message_id, delivery),
-            UiCommand::SendRejected { peer_id, message } => {
-                let drafts = self.chat.drafts.get_mut(&peer_id);
+            } => self.settle_outgoing_message(contact_id, message_id, delivery),
+            UiCommand::SendRejected {
+                contact_id,
+                message,
+            } => {
+                let drafts = self.chat.drafts.get_mut(&contact_id);
                 let saved = drafts.is_some_and(|drafts| {
                     drafts.rejected();
                     drafts.has_saved()
@@ -1020,7 +1079,7 @@ impl TuiApp {
                     if saved
                         && self.focus == Panel::Chat
                         && self.chat.mode == ChatMode::Insert
-                        && self.active_id().as_ref() == Some(&peer_id)
+                        && self.active_id() == Some(contact_id)
                     {
                         format!("Ctrl+R Switch drafts | {message}")
                     } else {
@@ -1029,41 +1088,11 @@ impl TuiApp {
                 );
             }
             UiCommand::IncomingMessage {
-                peer_id,
+                contact_id,
                 message_id,
                 sent_at_unix_ms,
                 body,
-            } => self.append_incoming_message(peer_id, message_id, sent_at_unix_ms, body),
-            UiCommand::PeerConnectionStateChanged {
-                peer_id,
-                state,
-                selected_path,
-                connected_since,
-                recovery,
-            } => {
-                if let Some(contact) = self
-                    .data
-                    .contacts
-                    .iter_mut()
-                    .find(|contact| contact.peer_id == peer_id)
-                {
-                    contact.connection_state = state;
-                    contact.recovery = recovery;
-                    match state {
-                        ContactConnectionState::Connected => {
-                            contact.selected_path = selected_path;
-                            // Prefer the session-provided timestamp; keep an existing one
-                            // if a path-only update omits it so duration stays continuous.
-                            contact.connected_since = connected_since.or(contact.connected_since);
-                        }
-                        ContactConnectionState::Connecting
-                        | ContactConnectionState::NotConnected => {
-                            contact.selected_path = SelectedPath::unknown();
-                            contact.connected_since = None;
-                        }
-                    }
-                }
-            }
+            } => self.append_incoming_message(contact_id, message_id, sent_at_unix_ms, body),
         }
         if let Some(Overlay::Context(menu)) = &mut self.overlay.overlay {
             for (action, _, enabled) in &mut menu.actions {
@@ -1072,12 +1101,14 @@ impl TuiApp {
         }
     }
 
-    fn select_contact(&mut self, peer_id: &PeerId) {
+    fn select_contact(&mut self, id: ContactId) {
         // A pending contact addition must not move relay actions under the
         // Contacts header and hide their disclosure. Keep text editors intact.
-        if self.sidebar.tab == SidebarTab::Relays
-            && self.focus != Panel::Chat
-            && matches!(self.overlay.overlay, Some(Overlay::Context(_)))
+        if self.focus != Panel::Chat
+            && matches!(
+                self.overlay.overlay,
+                Some(Overlay::Context(_) | Overlay::Confirm { .. })
+            )
         {
             self.overlay.overlay = None;
         }
@@ -1085,42 +1116,81 @@ impl TuiApp {
             .data
             .contacts
             .iter()
-            .position(|contact| &contact.peer_id == peer_id)
+            .position(|contact| contact.id() == id)
         {
             self.sidebar.contact_index = index;
+            self.clear_unread_for_selected_contact();
         }
         self.sidebar.tab = SidebarTab::Contacts;
         self.details.contacts_scroll = 0;
     }
 
-    fn remove_contact_state(&mut self, peer_id: &PeerId) {
-        self.data
-            .contacts
-            .retain(|contact| &contact.peer_id != peer_id);
-        self.data.chats.remove(peer_id);
-        self.chat.drafts.remove(peer_id);
-        self.chat.scroll.remove(peer_id);
-        self.sidebar.contact_index = self.clamped_contact_index();
-        self.details.contacts_scroll = 0;
+    fn replace_contacts(&mut self, mut contacts: Vec<ContactView>) {
+        let active = self.active_id();
+        // A whole-contact confirmation must not extend to an unseen grant.
+        let selection = active.and_then(|id| contacts.iter().position(|row| row.id() == id));
+        let changed = match (self.active_contact(), selection) {
+            (Some(old), Some(index)) => {
+                let new = &contacts[index];
+                old.account_id != new.account_id
+                    || old.label() != new.label()
+                    || old
+                        .devices
+                        .iter()
+                        .map(|device| device.grant)
+                        .ne(new.devices.iter().map(|device| device.grant))
+            }
+            (None, None) => !contacts.is_empty(),
+            _ => true,
+        };
+        // An accepted event can outlive the row. Preserve counts under its original ID.
+        for old in self.data.contacts.drain(..) {
+            if old.unread_count > 0 {
+                self.chat.retired_unread.insert(old.id(), old.unread_count);
+            }
+        }
+        for row in &mut contacts {
+            row.unread_count = self
+                .chat
+                .retired_unread
+                .remove(&row.id())
+                .unwrap_or_default();
+        }
+        self.data.contacts = contacts;
+        if let Some(index) = selection {
+            self.sidebar.contact_index = index;
+        } else {
+            self.sidebar.contact_index = self.clamped_contact_index();
+            self.clear_unread_for_selected_contact();
+            self.chat.mode = ChatMode::Normal;
+        }
+        if changed {
+            self.details.contacts_scroll = 0;
+            if self.sidebar.tab == SidebarTab::Contacts
+                && matches!(
+                    self.overlay.overlay,
+                    Some(Overlay::Context(_) | Overlay::Confirm { .. })
+                )
+            {
+                self.overlay.overlay = None;
+                self.status = Some("Contact changed. Reopen menu".into());
+            }
+        }
     }
 
     fn append_outgoing_message(
         &mut self,
-        peer_id: PeerId,
+        contact_id: ContactId,
         message_id: MessageId,
         sent_at_unix_ms: i64,
         body: String,
     ) {
-        if !self.has_contact(&peer_id) {
-            return;
-        }
-
-        if let Some(drafts) = self.chat.drafts.get_mut(&peer_id) {
+        if let Some(drafts) = self.chat.drafts.get_mut(&contact_id) {
             drafts.admitted();
         }
         self.data
             .chats
-            .entry(peer_id)
+            .entry(contact_id)
             .or_default()
             .push(MessageView {
                 message_id,
@@ -1133,11 +1203,11 @@ impl TuiApp {
 
     fn settle_outgoing_message(
         &mut self,
-        peer_id: PeerId,
+        contact_id: ContactId,
         message_id: MessageId,
         delivery: DeliveryState,
     ) {
-        let Some(messages) = self.data.chats.get_mut(&peer_id) else {
+        let Some(messages) = self.data.chats.get_mut(&contact_id) else {
             return;
         };
 
@@ -1152,19 +1222,15 @@ impl TuiApp {
 
     fn append_incoming_message(
         &mut self,
-        peer_id: PeerId,
+        contact_id: ContactId,
         message_id: MessageId,
         sent_at_unix_ms: i64,
         body: String,
     ) {
-        if !self.has_contact(&peer_id) {
-            return;
-        }
-
-        let active = self.active_id().as_ref() == Some(&peer_id);
+        let active = self.active_id() == Some(contact_id);
         self.data
             .chats
-            .entry(peer_id.clone())
+            .entry(contact_id)
             .or_default()
             .push(MessageView {
                 message_id,
@@ -1173,50 +1239,49 @@ impl TuiApp {
                 body,
                 delivery: None,
             });
-        if !active
-            && let Some(contact) = self
+        if !active {
+            let count = match self
                 .data
                 .contacts
                 .iter_mut()
-                .find(|contact| contact.peer_id == peer_id)
-        {
-            contact.unread_count = contact.unread_count.saturating_add(1);
+                .find(|row| row.id() == contact_id)
+            {
+                Some(row) => &mut row.unread_count,
+                None => self.chat.retired_unread.entry(contact_id).or_default(),
+            };
+            *count = count.saturating_add(1);
         }
     }
 
     fn submit_draft(&mut self) {
-        let Some(peer_id) = self.active_id() else {
+        let Some((contact_id, state)) = self
+            .active_contact()
+            .map(|row| (row.id(), row.connection_state()))
+        else {
             return;
         };
         let drafts = self
             .chat
             .drafts
-            .get_mut(&peer_id)
+            .get_mut(&contact_id)
             .expect("a visible draft is required for submission");
         if drafts.pending() {
             return;
         }
-        match self
-            .data
-            .contacts
-            .iter()
-            .find(|contact| contact.peer_id == peer_id)
-            .map(|contact| contact.connection_state)
-        {
-            Some(ContactConnectionState::Connecting) => {
-                self.status = Some("Peer connection is being checked".to_owned());
+        match state {
+            ContactConnectionState::Connecting => {
+                self.status = Some("Checking device connections".to_owned());
                 return;
             }
-            Some(ContactConnectionState::NotConnected) => {
-                self.status = Some("Peer is not connected".to_owned());
+            ContactConnectionState::NotConnected => {
+                self.status = Some("No device is connected".to_owned());
                 return;
             }
-            Some(ContactConnectionState::Connected) => {}
-            None => return,
+            ContactConnectionState::Connected => {}
         }
         self.status = None;
         let body = drafts.submit();
-        self.pending_effect = Some(UiEffect::SendText { peer_id, body });
+        self.pending_effect = Some(UiEffect::SendText { contact_id, body });
     }
 
     fn clear_unread_for_selected_contact(&mut self) {
@@ -1225,28 +1290,18 @@ impl TuiApp {
             contact.unread_count = 0;
         }
     }
-
-    fn has_contact(&self, peer_id: &PeerId) -> bool {
-        self.data
-            .contacts
-            .iter()
-            .any(|contact| &contact.peer_id == peer_id)
-    }
 }
 
 fn log_ui_command_applied(command: &UiCommand) {
     let (event, fields) = match command {
-        UiCommand::ContactAdded(contact) => (
-            "ui_command_contact_added_applied",
-            LogFields::default().peer(&contact.peer_id),
-        ),
-        UiCommand::ContactAlreadyExists(peer_id) => (
+        UiCommand::ContactAdded(id) => ("ui_command_contact_added_applied", contact_log(*id)),
+        UiCommand::ContactAlreadyExists(id) => (
             "ui_command_contact_already_exists_applied",
-            LogFields::default().peer(peer_id),
+            contact_log(*id),
         ),
-        UiCommand::ContactRemoved(peer_id) => (
-            "ui_command_contact_removed_applied",
-            LogFields::default().peer(peer_id),
+        UiCommand::ContactsReplaced(rows) => (
+            "ui_command_contacts_replaced_applied",
+            LogFields::default().detail("contact_count", rows.len().to_string()),
         ),
         UiCommand::RelaysReplaced(relays) => (
             "ui_command_relays_replaced_applied",
@@ -1256,10 +1311,9 @@ fn log_ui_command_applied(command: &UiCommand) {
             "ui_command_transport_mode_changed_applied",
             LogFields::default().detail("path_mode", mode.as_str()),
         ),
-        UiCommand::ClearChat(contact_id) => (
-            "ui_command_clear_chat_applied",
-            LogFields::default().peer(contact_id),
-        ),
+        UiCommand::ClearChat(contact_id) => {
+            ("ui_command_clear_chat_applied", contact_log(*contact_id))
+        }
         UiCommand::ShowStatus(message) => (
             "ui_command_show_status_applied",
             LogFields::default().detail("message_bytes", message.len().to_string()),
@@ -1269,59 +1323,45 @@ fn log_ui_command_applied(command: &UiCommand) {
             ("ui_command_settings_blocked_applied", LogFields::default())
         }
         UiCommand::OutgoingQueued {
-            peer_id,
+            contact_id,
             message_id,
             sent_at_unix_ms,
             body,
         } => (
             "ui_command_outgoing_queued_applied",
-            LogFields::default()
-                .peer(peer_id)
+            contact_log(*contact_id)
                 .message(message_id)
                 .body_bytes(body.len())
                 .sent_at(*sent_at_unix_ms),
         ),
         UiCommand::OutgoingSettled {
-            peer_id,
+            contact_id,
             message_id,
             delivery,
         } => (
             "ui_command_outgoing_settled_applied",
-            LogFields::default()
-                .peer(peer_id)
+            contact_log(*contact_id)
                 .message(message_id)
                 .status(delivery.as_str()),
         ),
-        UiCommand::SendRejected { peer_id, message } => (
+        UiCommand::SendRejected {
+            contact_id,
+            message,
+        } => (
             "ui_command_send_rejected_applied",
-            LogFields::default()
-                .peer(peer_id)
-                .detail("message_bytes", message.len().to_string()),
+            contact_log(*contact_id).detail("message_bytes", message.len().to_string()),
         ),
         UiCommand::IncomingMessage {
-            peer_id,
+            contact_id,
             message_id,
             sent_at_unix_ms,
             body,
         } => (
             "ui_command_incoming_message_applied",
-            LogFields::default()
-                .peer(peer_id)
+            contact_log(*contact_id)
                 .message(message_id)
                 .body_bytes(body.len())
                 .sent_at(*sent_at_unix_ms),
-        ),
-        UiCommand::PeerConnectionStateChanged {
-            peer_id,
-            state,
-            selected_path,
-            ..
-        } => (
-            "ui_command_peer_connection_state_changed_applied",
-            LogFields::default()
-                .peer(peer_id)
-                .status(state.as_str())
-                .detail("path_kind", selected_path.kind.as_str()),
         ),
     };
     logging::log_event("tui", event, fields);
@@ -1345,14 +1385,30 @@ mod tests {
         peer_id_from_secret(&iroh::SecretKey::from_bytes(&[byte; 32]))
     }
 
-    fn connection_state_changed(peer_id: PeerId, state: ContactConnectionState) -> UiCommand {
-        UiCommand::PeerConnectionStateChanged {
-            peer_id,
-            state,
-            selected_path: SelectedPath::unknown(),
-            connected_since: None,
-            recovery: ContactRecovery::idle(),
-        }
+    use crate::{
+        domain::connection::{ContactRecovery, SelectedPath},
+        tui::tests::contact,
+    };
+
+    fn connected(index: u8) -> ContactView {
+        let mut row = contact(index);
+        row.devices[0].connection_state = ContactConnectionState::Connected;
+        row
+    }
+
+    fn grouped() -> ContactView {
+        let mut row = connected(21);
+        row.account_id = Some(crate::tui::tests::account_id());
+        let mut second = contact(22).devices.remove(0);
+        second.grant.contact = row.id();
+        row.devices.push(second);
+        row
+    }
+
+    fn connection_state_changed(index: u8, state: ContactConnectionState) -> UiCommand {
+        let mut row = contact(index);
+        row.devices[0].connection_state = state;
+        UiCommand::ContactsReplaced(vec![row])
     }
 
     fn app_with_contacts(contacts: Vec<ContactView>) -> TuiApp {
@@ -1413,8 +1469,7 @@ mod tests {
     fn duplicate_selects_existing_contact_without_effect() {
         let own = peer_id_for_test(13);
         let other = peer_id_for_test(14);
-        let mut app =
-            app_with_own_peer_and_contacts(own, vec![ContactView::from_peer_id(other.clone())]);
+        let mut app = app_with_own_peer_and_contacts(own, vec![contact(14)]);
         app.open_add_contact();
         app.update(Action::Paste(other.as_str().to_owned()));
         app.update(Action::Activate);
@@ -1478,48 +1533,62 @@ mod tests {
     }
 
     #[test]
-    fn same_account_drafts_and_send_target_follow_the_selected_endpoint() {
-        let account = crate::tui::tests::account_id();
-        let contacts = [21, 22].map(|index| {
-            let mut contact = ContactView::from_peer_id(peer_id_for_test(index));
-            contact.account_id = Some(account);
-            contact.connection_state = ContactConnectionState::Connected;
-            contact
-        });
-        let second = contacts[1].id();
-        let mut app = app_with_contacts(contacts.into());
-        enter_draft(&mut app, "first draft");
-        app.update(Action::FocusList);
-        app.update(Action::Navigate(1));
-        assert_eq!(app.details_props().contact.unwrap().id(), second);
-        enter_draft(&mut app, "only second");
+    fn upgrade_and_reordering_preserve_pending_and_editable_drafts() {
+        let id = contact(21).id();
+        let other = contact(23);
+        let mut app = app_with_contacts(vec![connected(21), other.clone()]);
+        app.apply_command(incoming(id, "earlier"));
+        app.apply_command(incoming(id, "later"));
+        enter_draft(&mut app, "submitted");
+        app.update(Action::Navigate(-1));
         app.update(Action::SubmitDraft);
         assert_eq!(
             app.take_effect(),
             Some(UiEffect::SendText {
-                peer_id: second.clone(),
-                body: "only second".into()
+                contact_id: id,
+                body: "submitted".into()
             })
         );
-        app.apply_command(UiCommand::ContactRemoved(second));
-        assert_eq!(app.chat_props().draft, "first draft");
-        assert_eq!(
-            app.details_props().contact.unwrap().account_id,
-            Some(account)
+        app.update(Action::Paste("next".into()));
+        app.update(Action::MoveCursor(-1));
+        use crate::domain::contact::{Alias, ContactKind, LocalContact};
+        let upgraded = ContactView::new(
+            LocalContact {
+                id,
+                alias: Some(Alias::new(other.label().to_owned()).unwrap()),
+                kind: ContactKind::Verified(crate::tui::tests::account_id()),
+            },
+            grouped().devices,
+            false,
+            &peer_id_for_test(21),
         );
+        app.apply_command(UiCommand::ContactsReplaced(vec![other, upgraded]));
+        assert_eq!(app.active_id(), Some(id));
+        assert_eq!(app.sidebar_props().selected, 1);
+        assert_eq!(app.chat_props().messages.len(), 2);
+        assert_eq!(app.chat_props().scroll_offset, 1);
+        assert!(app.chat.drafts[&id].pending());
+        app.apply_command(UiCommand::SendRejected {
+            contact_id: id,
+            message: "busy".into(),
+        });
+        assert_eq!(app.chat_props().draft, "next");
+        assert_eq!(app.chat_props().cursor, 3);
+        app.update(Action::SwitchDraft);
+        assert_eq!(app.chat_props().draft, "submitted");
+        app.update(Action::SwitchDraft);
+        assert_eq!(app.chat_props().cursor, 3);
     }
 
     #[test]
     fn submit_emits_send_effect_but_keeps_draft_until_queue_admission() {
-        let mut contact = ContactView::from_peer_id(peer_id_for_test(1));
-        contact.connection_state = ContactConnectionState::Connected;
-        let mut app = app_with_contacts(vec![contact]);
+        let mut app = app_with_contacts(vec![connected(1)]);
         enter_draft(&mut app, "hello");
         app.update(Action::SubmitDraft);
         assert_eq!(
             app.take_effect(),
             Some(UiEffect::SendText {
-                peer_id: peer_id_for_test(1),
+                contact_id: contact(1).id(),
                 body: "hello".into(),
             })
         );
@@ -1542,17 +1611,14 @@ mod tests {
 
     #[test]
     fn late_admission_keeps_only_the_next_draft_with_its_cursor() {
-        let peer = peer_id_for_test(32);
-        let mut contact = ContactView::from_peer_id(peer.clone());
-        contact.connection_state = ContactConnectionState::Connected;
-        let mut app = app_with_contacts(vec![contact]);
+        let mut app = app_with_contacts(vec![connected(32)]);
         enter_draft(&mut app, "one");
         app.update(Action::SubmitDraft);
         assert!(matches!(app.take_effect(), Some(UiEffect::SendText { .. })));
         app.update(Action::Paste("one👋".into()));
         app.update(Action::MoveCursor(-1));
         app.apply_command(UiCommand::OutgoingQueued {
-            peer_id: peer,
+            contact_id: contact(32).id(),
             message_id: MessageId::new([32; 16]),
             sent_at_unix_ms: 0,
             body: "one".into(),
@@ -1567,10 +1633,7 @@ mod tests {
 
     #[test]
     fn repeated_rejection_keeps_both_drafts_separate_until_manual_admission() {
-        let peer = peer_id_for_test(33);
-        let mut contact = ContactView::from_peer_id(peer.clone());
-        contact.connection_state = ContactConnectionState::Connected;
-        let mut app = app_with_contacts(vec![contact]);
+        let mut app = app_with_contacts(vec![connected(33)]);
         enter_draft(&mut app, "👋");
         app.update(Action::SubmitDraft);
         assert!(matches!(app.take_effect(), Some(UiEffect::SendText { .. })));
@@ -1578,7 +1641,7 @@ mod tests {
         app.update(Action::MoveCursor(-1));
         app.update(Action::SubmitDraft);
         let rejection = UiCommand::SendRejected {
-            peer_id: peer.clone(),
+            contact_id: contact(33).id(),
             message: "Message queue is full".into(),
         };
         app.apply_command(rejection.clone());
@@ -1599,7 +1662,7 @@ mod tests {
         app.update(Action::SubmitDraft);
         assert!(matches!(app.take_effect(), Some(UiEffect::SendText {body, ..}) if body == "abc"));
         app.apply_command(UiCommand::OutgoingQueued {
-            peer_id: peer,
+            contact_id: contact(33).id(),
             message_id: MessageId::new([33; 16]),
             sent_at_unix_ms: 0,
             body: "abc".into(),
@@ -1612,25 +1675,24 @@ mod tests {
 
     #[test]
     fn submit_while_not_connected_keeps_draft_and_skips_effect() {
-        let mut app = app_with_contacts(vec![ContactView::from_peer_id(peer_id_for_test(1))]);
+        let mut app = app_with_contacts(vec![contact(1)]);
         enter_draft(&mut app, "hello");
         app.update(Action::SubmitDraft);
         assert_eq!(app.take_effect(), None);
         assert_eq!(app.chat_props().draft, "hello");
-        assert_eq!(app.status(), Some("Peer is not connected"));
+        assert_eq!(app.status(), Some("No device is connected"));
     }
 
     #[test]
     fn contact_added_and_duplicate_use_the_same_selection_rule() {
-        let peer = peer_id_for_test(30);
+        let id = contact(30).id();
         let mut app = app_with_own_peer(peer_id_for_test(31));
         app.sidebar.tab = SidebarTab::Relays;
         app.details.contacts_scroll = 7;
 
-        app.apply_command(UiCommand::ContactAdded(ContactView::from_peer_id(
-            peer.clone(),
-        )));
-        app.apply_command(UiCommand::ContactAlreadyExists(peer));
+        app.apply_command(UiCommand::ContactsReplaced(vec![contact(30)]));
+        app.apply_command(UiCommand::ContactAdded(id));
+        app.apply_command(UiCommand::ContactAlreadyExists(id));
 
         assert_eq!(app.sidebar.contact_index, 0);
         assert_eq!(app.sidebar.tab, SidebarTab::Contacts);
@@ -1639,31 +1701,31 @@ mod tests {
 
     #[test]
     fn settlement_only_updates_an_existing_local_message() {
-        let peer = peer_id_for_test(33);
+        let id = contact(33).id();
         let message_id = MessageId::new([33; 16]);
-        let mut app = app_with_contacts(vec![ContactView::from_peer_id(peer.clone())]);
+        let mut app = app_with_contacts(vec![contact(33)]);
 
         app.apply_command(UiCommand::OutgoingQueued {
-            peer_id: peer.clone(),
+            contact_id: id,
             message_id,
             sent_at_unix_ms: 0,
             body: "hello".into(),
         });
 
         app.apply_command(UiCommand::OutgoingSettled {
-            peer_id: peer.clone(),
+            contact_id: id,
             message_id,
             delivery: DeliveryState::Delivered,
         });
 
         assert_eq!(
-            app.data.chats[&peer][0].delivery,
+            app.data.chats[&id][0].delivery,
             Some(DeliveryState::Delivered)
         );
 
-        let missing = peer_id_for_test(34);
+        let missing = contact(34).id();
         app.apply_command(UiCommand::OutgoingSettled {
-            peer_id: missing.clone(),
+            contact_id: missing,
             message_id,
             delivery: DeliveryState::Failed,
         });
@@ -1672,30 +1734,42 @@ mod tests {
 
     #[test]
     fn incoming_for_inactive_contact_increments_unread_until_that_contact_is_selected() {
-        let first = ContactView::from_peer_id(peer_id_for_test(1));
-        let second = ContactView::from_peer_id(peer_id_for_test(2));
-        let mut app = app_with_contacts(vec![first, second]);
-        app.apply_command(incoming(peer_id_for_test(2), "hello"));
-        assert_eq!(app.data.contacts[1].unread_count, 1);
+        let id = grouped().id();
+        let mut app = app_with_contacts(vec![grouped(), contact(1)]);
+        enter_draft(&mut app, "saved");
+        app.update(Action::FocusList);
+        app.update(Action::Navigate(1));
+        app.apply_command(incoming(id, "primary"));
+        app.apply_command(UiCommand::ContactsReplaced(vec![contact(1), grouped()]));
+        app.apply_command(incoming(id, "linked"));
+        assert_eq!(app.data.contacts[1].unread_count, 2);
+        assert!(app.chat_props().messages.is_empty());
         app.update(Action::Navigate(1));
         assert_eq!(app.data.contacts[1].unread_count, 0);
+        assert_eq!(app.chat_props().draft, "saved");
+        assert_eq!(
+            app.chat_props()
+                .messages
+                .iter()
+                .map(|m| m.body.as_str())
+                .collect::<Vec<_>>(),
+            ["primary", "linked"]
+        );
     }
 
     #[test]
     fn send_rejected_preserves_draft_and_clears_pending_admission() {
-        let peer = peer_id_for_test(1);
-        let mut contact = ContactView::from_peer_id(peer.clone());
-        contact.connection_state = ContactConnectionState::Connected;
-        let mut app = app_with_contacts(vec![contact]);
+        let id = contact(1).id();
+        let mut app = app_with_contacts(vec![connected(1)]);
         enter_draft(&mut app, "hello");
         app.update(Action::SubmitDraft);
         assert!(matches!(app.take_effect(), Some(UiEffect::SendText { .. })));
         app.apply_command(UiCommand::SendRejected {
-            peer_id: peer.clone(),
+            contact_id: id,
             message: "Message queue is full".into(),
         });
         assert_eq!(app.chat_props().draft, "hello");
-        assert!(!app.chat.drafts[&peer].pending());
+        assert!(!app.chat.drafts[&id].pending());
         assert_eq!(app.status(), Some("Message queue is full"));
         app.update(Action::SubmitDraft);
         assert!(matches!(app.take_effect(), Some(UiEffect::SendText { .. })));
@@ -1704,22 +1778,20 @@ mod tests {
 
     #[test]
     fn recovery_never_resubmits_or_confirms_an_unconfirmed_message() {
-        let peer = peer_id_for_test(35);
+        let id = contact(35).id();
         let message_id = MessageId::new([35; 16]);
-        let mut contact = ContactView::from_peer_id(peer.clone());
-        contact.connection_state = ContactConnectionState::Connected;
-        let mut app = app_with_contacts(vec![contact]);
+        let mut app = app_with_contacts(vec![connected(35)]);
         enter_draft(&mut app, "hello");
         app.update(Action::SubmitDraft);
         assert!(matches!(app.take_effect(), Some(UiEffect::SendText { .. })));
         app.apply_command(UiCommand::OutgoingQueued {
-            peer_id: peer.clone(),
+            contact_id: id,
             message_id,
             sent_at_unix_ms: 0,
             body: "hello".into(),
         });
         app.apply_command(UiCommand::OutgoingSettled {
-            peer_id: peer.clone(),
+            contact_id: id,
             message_id,
             delivery: DeliveryState::Unconfirmed,
         });
@@ -1727,76 +1799,118 @@ mod tests {
             ContactConnectionState::Connecting,
             ContactConnectionState::Connected,
         ] {
-            app.apply_command(connection_state_changed(peer.clone(), state));
+            app.apply_command(connection_state_changed(35, state));
         }
         app.update(Action::SubmitDraft);
         assert_eq!(app.take_effect(), None);
         app.apply_command(UiCommand::OutgoingSettled {
-            peer_id: peer.clone(),
+            contact_id: id,
             message_id,
             delivery: DeliveryState::Delivered,
         });
         assert_eq!(
-            app.data.chats[&peer][0].delivery,
+            app.data.chats[&id][0].delivery,
             Some(DeliveryState::Unconfirmed)
         );
     }
 
     #[test]
     fn stale_outgoing_settled_does_not_create_a_message() {
-        let mut app = app_with_contacts(vec![ContactView::from_peer_id(peer_id_for_test(1))]);
+        let mut app = app_with_contacts(vec![contact(1)]);
         app.apply_command(UiCommand::OutgoingSettled {
-            peer_id: peer_id_for_test(1),
+            contact_id: contact(1).id(),
             message_id: MessageId::new([9; 16]),
             delivery: DeliveryState::Delivered,
         });
-        assert!(!app.data.chats.contains_key(&peer_id_for_test(1)));
+        assert!(!app.data.chats.contains_key(&contact(1).id()));
     }
 
     #[test]
-    fn removed_contact_clears_chat_editor_scroll_and_pending_send_state() {
-        let peer = peer_id_for_test(32);
-        let mut app = app_with_contacts(vec![ContactView::from_peer_id(peer.clone())]);
-        enter_draft(&mut app, "pending");
-        app.chat.drafts.get_mut(&peer).unwrap().submit();
-        app.chat.scroll.insert(peer.clone(), 3);
-        app.data.chats.insert(peer.clone(), Vec::new());
-
-        app.apply_command(UiCommand::ContactRemoved(peer.clone()));
-
-        assert!(
-            !app.data
-                .contacts
-                .iter()
-                .any(|contact| contact.peer_id == peer)
+    fn late_accepted_text_and_settlement_remain_in_the_retired_conversation() {
+        let mut app = app_with_contacts(vec![connected(32)]);
+        let id = contact(32).id();
+        let message_id = MessageId::new([3; 16]);
+        app.apply_command(UiCommand::OutgoingQueued {
+            contact_id: id,
+            message_id,
+            sent_at_unix_ms: 0,
+            body: "local".into(),
+        });
+        app.apply_command(UiCommand::ContactsReplaced(vec![contact(33)]));
+        app.apply_command(incoming(id, "late"));
+        app.apply_command(UiCommand::OutgoingSettled {
+            contact_id: id,
+            message_id,
+            delivery: DeliveryState::Delivered,
+        });
+        assert!(app.chat_props().messages.is_empty());
+        assert_eq!(app.data.contacts.len(), 1);
+        assert_eq!(app.data.contacts[0].unread_count, 0);
+        assert_eq!(
+            app.data.chats[&id][0].delivery,
+            Some(DeliveryState::Delivered)
         );
-        assert!(!app.data.chats.contains_key(&peer));
-        assert!(!app.chat.drafts.contains_key(&peer));
-        assert!(!app.chat.scroll.contains_key(&peer));
+        assert_eq!(app.data.chats[&id][1].delivery, None);
+        app.apply_command(UiCommand::ContactsReplaced(vec![contact(33), contact(32)]));
+        assert_eq!(app.data.contacts[1].unread_count, 1);
+        app.update(Action::Navigate(1));
+        assert_eq!(app.chat_props().messages[1].body, "late");
     }
 
     #[test]
-    fn incoming_message_for_a_missing_contact_is_ignored() {
-        let missing = peer_id_for_test(35);
-        let mut app = app_with_contacts(Vec::new());
-
-        app.apply_command(incoming(missing.clone(), "late hello"));
-
-        assert!(!app.data.chats.contains_key(&missing));
-        assert!(
-            !app.data
-                .contacts
+    fn late_receipt_after_regrant_does_not_settle_a_newer_send_or_an_incoming_id() {
+        let a = connected(32);
+        let id = a.id();
+        let mut b = connected(33);
+        b.devices[0].peer_id = a.devices[0].peer_id.clone();
+        let mut app = app_with_contacts(vec![a.clone()]);
+        let queued = |byte| UiCommand::OutgoingQueued {
+            contact_id: id,
+            message_id: MessageId::new([byte; 16]),
+            sent_at_unix_ms: 0,
+            body: format!("submission {byte}"),
+        };
+        app.apply_command(incoming(id, "remote with matching ID"));
+        app.apply_command(queued(3));
+        app.apply_command(UiCommand::ContactsReplaced(vec![b.clone()]));
+        let mut fresh = a;
+        fresh.devices[0].grant.id = crate::domain::contact::GrantId::new(34).unwrap();
+        b.devices[0] = contact(35).devices.remove(0);
+        b.devices[0].grant.contact = b.id();
+        app.apply_command(UiCommand::ContactsReplaced(vec![b.clone(), fresh]));
+        app.apply_command(queued(4));
+        app.apply_command(incoming(id, "late"));
+        app.apply_command(UiCommand::OutgoingSettled {
+            contact_id: id,
+            message_id: MessageId::new([3; 16]),
+            delivery: DeliveryState::UnknownContact,
+        });
+        assert_eq!(app.active_contact(), Some(&b));
+        assert!(app.chat_props().messages.is_empty());
+        assert_eq!(app.data.contacts[1].unread_count, 1);
+        assert!(!app.data.contacts[1].approval_required);
+        let messages = &app.data.chats[&id];
+        assert_eq!(
+            messages
                 .iter()
-                .any(|contact| contact.peer_id == missing)
+                .map(|message| message.delivery)
+                .collect::<Vec<_>>(),
+            [
+                None,
+                Some(DeliveryState::UnknownContact),
+                Some(DeliveryState::Pending),
+                None
+            ]
         );
+        assert_eq!(messages[3].body, "late");
     }
 
     #[test]
     fn clear_chat_for_missing_contact_does_not_recreate_history() {
-        let missing = peer_id_for_test(36);
+        let missing = contact(36).id();
         let mut app = app_with_contacts(Vec::new());
 
-        app.apply_command(UiCommand::ClearChat(missing.clone()));
+        app.apply_command(UiCommand::ClearChat(missing));
 
         assert!(!app.data.chats.contains_key(&missing));
         assert!(!app.chat.scroll.contains_key(&missing));
@@ -1804,13 +1918,15 @@ mod tests {
 
     #[test]
     fn clear_chat_while_connecting_keeps_history() {
-        let peer = peer_id_for_test(37);
-        let mut contact = ContactView::from_peer_id(peer.clone());
-        contact.connection_state = ContactConnectionState::Connecting;
-        let mut app = app_with_contacts(vec![contact]);
+        let peer = contact(37).id();
+        let mut app = TuiApp::demo();
+        app.apply_command(connection_state_changed(
+            37,
+            ContactConnectionState::Connecting,
+        ));
         seed_chat(&mut app, &peer, "keep me");
 
-        app.apply_command(UiCommand::ClearChat(peer.clone()));
+        app.apply_command(UiCommand::ClearChat(peer));
 
         assert_eq!(app.data.chats[&peer].len(), 1);
         assert_eq!(app.data.chats[&peer][0].body, "keep me");
@@ -1818,16 +1934,14 @@ mod tests {
 
     #[test]
     fn open_clear_chat_menu_blocks_after_connected_becomes_connecting() {
-        let peer = peer_id_for_test(38);
-        let mut contact = ContactView::from_peer_id(peer.clone());
-        contact.connection_state = ContactConnectionState::Connected;
-        let mut app = app_with_contacts(vec![contact]);
+        let peer = contact(38).id();
+        let mut app = app_with_contacts(vec![connected(38)]);
         seed_chat(&mut app, &peer, "keep me");
         app.focus = Panel::Chat;
 
         app.update(Action::OpenContextMenu);
         app.apply_command(connection_state_changed(
-            peer.clone(),
+            38,
             ContactConnectionState::Connecting,
         ));
         app.update(Action::Activate);
@@ -1839,40 +1953,35 @@ mod tests {
     /// A disconnected contact must expose a working explicit reconnect action.
     #[test]
     fn disconnected_contact_menu_requests_an_immediate_reconnect() {
-        let peer = peer_id_for_test(60);
-        let mut contact = ContactView::from_peer_id(peer.clone());
-        contact.connection_state = ContactConnectionState::NotConnected;
-        let mut app = app_with_contacts(vec![contact]);
+        let grant = contact(60).devices[0].grant;
+        let mut app = app_with_contacts(vec![contact(60)]);
 
         app.update(Action::OpenContextMenu);
         app.update(Action::Navigate(2));
         app.update(Action::Activate);
 
         assert!(app.overlay.overlay.is_none());
-        assert_eq!(app.take_effect(), Some(UiEffect::RetryContact(peer)));
+        assert_eq!(app.take_effect(), Some(UiEffect::RetryContact(grant)));
     }
 
     #[test]
     fn connecting_grant_can_be_withdrawn_without_waiting_for_a_handshake() {
-        let peer = peer_id_for_test(76);
-        let mut contact = ContactView::from_peer_id(peer.clone());
-        contact.account_id = Some(crate::tui::tests::account_id());
-        contact.connection_state = ContactConnectionState::Connecting;
+        let mut contact = grouped();
+        let id = contact.id();
+        contact.devices[0].connection_state = ContactConnectionState::Connecting;
         let mut app = app_with_contacts(vec![contact]);
         app.update(Action::OpenContextMenu);
         app.update(Action::Navigate(3));
         app.update(Action::Activate);
         app.update(Action::Navigate(1));
         app.update(Action::Activate);
-        assert_eq!(app.take_effect(), Some(UiEffect::RemoveContact(peer)));
+        assert_eq!(app.take_effect(), Some(UiEffect::RemoveContact(id)));
     }
 
     #[test]
     fn connected_contact_can_request_recovery_unless_a_dial_is_in_progress() {
-        let peer = peer_id_for_test(61);
-        let mut contact = ContactView::from_peer_id(peer.clone());
-        contact.connection_state = ContactConnectionState::Connected;
-        let mut app = app_with_contacts(vec![contact]);
+        let grant = contact(61).devices[0].grant;
+        let mut app = app_with_contacts(vec![connected(61)]);
 
         app.update(Action::OpenContextMenu);
         let Some(Overlay::Context(menu)) = app.overlay.overlay.as_ref() else {
@@ -1885,18 +1994,15 @@ mod tests {
             .expect("reconnect entry");
         assert_eq!(*label, "Reconnect");
         assert!(enabled, "the current path may no longer carry messages");
-        assert_eq!(action, &MenuAction::Reconnect(peer.clone()));
+        assert_eq!(action, &MenuAction::Reconnect(grant));
 
         app.update(Action::Navigate(2));
         app.update(Action::Activate);
-        assert_eq!(
-            app.take_effect(),
-            Some(UiEffect::RetryContact(peer.clone()))
-        );
+        assert_eq!(app.take_effect(), Some(UiEffect::RetryContact(grant)));
         app.update(Action::OpenContextMenu);
         app.update(Action::Navigate(2));
         app.apply_command(connection_state_changed(
-            peer,
+            61,
             ContactConnectionState::Connecting,
         ));
         let Some(Overlay::Context(menu)) = app.overlay.overlay.as_ref() else {
@@ -1910,37 +2016,25 @@ mod tests {
     /// Connection updates must replace the stored recovery diagnostics.
     #[test]
     fn connection_updates_store_recovery_diagnostics() {
-        let peer = peer_id_for_test(62);
-        let mut app = app_with_contacts(vec![ContactView::from_peer_id(peer.clone())]);
+        let mut row = contact(62);
+        let mut app = TuiApp::demo();
         let next_dial_at = Instant::now() + Duration::from_secs(4);
 
-        app.apply_command(UiCommand::PeerConnectionStateChanged {
-            peer_id: peer.clone(),
-            state: ContactConnectionState::NotConnected,
-            selected_path: SelectedPath::unknown(),
-            connected_since: None,
-            recovery: ContactRecovery {
-                dial_failures: 2,
-                next_dial_at: Some(next_dial_at),
-                last_dial_error: Some("dial failed".to_owned()),
-            },
-        });
-        assert_eq!(app.data.contacts[0].recovery.dial_failures, 2);
-        assert!(app.data.contacts[0].recovery.is_retrying());
+        row.devices[0].recovery = ContactRecovery {
+            dial_failures: 2,
+            next_dial_at: Some(next_dial_at),
+            last_dial_error: Some("dial failed".to_owned()),
+        };
+        app.apply_command(UiCommand::ContactsReplaced(vec![row]));
+        let recovery = &app.data.contacts[0].devices[0].recovery;
+        assert_eq!(recovery.dial_failures, 2);
+        assert!(recovery.is_retrying());
+        assert_eq!(recovery.next_dial_at, Some(next_dial_at));
+        app.apply_command(UiCommand::ContactsReplaced(vec![connected(62)]));
         assert_eq!(
-            app.data.contacts[0].recovery.next_dial_at,
-            Some(next_dial_at)
+            app.data.contacts[0].devices[0].recovery,
+            ContactRecovery::idle()
         );
-
-        // A later successful connection publishes clean diagnostics.
-        app.apply_command(UiCommand::PeerConnectionStateChanged {
-            peer_id: peer,
-            state: ContactConnectionState::Connected,
-            selected_path: SelectedPath::unknown(),
-            connected_since: Some(Instant::now()),
-            recovery: ContactRecovery::idle(),
-        });
-        assert_eq!(app.data.contacts[0].recovery, ContactRecovery::idle());
     }
 
     /// The relay menu must expose every transport mode and mark the active one.
@@ -2181,9 +2275,8 @@ mod tests {
 
         app.update(Action::OpenContextMenu);
         app.update(Action::Navigate(4));
-        app.apply_command(UiCommand::ContactAdded(ContactView::from_peer_id(
-            peer_id_for_test(70),
-        )));
+        app.apply_command(UiCommand::ContactsReplaced(vec![contact(70)]));
+        app.apply_command(UiCommand::ContactAdded(contact(70).id()));
         let mut relays = app.data.relays.clone();
         relays[1].enabled = true;
         app.apply_command(UiCommand::RelaysReplaced(relays));
@@ -2211,16 +2304,18 @@ mod tests {
 
     #[test]
     fn open_clear_chat_menu_allows_action_after_connecting_becomes_connected() {
-        let peer = peer_id_for_test(39);
-        let mut contact = ContactView::from_peer_id(peer.clone());
-        contact.connection_state = ContactConnectionState::Connecting;
-        let mut app = app_with_contacts(vec![contact]);
+        let peer = contact(39).id();
+        let mut app = TuiApp::demo();
+        app.apply_command(connection_state_changed(
+            39,
+            ContactConnectionState::Connecting,
+        ));
         seed_chat(&mut app, &peer, "clear me");
         app.focus = Panel::Chat;
 
         app.update(Action::OpenContextMenu);
         app.apply_command(connection_state_changed(
-            peer.clone(),
+            39,
             ContactConnectionState::Connected,
         ));
         app.update(Action::Activate);
@@ -2239,101 +2334,105 @@ mod tests {
     }
 
     #[test]
-    fn peer_connection_state_updates_existing_contact_and_ignores_unknown_peers() {
-        let peer = peer_id_for_test(1);
-        let unknown = peer_id_for_test(2);
-        let mut app = app_with_contacts(vec![ContactView::from_peer_id(peer.clone())]);
+    fn inspection_copy_reconnect_and_removal_are_scoped_to_the_displayed_grant() {
+        let row = grouped();
+        let second = row.devices[1].clone();
+        let mut app = app_with_contacts(vec![row.clone()]);
+        enter_draft(&mut app, "retained");
+        app.update(Action::FocusList);
+        let activate = |app: &mut TuiApp, index| {
+            app.update(Action::OpenContextMenu);
+            app.update(Action::Navigate(index));
+            app.update(Action::Activate);
+        };
+        activate(&mut app, 4);
+        assert_eq!(app.details_props().device_index, 1);
+        activate(&mut app, 5);
         assert_eq!(
-            app.data.contacts[0].connection_state,
-            ContactConnectionState::NotConnected
+            app.take_effect(),
+            Some(UiEffect::CopyText(second.peer_id.as_str().into()))
         );
-
-        app.apply_command(connection_state_changed(
-            peer.clone(),
-            ContactConnectionState::Connecting,
-        ));
+        activate(&mut app, 2);
         assert_eq!(
-            app.data.contacts[0].connection_state,
-            ContactConnectionState::Connecting
+            app.take_effect(),
+            Some(UiEffect::RetryContact(second.grant))
         );
-
-        app.apply_command(connection_state_changed(
-            peer.clone(),
-            ContactConnectionState::Connected,
-        ));
+        activate(&mut app, 6);
+        app.update(Action::Navigate(1));
+        app.update(Action::Activate);
         assert_eq!(
-            app.data.contacts[0].connection_state,
-            ContactConnectionState::Connected
+            app.take_effect(),
+            Some(UiEffect::RemoveDevice(second.grant))
         );
-
-        app.apply_command(connection_state_changed(
-            unknown,
-            ContactConnectionState::Connected,
-        ));
-        assert_eq!(app.data.contacts.len(), 1);
-        assert_eq!(app.data.contacts[0].peer_id, peer);
+        activate(&mut app, 6);
+        app.update(Action::Navigate(1));
+        let mut remaining = row;
+        remaining.devices.pop();
+        app.apply_command(UiCommand::ContactsReplaced(vec![remaining.clone()]));
+        app.update(Action::Activate);
+        assert_eq!(app.take_effect(), None);
+        assert_eq!(app.details_props().device_index, 0);
+        assert_eq!(app.chat_props().draft, "retained");
+        assert_eq!(app.active_contact(), Some(&remaining));
     }
 
     #[test]
     fn enriched_connection_updates_apply_path_and_retain_duration_across_path_migration() {
-        let peer = peer_id_for_test(41);
-        let mut app = app_with_contacts(vec![ContactView::from_peer_id(peer.clone())]);
+        let mut row = connected(41);
+        let mut app = TuiApp::demo();
         let since = Instant::now();
 
-        app.apply_command(UiCommand::PeerConnectionStateChanged {
-            peer_id: peer.clone(),
-            state: ContactConnectionState::Connected,
-            selected_path: SelectedPath::new(
-                crate::domain::connection::SelectedPathKind::Relay,
-                Some("relay:https://relay.example.test.".into()),
-            ),
-            connected_since: Some(since),
-            recovery: ContactRecovery::idle(),
-        });
+        row.devices[0].connected_since = Some(since);
+        row.devices[0].selected_path = SelectedPath::new(
+            crate::domain::connection::SelectedPathKind::Relay,
+            Some("relay:https://relay.example.test.".into()),
+        );
+        app.apply_command(UiCommand::ContactsReplaced(vec![row.clone()]));
         assert_eq!(
-            app.data.contacts[0].selected_path.kind,
+            app.data.contacts[0].devices[0].selected_path.kind,
             crate::domain::connection::SelectedPathKind::Relay
         );
-        assert_eq!(app.data.contacts[0].connected_since, Some(since));
-
-        app.apply_command(UiCommand::PeerConnectionStateChanged {
-            peer_id: peer.clone(),
-            state: ContactConnectionState::Connected,
-            selected_path: SelectedPath::new(
-                crate::domain::connection::SelectedPathKind::DirectIp,
-                Some("ip:192.0.2.10:44321".into()),
-            ),
-            connected_since: Some(since),
-            recovery: ContactRecovery::idle(),
-        });
+        assert_eq!(app.data.contacts[0].devices[0].connected_since, Some(since));
+        row.devices[0].selected_path = SelectedPath::new(
+            crate::domain::connection::SelectedPathKind::DirectIp,
+            Some("ip:192.0.2.10:44321".into()),
+        );
+        app.apply_command(UiCommand::ContactsReplaced(vec![row]));
         assert_eq!(
-            app.data.contacts[0].selected_path.kind,
+            app.data.contacts[0].devices[0].selected_path.kind,
             crate::domain::connection::SelectedPathKind::DirectIp
         );
         assert_eq!(
-            app.data.contacts[0].selected_path.remote_address.as_deref(),
+            app.data.contacts[0].devices[0]
+                .selected_path
+                .remote_address
+                .as_deref(),
             Some("ip:192.0.2.10:44321")
         );
-        assert_eq!(app.data.contacts[0].connected_since, Some(since));
+        assert_eq!(app.data.contacts[0].devices[0].connected_since, Some(since));
 
         let props = app.details_props();
         assert!(props.connected_for.is_some());
 
         app.apply_command(connection_state_changed(
-            peer,
+            41,
             ContactConnectionState::NotConnected,
         ));
-        assert_eq!(app.data.contacts[0].selected_path, SelectedPath::unknown());
-        assert!(app.data.contacts[0].connected_since.is_none());
+        assert_eq!(
+            app.data.contacts[0].devices[0].selected_path,
+            SelectedPath::unknown()
+        );
+        assert!(app.data.contacts[0].devices[0].connected_since.is_none());
         assert!(app.details_props().connected_for.is_none());
     }
 
     #[test]
     fn connecting_animation_advances_only_while_a_contact_is_connecting() {
-        let peer = peer_id_for_test(1);
-        let mut contact = ContactView::from_peer_id(peer);
-        contact.connection_state = ContactConnectionState::Connecting;
-        let mut app = app_with_contacts(vec![contact]);
+        let mut app = TuiApp::demo();
+        app.apply_command(connection_state_changed(
+            1,
+            ContactConnectionState::Connecting,
+        ));
 
         assert_eq!(app.sidebar_props().connecting_frame, 0);
         app.advance_connecting_animation();
@@ -2344,7 +2443,10 @@ mod tests {
         }
         assert_eq!(app.sidebar_props().connecting_frame, 0);
 
-        app.data.contacts[0].connection_state = ContactConnectionState::Connected;
+        app.apply_command(connection_state_changed(
+            1,
+            ContactConnectionState::Connected,
+        ));
         app.advance_connecting_animation();
         assert_eq!(app.sidebar_props().connecting_frame, 0);
     }
@@ -2365,26 +2467,16 @@ mod tests {
     #[test]
     fn applying_contact_added_updates_visible_list() {
         let mut app = app_with_own_peer(peer_id_for_test(17));
-        let first = ContactView::from_peer_id(peer_id_for_test(18));
-        let second = ContactView::from_peer_id(peer_id_for_test(19));
-
-        app.apply_command(UiCommand::ContactAdded(first.clone()));
-        app.apply_command(UiCommand::ContactAdded(second.clone()));
-
+        let first = contact(18);
+        let second = contact(19);
+        app.apply_command(UiCommand::ContactsReplaced(vec![
+            first.clone(),
+            second.clone(),
+        ]));
+        app.apply_command(UiCommand::ContactAdded(second.id()));
         let props = app.sidebar_props();
-        assert_eq!(props.contacts.len(), 2);
-        assert!(
-            props
-                .contacts
-                .iter()
-                .any(|contact| contact.peer_id == first.peer_id)
-        );
-        assert!(
-            props
-                .contacts
-                .iter()
-                .any(|contact| contact.peer_id == second.peer_id)
-        );
+        assert_eq!(props.contacts, [first, second]);
+        assert_eq!(props.selected, 1);
     }
 
     fn enter_draft(app: &mut TuiApp, body: &str) {
@@ -2395,9 +2487,9 @@ mod tests {
         }
     }
 
-    fn seed_chat(app: &mut TuiApp, peer: &PeerId, body: &str) {
+    fn seed_chat(app: &mut TuiApp, peer: &ContactId, body: &str) {
         app.data.chats.insert(
-            peer.clone(),
+            *peer,
             vec![MessageView {
                 message_id: MessageId::new([7; 16]),
                 sender: MessageSender::Local,
@@ -2408,9 +2500,9 @@ mod tests {
         );
     }
 
-    fn incoming(peer_id: PeerId, body: &str) -> UiCommand {
+    fn incoming(contact_id: ContactId, body: &str) -> UiCommand {
         UiCommand::IncomingMessage {
-            peer_id,
+            contact_id,
             message_id: MessageId::new([3; 16]),
             sent_at_unix_ms: 0,
             body: body.into(),

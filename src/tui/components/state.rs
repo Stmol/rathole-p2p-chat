@@ -6,10 +6,8 @@
 
 use std::collections::BTreeMap;
 
-use crate::tui::{
-    action::{ChatMode, SidebarTab},
-    model::ContactId,
-};
+use crate::domain::contact::{ContactId, Grant};
+use crate::tui::action::{ChatMode, SidebarTab};
 
 use super::{editor::TextEditor, overlay::Overlay};
 
@@ -130,8 +128,8 @@ pub(crate) struct ChatState {
     pub drafts: BTreeMap<ContactId, Drafts>,
     /// Per-contact transcript scroll offsets.
     pub scroll: BTreeMap<ContactId, usize>,
+    pub retired_unread: BTreeMap<ContactId, usize>,
 }
-
 impl Default for ChatState {
     fn default() -> Self {
         Self {
@@ -139,6 +137,7 @@ impl Default for ChatState {
             cursor_visible: true,
             drafts: BTreeMap::new(),
             scroll: BTreeMap::new(),
+            retired_unread: BTreeMap::new(),
         }
     }
 }
@@ -146,6 +145,8 @@ impl Default for ChatState {
 /// Independent scroll offsets for contact and relay details documents.
 #[derive(Debug, Default)]
 pub(crate) struct DetailsState {
+    /// Device under inspection only. Sending never consults this selection.
+    pub device: Option<Grant>,
     /// Scroll offset for contact details.
     pub contacts_scroll: u16,
     /// Scroll offset for relay details.

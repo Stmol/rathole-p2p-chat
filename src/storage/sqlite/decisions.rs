@@ -7,26 +7,11 @@ use nostr::types::Timestamp;
 use super::{LocalIdentity, Repository, Role, Snapshot, ownership, schema};
 use crate::{
     domain::{
-        contact::{Contact, ContactKind},
+        contact::ContactKind,
         identity::{AccountId, PeerId},
     },
     invitation::{ConfirmedInvitation, VerifiedInvitation},
 };
-
-impl Snapshot {
-    pub fn contacts(&self) -> Vec<Contact> {
-        let mut contacts: Vec<_> = self.devices.iter().cloned().map(Contact::new).collect();
-        for row in &self.approvals {
-            contacts.extend(
-                row.active
-                    .iter()
-                    .map(|peer| Contact::approved(peer.clone(), row.account())),
-            );
-        }
-        contacts.sort_by(|a, b| a.peer_id().cmp(b.peer_id()));
-        contacts
-    }
-}
 
 enum RosterUpdate<'a> {
     Issue(&'a VerifiedInvitation),

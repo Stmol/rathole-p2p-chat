@@ -25,7 +25,7 @@ impl Fixture {
         let (shutdown, rx) = oneshot::channel();
         let startup = ChatSessionStartup {
             secret_key: SecretKey::generate(),
-            contacts: Vec::new(),
+            contacts: Contacts::default(),
             repository: MemoryContactRepository::default(),
             temporary_mode: temporary.is_some(),
             transport: ChatTransportConfig {

@@ -6,13 +6,15 @@
 
 - Opt into public discovery with `rathole discover publish` on a selected Nostr relay. Publication exposes active and withdrawn device IDs. Find friends by npub or a hosted NIP-05 name with `discover lookup`, then confirm their full npub with `discover add` to grant access.
 
-- Link additional devices without sharing the owner's account key. Use `rathole devices` for offline requests, approval, linking, listing and withdrawal. Choose one device per chat. Friends must accept the updated roster for a withdrawal to take effect.
+- Link additional devices without sharing the owner's account key. Use `rathole devices` for offline requests, approval, linking, listing and withdrawal. Friends must accept the updated roster for a withdrawal to take effect.
 
 - Exchange signed invitations privately with `rathole invite create`, `inspect` and `accept`. Confirm the account before granting chat access and check its device in contact details. Close the TUI before creating or accepting invitations.
 
 - Each profile now has a persistent local Nostr account. Run `rathole account` to print its public `npub` offline, or open **Contacts → My identity** with `x` to see it alongside the Iroh peer ID used for chat.
 
 ### Changed
+
+- Each verified contact now has one conversation, draft and unread count across approved devices. Each manual send targets one connected device. A missing approval is shown separately from uncertain delivery. Use **Next device** to inspect, reconnect or remove one device, or **Remove contact** to revoke all its devices.
 
 - Existing SQLite profiles upgrade once to schema v2. Each friend keeps a stable local identity across device changes. Current permissions and removals carry over, and independent devices stay separate. Clients that only support schema v1 cannot reopen the upgraded database.
 

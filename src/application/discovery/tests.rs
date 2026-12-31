@@ -141,11 +141,16 @@ async fn domain_publication_lookup_and_explicit_grant_survive_restart() {
         };
         let approved = verified.confirm(account, Timestamp::now()).unwrap();
         repository().accept(approved, |_, _| Ok(())).unwrap();
-        let stored = repository().load().unwrap().contacts();
-        assert_eq!(stored.len(), 1);
-        assert_eq!(stored[0].account_id(), Some(account));
+        let stored = repository().load().unwrap();
+        let mut grants = stored.grants();
+        let (peer, grant) = grants.next().unwrap();
+        assert_eq!(grants.next(), None);
         assert_eq!(
-            stored[0].peer_id(),
+            stored.contact(grant.contact).unwrap().kind,
+            crate::domain::contact::ContactKind::Verified(account)
+        );
+        assert_eq!(
+            peer,
             &peer_id_from_secret(&restore_secret(identity.device.as_ref()).unwrap())
         );
     };
@@ -217,7 +222,7 @@ async fn relay_replay_cannot_reverse_an_imported_withdrawal() {
         );
         let confirmed = evidence.confirm(account, Timestamp::now()).unwrap();
         assert_eq!(repository.accept(confirmed, |_, _| Ok(())).is_ok(), success);
-        assert_eq!(repository.load().unwrap().contacts().len(), count);
+        assert_eq!(repository.load().unwrap().grants().count(), count);
     }
 }
 

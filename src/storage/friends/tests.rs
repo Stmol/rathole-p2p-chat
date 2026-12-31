@@ -134,7 +134,7 @@ fn v2_mixed_decisions_match_after_reopen_and_collisions_are_rejected() {
     let reopened = Repository::open(&path).unwrap().load().unwrap();
     assert_eq!(reopened.projection(), source);
     assert_eq!(reopened.devices, [raw]);
-    assert_eq!(reopened.contacts().len(), 2);
+    assert_eq!(reopened.grants().count(), 2);
     let approved = reopened
         .approvals
         .iter()

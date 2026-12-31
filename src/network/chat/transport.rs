@@ -10,7 +10,7 @@
 //! the local allowlist. Nothing inside a CBOR document grants transport access.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -40,7 +40,7 @@ use super::{
     INCOMING_QUEUE_CAPACITY, IncomingText, MAX_INBOUND_HANDLERS, MAX_INBOUND_SESSIONS,
     MAX_INBOUND_STREAM_HANDLERS, MAX_OUTBOUND_DIALS, random_message_id, unix_ms_now,
 };
-use crate::domain::identity::PeerId;
+use crate::domain::{contact::Grant, identity::PeerId};
 use crate::logging::{self, LogFields};
 use crate::network::identity::peer_id_to_endpoint_id;
 use crate::protocol::{ChatFrame, MessageId, RejectionCode, WireEnvelope};
@@ -91,6 +91,10 @@ pub(super) struct TransportInner {
     pub(super) test_routes: Mutex<HashMap<EndpointId, EndpointAddr>>,
     #[cfg(test)]
     pub(super) dial_attempts: AtomicUsize,
+    #[cfg(test)]
+    unauthorized_texts: AtomicUsize,
+    #[cfg(test)]
+    submission_attempts: AtomicUsize,
     #[cfg(test)]
     pub(super) dial_peak_occupancy: AtomicUsize,
     #[cfg(test)]
@@ -155,6 +159,10 @@ impl TransportInner {
             test_routes: Mutex::new(HashMap::new()),
             #[cfg(test)]
             dial_attempts: AtomicUsize::new(0),
+            #[cfg(test)]
+            unauthorized_texts: AtomicUsize::new(0),
+            #[cfg(test)]
+            submission_attempts: AtomicUsize::new(0),
             #[cfg(test)]
             dial_peak_occupancy: AtomicUsize::new(0),
             #[cfg(test)]
@@ -352,14 +360,17 @@ impl TransportInner {
     async fn session_for_inbound(
         self: &Arc<Self>,
         peer: EndpointId,
+        captured: Option<Grant>,
     ) -> Result<PeerSession, InboundRefusal> {
         let mut sessions = self.sessions.lock().await;
-        // Removal takes this same lock after revoking authorization. Checking
-        // earlier would allow a delayed handshake to recreate a removed session.
-        if !self.contacts.contains(&peer).await {
-            return Err(InboundRefusal::UnknownContact);
-        }
+        let grant = captured.ok_or(InboundRefusal::UnknownContact)?;
+        let _permission = self
+            .contacts
+            .authorise(peer, grant)
+            .await
+            .ok_or(InboundRefusal::UnknownContact)?;
         if let Some(session) = sessions.get(&peer) {
+            assert_eq!(session.grant, grant);
             return Ok(session.clone());
         }
         let permit = self
@@ -367,40 +378,52 @@ impl TransportInner {
             .clone()
             .try_acquire_owned()
             .map_err(|_| InboundRefusal::SessionLimit)?;
-        let session = PeerSession::spawn(peer, self.clone(), Some(permit), false);
+        let session = PeerSession::spawn(peer, grant, self.clone(), Some(permit), false);
         sessions.insert(peer, session.clone());
         Ok(session)
     }
 
     /// An inbound handshake can win the race with contact initialization.
     /// Existing actors already own their connection and recovery schedule.
-    pub(super) async fn ensure_outbound_session(self: &Arc<Self>, peer: EndpointId) {
-        self.sessions
-            .lock()
-            .await
-            .entry(peer)
-            .or_insert_with(|| PeerSession::spawn(peer, self.clone(), None, true));
-    }
-
-    async fn take_removed_sessions(&self, peers: &HashSet<EndpointId>) -> Vec<PeerSession> {
+    pub(super) async fn ensure_outbound_session(self: &Arc<Self>, peer: EndpointId, grant: Grant) {
         let mut sessions = self.sessions.lock().await;
-        peers
-            .iter()
-            .filter_map(|peer| sessions.remove(peer))
-            .collect()
+        let _permission = self
+            .contacts
+            .authorise(peer, grant)
+            .await
+            .expect("initial grant remains current during bind");
+        sessions
+            .entry(peer)
+            .or_insert_with(|| PeerSession::spawn(peer, grant, self.clone(), None, true));
     }
 
     async fn take_all_sessions(&self) -> Vec<PeerSession> {
         let mut sessions = self.sessions.lock().await;
+        // Detached stream handlers may still be waiting for inbound capacity.
+        // Finish the old receiver's publication history before draining it.
+        *self.contacts.0.write().await = Arc::default();
         std::mem::take(&mut *sessions).into_values().collect()
     }
 
-    pub(super) async fn session_state(
+    /// Edits hold this mutex from before the durable decision through actor
+    /// replacement. Keep the guard until the command enters the actor's queue.
+    async fn session(
         &self,
         peer: EndpointId,
-    ) -> Option<crate::domain::connection::ContactConnectionState> {
+        grant: Grant,
+    ) -> Result<tokio::sync::MappedMutexGuard<'_, PeerSession>, DeliveryError> {
         let sessions = self.sessions.lock().await;
-        sessions.get(&peer).map(PeerSession::connection_state)
+        let _permission = self
+            .contacts
+            .authorise(peer, grant)
+            .await
+            .ok_or(DeliveryError::NotAContact)?;
+        tokio::sync::MutexGuard::try_map(sessions, |sessions| {
+            sessions
+                .get_mut(&peer)
+                .filter(|session| session.grant == grant)
+        })
+        .map_err(|_| DeliveryError::PeerNotConnected)
     }
 }
 
@@ -543,8 +566,8 @@ pub(super) async fn bind(
         connection_events_tx,
         config,
     ));
-    for peer in inner.contacts.snapshot().await {
-        inner.ensure_outbound_session(peer).await;
+    for (&peer, &grant) in inner.contacts.snapshot().await.iter() {
+        inner.ensure_outbound_session(peer, grant).await;
     }
     let accept_task = tokio::spawn(accept_loop(inner.clone()));
     let relay_health_task = spawn_watcher(
@@ -597,6 +620,7 @@ async fn accept_loop(inner: Arc<TransportInner>) {
             continue;
         };
         let inner = inner.clone();
+        let captured = inner.contacts.snapshot().await;
         handshakes.push(async move {
             let connection = match incoming.await {
                 Ok(connection) => connection,
@@ -622,7 +646,10 @@ async fn accept_loop(inner: Arc<TransportInner>) {
                     .connection(connection_id)
                     .direction("inbound"),
             );
-            let session = match inner.session_for_inbound(peer).await {
+            let session = match inner
+                .session_for_inbound(peer, captured.get(&peer).copied())
+                .await
+            {
                 Ok(session) => session,
                 Err(refusal) => {
                     let fields = LogFields::default()
@@ -635,7 +662,7 @@ async fn accept_loop(inner: Arc<TransportInner>) {
                                 "connection_rejected",
                                 fields.reason("unknown_contact"),
                             );
-                            handle_unauthorised_connection(connection).await;
+                            handle_unauthorised_connection(connection, &inner).await;
                         }
                         InboundRefusal::SessionLimit => {
                             logging::log_warn(
@@ -662,7 +689,7 @@ async fn accept_loop(inner: Arc<TransportInner>) {
     }
 }
 
-async fn handle_unauthorised_connection(connection: Connection) {
+async fn handle_unauthorised_connection(connection: Connection, _inner: &TransportInner) {
     let peer = connection.remote_id();
     let connection_id = connection.stable_id();
     let accepted = time::timeout(INBOUND_STREAM_TIMEOUT, connection.accept_bi()).await;
@@ -690,6 +717,8 @@ async fn handle_unauthorised_connection(connection: Connection) {
         connection.close(0u32.into(), b"unauthorised");
         return;
     };
+    #[cfg(test)]
+    _inner.unauthorized_texts.fetch_add(1, Ordering::AcqRel);
     logging::log_event(
         "transport",
         "text_frame_received_from_unknown_contact",
@@ -767,7 +796,7 @@ impl ChatTransport {
     /// Starts a transport with the shipped relay set and default mode.
     pub async fn start(
         secret_key: SecretKey,
-        contacts: impl IntoIterator<Item = PeerId>,
+        contacts: impl IntoIterator<Item = (PeerId, Grant)>,
     ) -> Result<
         (
             Self,
@@ -792,7 +821,7 @@ impl ChatTransport {
     /// valid for a mode that disables relays.
     pub async fn start_with_config(
         secret_key: SecretKey,
-        contacts: impl IntoIterator<Item = PeerId>,
+        contacts: impl IntoIterator<Item = (PeerId, Grant)>,
         config: ChatTransportConfig,
         relays: Vec<iroh::RelayUrl>,
     ) -> Result<
@@ -813,40 +842,48 @@ impl ChatTransport {
                 .detail("path_mode", config.path_mode.as_str())
                 .detail("relay_count", relays.len().to_string()),
         );
-        let contacts = ContactAllowlist::from_peer_ids(contacts)
+        let contacts = ContactAllowlist::new(contacts)
             .map_err(|error| ChatStartError::InvalidContact(error.to_string()))?;
         bind(secret_key, contacts, config, relays).await
     }
 
     pub async fn replace_contacts(
         &self,
-        contacts: impl IntoIterator<Item = PeerId>,
+        contacts: impl IntoIterator<Item = (PeerId, Grant)>,
     ) -> Result<(), ChatStartError> {
         self.edit_contacts(|| ((), contacts)).await?.1
     }
 
     /// Keep a synchronous permissions decision and publication indivisible
     /// to all admission checks. Cleanup errors follow an applied decision.
-    pub(crate) async fn edit_contacts<T, P: IntoIterator<Item = PeerId>>(
+    pub(crate) async fn edit_contacts<T, P: IntoIterator<Item = (PeerId, Grant)>>(
         &self,
         decide: impl FnOnce() -> (T, P),
     ) -> Result<(T, Result<(), ChatStartError>), ChatStartError> {
+        let mut sessions = self.inner.sessions.lock().await;
         let (outcome, added, removed) = self
             .inner
             .contacts
             .edit(decide)
             .await
             .map_err(|error| ChatStartError::InvalidContact(error.to_string()))?;
-        let mut failures = Vec::new();
-        stop_sessions(
-            self.inner.take_removed_sessions(&removed).await,
-            DeliveryError::NotAContact,
-            &mut failures,
-        )
-        .await;
-        for peer in added {
-            self.inner.ensure_outbound_session(peer).await;
+        let retired = removed
+            .iter()
+            .filter_map(|peer| sessions.remove(peer))
+            .collect();
+        for (peer, grant) in added {
+            assert!(
+                sessions
+                    .insert(
+                        peer,
+                        PeerSession::spawn(peer, grant, self.inner.clone(), None, true)
+                    )
+                    .is_none()
+            );
         }
+        drop(sessions);
+        let mut failures = Vec::new();
+        stop_sessions(retired, DeliveryError::NotAContact, &mut failures).await;
         logging::log_event(
             "transport",
             "contact_allowlist_replaced",
@@ -938,6 +975,16 @@ impl ChatTransport {
     }
 
     #[cfg(test)]
+    pub(crate) fn unauthorized_text_count(&self) -> usize {
+        self.inner.unauthorized_texts.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn submission_attempt_count(&self) -> usize {
+        self.inner.submission_attempts.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
     pub(crate) fn dial_attempt_count(&self) -> usize {
         self.inner.dial_attempts.load(Ordering::Acquire)
     }
@@ -1002,9 +1049,16 @@ impl ChatClient {
     pub async fn connection_state(
         &self,
         peer_id: &PeerId,
+        grant: Grant,
     ) -> Option<crate::domain::connection::ContactConnectionState> {
         let endpoint_id = peer_id_to_endpoint_id(peer_id).ok()?;
-        self.inner.session_state(endpoint_id).await
+        Some(
+            self.inner
+                .session(endpoint_id, grant)
+                .await
+                .ok()?
+                .connection_state(),
+        )
     }
 
     /// Requests an immediate outbound reconnect attempt for one local contact.
@@ -1018,43 +1072,30 @@ impl ChatClient {
     /// The call does not wait for the attempt's outcome. The resulting state and
     /// recovery diagnostics are published through the transport's connection
     /// event stream like any scheduled attempt.
-    pub async fn request_dial(&self, peer_id: &PeerId) -> Result<(), DeliveryError> {
+    pub async fn request_dial(&self, peer_id: &PeerId, grant: Grant) -> Result<(), DeliveryError> {
         let endpoint_id =
             peer_id_to_endpoint_id(peer_id).map_err(|_| DeliveryError::NotAContact)?;
-        if !self.inner.contacts.contains(&endpoint_id).await {
-            return Err(DeliveryError::NotAContact);
-        }
-        let session = {
-            let sessions = self.inner.sessions.lock().await;
-            sessions.get(&endpoint_id).cloned()
-        };
-        match session {
-            Some(session) => {
-                session.request_outbound_dial();
-                Ok(())
-            }
-            None => Err(DeliveryError::PeerNotConnected),
-        }
+        self.inner
+            .session(endpoint_id, grant)
+            .await?
+            .request_outbound_dial();
+        Ok(())
     }
 
     pub async fn send_text(
         &self,
         peer_id: PeerId,
+        grant: Grant,
         body: impl Into<String>,
     ) -> Result<DeliveryHandle, DeliveryError> {
+        #[cfg(test)]
+        self.inner
+            .submission_attempts
+            .fetch_add(1, Ordering::AcqRel);
         let body = body.into();
         let endpoint_id =
             peer_id_to_endpoint_id(&peer_id).map_err(|_| DeliveryError::NotAContact)?;
-        if !self.inner.contacts.contains(&endpoint_id).await {
-            return Err(DeliveryError::NotAContact);
-        }
-        let session = {
-            let sessions = self.inner.sessions.lock().await;
-            sessions
-                .get(&endpoint_id)
-                .cloned()
-                .ok_or(DeliveryError::PeerNotConnected)?
-        };
+        let session = self.inner.session(endpoint_id, grant).await?;
         match session.connection_state() {
             // Readiness is the logical Iroh connection handshake, not the
             // selected path kind. Relay-backed sessions are immediately
@@ -1086,6 +1127,8 @@ impl ChatClient {
         session.try_enqueue(delivery)?;
         spawn_deadline(deadline, completion, cancellation, endpoint_id, message_id);
         Ok(DeliveryHandle {
+            peer_id,
+            grant,
             message_id,
             sent_at_unix_ms,
             completion: completion_rx,
@@ -1184,16 +1227,43 @@ mod tests {
     async fn a_late_handshake_cannot_recreate_a_removed_session() {
         let remote = SecretKey::from_bytes(&[8; 32]);
         let peer = crate::network::identity::peer_id_from_secret(&remote);
-        let (transport, _, _, _) = ChatTransport::start(SecretKey::from_bytes(&[9; 32]), [peer])
-            .await
-            .unwrap();
+        let grant = crate::network::chat::tests::grant();
+        let (transport, client, _, _) =
+            ChatTransport::start(SecretKey::from_bytes(&[9; 32]), [(peer.clone(), grant)])
+                .await
+                .unwrap();
         transport.replace_contacts([]).await.unwrap();
         let inner = transport.inner();
         assert!(matches!(
-            inner.session_for_inbound(remote.public()).await,
+            inner
+                .session_for_inbound(remote.public(), Some(grant))
+                .await,
             Err(InboundRefusal::UnknownContact)
         ));
-        assert!(inner.session_state(remote.public()).await.is_none());
+        assert!(client.connection_state(&peer, grant).await.is_none());
+        for (contact, id) in [(2, 2), (1, 3)] {
+            let replacement = crate::network::chat::tests::permission(contact, id);
+            transport
+                .replace_contacts([(peer.clone(), replacement)])
+                .await
+                .unwrap();
+            assert!(matches!(
+                inner
+                    .session_for_inbound(remote.public(), Some(grant))
+                    .await,
+                Err(InboundRefusal::UnknownContact)
+            ));
+            assert!(client.connection_state(&peer, grant).await.is_none());
+            assert!(client.connection_state(&peer, replacement).await.is_some());
+            assert!(matches!(
+                client.request_dial(&peer, grant).await,
+                Err(DeliveryError::NotAContact)
+            ));
+            assert!(matches!(
+                client.send_text(peer.clone(), grant, "obsolete").await,
+                Err(DeliveryError::NotAContact)
+            ));
+        }
         transport.shutdown().await.unwrap();
     }
 

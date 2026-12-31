@@ -637,5 +637,19 @@ fn restoration_notices_and_expiry_are_checked_before_granting() {
     assert_eq!(Repository::open(&path).unwrap().load().unwrap(), partial);
     repo.accept_with_clock(invitation(), || valid, |_, _| Ok(()))
         .unwrap();
-    assert_eq!(repo.load().unwrap().contacts(), initial.contacts());
+    let restored = repo.load().unwrap();
+    assert_eq!(
+        restored.approvals[0].active(),
+        initial.approvals[0].active()
+    );
+    assert_eq!(
+        restored.approvals[0].account(),
+        initial.approvals[0].account()
+    );
+    assert!(
+        restored
+            .grants()
+            .map(|(p, _)| p)
+            .eq(initial.grants().map(|(p, _)| p))
+    );
 }

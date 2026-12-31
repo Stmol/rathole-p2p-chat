@@ -240,7 +240,7 @@ fn ambiguous_commit_requires_an_exact_match_including_retired_grant_ids() {
     let result = book.write(|db, expected| {
         let removed = db.apply(expected, Edit::Remove(grant.id))?;
         let replaced = db.apply(&removed, Edit::Add(peer.clone()))?;
-        assert_eq!(expected.contacts(), replaced.contacts());
+        assert_eq!(expected.devices, replaced.devices);
         assert_ne!(expected.owner(&peer), replaced.owner(&peer));
         Err(uncertain(removed))
     });

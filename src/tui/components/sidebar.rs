@@ -19,7 +19,7 @@ use crate::tui::{
     action::SidebarTab,
     components::props::SidebarProps,
     config::SidebarConfig,
-    model::{TransportMode, fit_peer_id, short_peer_id},
+    model::{TransportMode, fit_peer_id},
     theme::{UiTheme, panel_block_with_theme},
 };
 
@@ -105,7 +105,7 @@ fn render_contacts(
         .iter()
         .map(|contact| {
             let (glyph, color) = connection_marker(
-                contact.connection_state,
+                contact.connection_state(),
                 props.connecting_frame,
                 config,
                 theme,
@@ -130,9 +130,9 @@ fn render_contacts(
                 })
                 .unwrap_or_default();
             let available = columns.saturating_sub(marker.width() + unread.len() + hint.len());
-            let mut label = short_peer_id(&contact.peer_id);
-            if label.chars().count() > available {
-                label = fit_peer_id(contact.peer_id.as_str(), available);
+            let mut label = contact.compact_label();
+            while Span::raw(label.as_str()).width() > available {
+                label = fit_peer_id(contact.label(), label.chars().count() - 1);
             }
             label.push_str(&unread);
             ListItem::new(Line::from(vec![
@@ -287,13 +287,10 @@ mod tests {
 
     use super::*;
     use crate::{
-        network::identity::peer_id_from_secret,
+        tui::tests::contact,
         tui::{
-            action::SidebarTab,
-            components::props::SidebarProps,
-            config::UiConfig,
-            model::{ContactView, RelayView},
-            theme::UiTheme,
+            action::SidebarTab, components::props::SidebarProps, config::UiConfig,
+            model::RelayView, theme::UiTheme,
         },
     };
 
@@ -394,8 +391,8 @@ mod tests {
     }
 
     #[test]
-    fn contacts_row_shows_compact_peer_id() {
-        let contact = ContactView::from_peer_id(peer_id_for_test(4));
+    fn contacts_row_shows_local_label() {
+        let contact = contact(4);
         let text = render_sidebar_props(
             SidebarProps {
                 transport_mode: TransportMode::Saved(crate::network::chat::IrohPathMode::Auto),
@@ -411,18 +408,18 @@ mod tests {
             40,
             16,
         );
-        assert!(text.contains(&short_peer_id(&contact.peer_id)));
+        assert!(text.contains(&contact.compact_label()));
         assert!(!text.contains("presence"));
     }
 
     #[test]
-    fn approved_devices_share_an_account_hint_but_keep_distinct_peer_ids() {
-        let account = crate::tui::tests::account_id();
-        let contacts = [4, 5].map(|index| {
-            let mut contact = ContactView::from_peer_id(peer_id_for_test(index));
-            contact.account_id = Some(account);
-            contact
-        });
+    fn approved_devices_share_one_label_and_account_hint() {
+        let mut row = contact(4);
+        row.account_id = Some(crate::tui::tests::account_id());
+        let mut device = contact(5).devices.remove(0);
+        device.grant.contact = row.id();
+        row.devices.push(device);
+        let contacts = [row];
         let config = UiConfig::default();
         let text = render_sidebar_props(
             SidebarProps {
@@ -431,7 +428,7 @@ mod tests {
                 contacts: &contacts,
                 transport_mode: TransportMode::Saved(crate::network::chat::IrohPathMode::Auto),
                 relays: &[],
-                selected: 1,
+                selected: 0,
                 connecting_frame: 0,
             },
             &config.sidebar,
@@ -439,21 +436,25 @@ mod tests {
             config.layout.sidebar_width,
             16,
         );
-        for contact in contacts {
-            assert!(
-                text.contains(&format!("{} @uy8jwk", short_peer_id(&contact.peer_id))),
-                "{text}"
-            );
-        }
+        assert_eq!(text.matches("Contact 4 @uy8jwk").count(), 1, "{text}");
     }
 
     #[test]
     fn unread_device_rows_reserve_the_account_hint_and_scrollbar() {
         let config = UiConfig::default();
-        let mut contacts: Vec<_> = (1..=12)
-            .map(|id| ContactView::from_peer_id(peer_id_for_test(id)))
-            .collect();
-        contacts[0].account_id = Some(crate::tui::tests::account_id());
+        let mut contacts: Vec<_> = (1..=12).map(contact).collect();
+        use crate::domain::contact::{Alias, ContactKind, LocalContact};
+        assert!(Alias::new("Bob\u{1b}[m".into()).is_err());
+        contacts[0] = crate::tui::ContactView::new(
+            LocalContact {
+                id: contacts[0].id(),
+                alias: Some(Alias::new("A sufficiently long local label".into()).unwrap()),
+                kind: ContactKind::Verified(crate::tui::tests::account_id()),
+            },
+            contacts[0].devices.clone(),
+            false,
+            &contacts[0].devices[0].peer_id,
+        );
         contacts[0].unread_count = 1;
         for (count, peer_width) in [(1, 14), (12, 13)] {
             let text = render_sidebar_props(
@@ -471,14 +472,14 @@ mod tests {
                 config.layout.sidebar_width,
                 12,
             );
-            let peer = fit_peer_id(contacts[0].peer_id.as_str(), peer_width);
+            let peer = fit_peer_id(contacts[0].label(), peer_width);
             assert!(text.contains(&format!("{peer} (1) @uy8jwk")), "{text}");
         }
     }
 
     #[test]
     fn contacts_row_includes_unread_count_only_when_nonzero() {
-        let mut contact = ContactView::from_peer_id(peer_id_for_test(4));
+        let mut contact = contact(4);
         contact.unread_count = 2;
         let text = render_sidebar_props(
             SidebarProps {
@@ -572,10 +573,6 @@ mod tests {
             assert_eq!(foreground_for_symbol(&buffer, "¹"), Some(theme.muted));
             assert_eq!(foreground_for_symbol(&buffer, "²"), Some(theme.muted));
         }
-    }
-
-    fn peer_id_for_test(byte: u8) -> crate::domain::identity::PeerId {
-        peer_id_from_secret(&iroh::SecretKey::from_bytes(&[byte; 32]))
     }
 
     fn render_sidebar_props(

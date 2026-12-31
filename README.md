@@ -8,7 +8,7 @@ The first client is a Rust terminal application. Future compatible clients may b
 
 - Each profile has a local Nostr account and an Iroh peer ID for this installation. Use the Iroh peer ID to add contacts and chat.
 - Contacts are local and one-way. Adding a contact stores an ID locally; it does not prove that the peer is online or reachable.
-- Two running clients can exchange 1:1 text online through the Iroh chat transport.
+- All approved devices of a verified contact share one conversation, draft and unread count on this installation. A connected marker means at least one device completed a local handshake. It does not imply reciprocal approval.
 - Each contact session reconnects on its own. A failed connection attempt or a lost connection schedules a bounded, jittered retry, and the session recovers without a restart once the peer becomes reachable again.
 - The Relays tab saves your chat transport mode and relay list per profile. Changing either rebuilds the endpoint with the same peer ID and re-establishes contact sessions. A [launch override](#transport-modes) keeps mode changes temporary.
 - `Delivered` means the remote Rathole runtime accepted the message. It is not a read receipt and does not make the message durable.
@@ -88,8 +88,16 @@ the profile directory. Never send keys or copy profile directories.
    Only the primary can sign invitations, approve or revoke devices.
 5. Send the signed file privately to each friend for inspection and
    acceptance as above. Each installation approves reciprocal invitations
-   separately. Select the intended device row to send a message. Other
-   devices receive no copy. Contacts, drafts and chat history stay local.
+   separately. Select the contact to chat. Each send goes to exactly one
+   connected device. Contacts, drafts and chat history stay local.
+
+Among connected devices without an outstanding approval rejection,
+Rathole prefers the last device that accepted a message, then the primary,
+then the lowest peer ID. **This device has not approved you** means the
+selected device explicitly refused the message. Rathole never forwards
+it. If all connected devices refused, **Approval needed** appears and
+your next manual send tries the earliest rejection among them. Reconnect
+alone does not clear a rejection. A successful receipt does.
 
 To withdraw that device, run
 `rathole devices revoke "$expected_peer" > updated.json` on the primary.
@@ -256,7 +264,7 @@ if discovery succeeds but the connection times out.
 - `j` / `k` or arrow keys: select and scroll in the focused panel.
 - `i` or `Enter`: enter chat insert mode; `Esc` returns to normal mode.
 - In insert mode, `Enter` sends only the current draft. You can start typing the next one while admission is pending. If the first is refused, it returns to an empty editor. If you have already typed more, `Ctrl+R` switches between the two drafts. Neither is automatically resent.
-- `x` opens the context menu for the focused area. Contacts offers Reconnect even for a connected peer when a path appears stuck. Relays lets you change the mode and manage relays.
+- `x` opens the context menu for the focused area. In Contacts, **Next device** changes which device you inspect in Details. **Copy device ID**, **Reconnect** and **Remove device** affect that device only. Inspection has no effect on message routing. **Remove contact** withdraws access for all of the contact's devices. In Relays, change the mode and manage relays.
 - `Ctrl+C` or `q`: quit.
 
 ## Documentation

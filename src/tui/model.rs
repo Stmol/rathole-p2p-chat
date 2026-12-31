@@ -9,28 +9,21 @@ use std::{collections::BTreeMap, time::Instant};
 
 use crate::domain::{
     connection::{ContactConnectionState, ContactRecovery, SelectedPath},
-    contact::Contact,
+    contact::{ContactId, ContactKind, Grant, LocalContact},
     identity::{AccountId, PeerId},
     relay::RelaySource,
 };
 use crate::network::chat::IrohPathMode;
 use crate::protocol::MessageId;
 
-/// Identity of a contact row; the same value addresses messages and transcripts.
-pub type ContactId = PeerId;
 /// Positional identity of a relay row in the current configuration list.
 pub type RelayId = usize;
 
-/// Runtime contact row shown in the sidebar and details panel.
-///
-/// Path, address, `connected_since`, and recovery values are session diagnostics
-/// only. They are never restored from contact storage.
+/// Public diagnostics for a single active permission, never a send target.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ContactView {
+pub struct DeviceView {
+    pub grant: Grant,
     pub peer_id: PeerId,
-    /// Present only for endpoints with active verified local approval.
-    pub account_id: Option<AccountId>,
-    pub unread_count: usize,
     pub connection_state: ContactConnectionState,
     /// Observed selected transport path for the current connected session.
     pub selected_path: SelectedPath,
@@ -40,23 +33,86 @@ pub struct ContactView {
     pub recovery: ContactRecovery,
 }
 
+/// The application supplies a committed projection. The TUI owns unread counts.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ContactView {
+    id: ContactId,
+    label: String,
+    pub account_id: Option<AccountId>,
+    pub devices: Vec<DeviceView>,
+    primary: Option<Grant>,
+    pub approval_required: bool,
+    pub unread_count: usize,
+}
+
 impl ContactView {
-    /// Creates a disconnected row with no unread messages and idle recovery.
-    pub fn from_peer_id(peer_id: PeerId) -> Self {
+    pub fn new(
+        contact: LocalContact,
+        devices: Vec<DeviceView>,
+        approval_required: bool,
+        primary: &PeerId,
+    ) -> Self {
+        assert!(
+            devices
+                .iter()
+                .all(|device| device.grant.contact == contact.id)
+        );
         Self {
-            peer_id,
-            account_id: None,
+            id: contact.id,
+            label: contact.label(),
+            account_id: match contact.kind {
+                ContactKind::Device(_) => None,
+                ContactKind::Verified(account) => Some(account),
+            },
+            primary: devices
+                .iter()
+                .find(|device| &device.peer_id == primary)
+                .map(|device| device.grant),
+            devices,
+            approval_required,
             unread_count: 0,
-            connection_state: ContactConnectionState::NotConnected,
-            selected_path: SelectedPath::unknown(),
-            connected_since: None,
-            recovery: ContactRecovery::idle(),
         }
     }
 
-    /// Returns the identity used to key drafts, transcripts, and sends.
     pub fn id(&self) -> ContactId {
-        self.peer_id.clone()
+        self.id
+    }
+
+    /// The local grant number stays stable across display reordering.
+    pub fn device_label(&self, index: usize) -> String {
+        let grant = self.devices[index].grant;
+        let role = if self.primary == Some(grant) {
+            "Primary"
+        } else {
+            "Linked"
+        };
+        format!(
+            "{} of {} · {role} #{}",
+            index + 1,
+            self.devices.len(),
+            grant.id.get()
+        )
+    }
+
+    pub fn connection_state(&self) -> ContactConnectionState {
+        use ContactConnectionState::*;
+        let mut state = NotConnected;
+        for device in &self.devices {
+            match device.connection_state {
+                Connected => return Connected,
+                Connecting => state = Connecting,
+                NotConnected => {}
+            }
+        }
+        state
+    }
+
+    pub fn compact_label(&self) -> String {
+        fit_peer_id(&self.label, 15)
+    }
+
+    pub fn label(&self) -> &str {
+        &self.label
     }
 }
 
@@ -118,6 +174,7 @@ pub enum DeliveryState {
     Delivered,
     /// Remote runtime rejected the message with a protocol code.
     Rejected,
+    UnknownContact,
     /// No valid receipt. The peer may have received this message.
     Unconfirmed,
     /// The exchange could not start.
@@ -130,6 +187,7 @@ impl DeliveryState {
             Self::Pending => "pending",
             Self::Delivered => "delivered",
             Self::Rejected => "rejected",
+            Self::UnknownContact => "unknown_contact",
             Self::Unconfirmed => "unconfirmed",
             Self::Failed => "failed",
         }
@@ -183,22 +241,14 @@ impl TuiData {
     pub fn from_configuration(
         own_peer_id: PeerId,
         own_account_id: AccountId,
-        contacts: Vec<Contact>,
+        contacts: Vec<ContactView>,
         relays: Vec<RelayView>,
         transport_mode: TransportMode,
     ) -> Self {
         Self {
             own_peer_id,
             own_account_id,
-            contacts: contacts
-                .into_iter()
-                .map(|contact| {
-                    let mut view = ContactView::from_peer_id(contact.peer_id().clone());
-                    view.account_id = contact.account_id();
-                    view.connection_state = ContactConnectionState::Connecting;
-                    view
-                })
-                .collect(),
+            contacts,
             relays,
             transport_mode,
             chats: BTreeMap::new(),
@@ -206,19 +256,6 @@ impl TuiData {
     }
 }
 
-/// Compact display form for sidebar and chat titles.
-pub fn short_peer_id(peer_id: &PeerId) -> String {
-    let value = peer_id.as_str();
-    let chars: Vec<char> = value.chars().collect();
-    if chars.len() < 16 {
-        return value.to_owned();
-    }
-    let first: String = chars.iter().take(8).collect();
-    let last: String = chars[chars.len() - 6..].iter().collect();
-    format!("{first}…{last}")
-}
-
-/// Middle-ellipsis truncation that keeps the value within `max_chars`.
 pub fn fit_peer_id(value: &str, max_chars: usize) -> String {
     let chars: Vec<char> = value.chars().collect();
     if chars.len() <= max_chars {
@@ -252,17 +289,6 @@ mod tests {
     use crate::network::identity::peer_id_from_secret;
 
     #[test]
-    fn short_peer_id_keeps_short_values_and_truncates_long_ones() {
-        let short = PeerId::from_canonical("abcdefghijklmno".into());
-        assert_eq!(short_peer_id(&short), "abcdefghijklmno");
-
-        let long = peer_id_from_secret(&iroh::SecretKey::from_bytes(&[9; 32]));
-        let compact = short_peer_id(&long);
-        assert!(compact.contains('…'));
-        assert_eq!(compact.chars().count(), 8 + 1 + 6);
-    }
-
-    #[test]
     fn fit_peer_id_uses_available_width() {
         let value = "890456a6bd1534a61bc194d54987895b3547f91d3293abca294ce944f06cec88";
         assert_eq!(fit_peer_id(value, value.chars().count()), value);
@@ -280,30 +306,20 @@ mod tests {
     }
 
     #[test]
-    fn from_configuration_marks_startup_contacts_as_connecting() {
+    fn from_configuration_preserves_the_grouped_projection() {
         let own = peer_id_from_secret(&iroh::SecretKey::from_bytes(&[40; 32]));
-        let peer = peer_id_from_secret(&iroh::SecretKey::from_bytes(&[41; 32]));
+        let contact = crate::tui::tests::contact(41);
         let account = crate::tui::tests::account_id();
         let data = TuiData::from_configuration(
             own.clone(),
             account,
-            vec![Contact::approved(peer.clone(), account)],
+            vec![contact.clone()],
             Vec::new(),
             TransportMode::Saved(IrohPathMode::Auto),
         );
 
         assert_eq!(data.own_peer_id, own);
         assert_eq!(data.own_account_id, account);
-        assert_eq!(data.contacts.len(), 1);
-        assert_eq!(data.contacts[0].peer_id, peer);
-        assert_eq!(data.contacts[0].account_id, Some(account));
-        assert_eq!(
-            data.contacts[0].connection_state,
-            ContactConnectionState::Connecting
-        );
-        assert_eq!(
-            ContactView::from_peer_id(peer).connection_state,
-            ContactConnectionState::NotConnected
-        );
+        assert_eq!(data.contacts, vec![contact]);
     }
 }

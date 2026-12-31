@@ -2,7 +2,7 @@
 //! client/handle types used by the application layer.
 //!
 //! The module owns one Iroh endpoint per process and one peer session per
-//! contact. Transport set and relay selection are fixed by Iroh at bind time, so
+//! grant. Transport set and relay selection are fixed by Iroh at bind time, so
 //! a policy change rebuilds the endpoint with the same device secret; that keeps
 //! the peer ID and stored contacts valid while dropping live connections, which
 //! each session then re-establishes through its recovery schedule.
@@ -23,7 +23,7 @@ mod transport;
 mod tests;
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -37,7 +37,7 @@ use tokio::{
     task::JoinHandle,
 };
 
-use crate::domain::{connection::ContactConnectionState, identity::PeerId};
+use crate::domain::{connection::ContactConnectionState, contact::Grant, identity::PeerId};
 use crate::network::identity::peer_id_to_endpoint_id;
 use crate::protocol::{MessageId, RejectionCode, ValidationError};
 
@@ -441,6 +441,7 @@ impl Default for ChatTransportConfig {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct IncomingText {
     pub peer_id: PeerId,
+    pub grant: Grant,
     pub message_id: MessageId,
     pub sent_at_unix_ms: i64,
     pub body: String,
@@ -458,7 +459,8 @@ pub struct IncomingText {
 /// remote presence and not a promise that a future attempt will succeed.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PeerConnectionEvent {
-    /// Local contact this update belongs to.
+    /// Only current grants on the current transport may update live diagnostics.
+    pub grant: Grant,
     pub peer_id: PeerId,
     /// Coarse externally visible session state.
     pub state: ContactConnectionState,
@@ -484,6 +486,8 @@ pub struct PeerConnectionEvent {
 }
 
 pub struct DeliveryHandle {
+    pub peer_id: PeerId,
+    pub grant: Grant,
     pub message_id: MessageId,
     pub sent_at_unix_ms: i64,
     completion: oneshot::Receiver<Result<DeliveryReceipt, DeliveryError>>,
@@ -561,51 +565,67 @@ impl DeliveryHandle {
     }
 }
 
-#[derive(Clone)]
-pub(super) struct ContactAllowlist(Arc<RwLock<HashSet<EndpointId>>>);
+type Permissions = HashMap<EndpointId, Grant>;
+
+pub(super) struct ContactAllowlist(RwLock<Arc<Permissions>>);
 
 impl ContactAllowlist {
-    pub(super) fn from_peer_ids(peers: impl IntoIterator<Item = PeerId>) -> Result<Self> {
-        let ids = peers
-            .into_iter()
-            .map(|peer_id| peer_id_to_endpoint_id(&peer_id))
-            .collect::<Result<HashSet<_>>>()?;
-        Ok(Self(Arc::new(RwLock::new(ids))))
+    fn parse(peers: impl IntoIterator<Item = (PeerId, Grant)>) -> Result<Permissions> {
+        let mut permissions = Permissions::new();
+        let mut ids = HashSet::new();
+        for (peer, grant) in peers {
+            let endpoint = peer_id_to_endpoint_id(&peer)?;
+            anyhow::ensure!(
+                permissions.insert(endpoint, grant).is_none(),
+                "duplicate permission for {endpoint}"
+            );
+            anyhow::ensure!(ids.insert(grant.id), "duplicate grant {}", grant.id.get());
+        }
+        Ok(permissions)
     }
 
-    pub(super) async fn contains(&self, peer: &EndpointId) -> bool {
-        self.0.read().await.contains(peer)
+    fn new(peers: impl IntoIterator<Item = (PeerId, Grant)>) -> Result<Self> {
+        Ok(Self(RwLock::new(Arc::new(Self::parse(peers)?))))
     }
 
-    pub(super) async fn snapshot(&self) -> HashSet<EndpointId> {
+    async fn snapshot(&self) -> Arc<Permissions> {
         self.0.read().await.clone()
     }
 
-    #[cfg(test)]
-    pub(super) async fn replace_peer_ids(
+    /// Keep publication or dispatch within this guard, without awaiting I/O.
+    async fn authorise(
         &self,
-        peers: impl IntoIterator<Item = PeerId>,
-    ) -> Result<(HashSet<EndpointId>, HashSet<EndpointId>)> {
-        self.edit(|| ((), peers))
-            .await
-            .map(|(_, added, removed)| (added, removed))
+        peer: EndpointId,
+        grant: Grant,
+    ) -> Option<tokio::sync::RwLockReadGuard<'_, Arc<Permissions>>> {
+        let current = self.0.read().await;
+        (current.get(&peer) == Some(&grant)).then_some(current)
     }
 
-    /// Admission readers cannot observe a decision between durable mutation
-    /// and publication. Release before taking session locks or awaiting cleanup.
-    async fn edit<T, P: IntoIterator<Item = PeerId>>(
+    #[cfg(test)]
+    async fn replace(&self, peers: impl IntoIterator<Item = (PeerId, Grant)>) -> Result<()> {
+        self.edit(|| ((), peers)).await.map(|_| ())
+    }
+
+    /// The caller holds the session map through publication and detachment.
+    async fn edit<T, P: IntoIterator<Item = (PeerId, Grant)>>(
         &self,
         decide: impl FnOnce() -> (T, P),
-    ) -> Result<(T, HashSet<EndpointId>, HashSet<EndpointId>)> {
+    ) -> Result<(T, Permissions, Vec<EndpointId>)> {
         let mut current = self.0.write().await;
         let (outcome, peers) = decide();
-        let replacement = peers
-            .into_iter()
-            .map(|peer_id| peer_id_to_endpoint_id(&peer_id))
-            .collect::<Result<HashSet<_>>>()?;
-        let removed = current.difference(&replacement).cloned().collect();
-        let added = replacement.difference(&*current).cloned().collect();
-        *current = replacement;
+        let replacement = Self::parse(peers)?;
+        let removed = current
+            .iter()
+            .filter_map(|(peer, grant)| (replacement.get(peer) != Some(grant)).then_some(*peer))
+            .collect();
+        let added = replacement
+            .iter()
+            .filter_map(|(peer, grant)| {
+                (current.get(peer) != Some(grant)).then_some((*peer, *grant))
+            })
+            .collect();
+        *current = Arc::new(replacement);
         Ok((outcome, added, removed))
     }
 }
@@ -681,7 +701,7 @@ mod allowlist_tests {
     #[tokio::test]
     async fn edit_blocks_admission_until_permissions_are_published() {
         let valid = PeerId::from_canonical(SecretKey::generate().public().to_string());
-        let allowlist = ContactAllowlist::from_peer_ids([valid.clone()]).unwrap();
+        let allowlist = ContactAllowlist::new([(valid.clone(), tests::grant())]).unwrap();
         allowlist
             .edit(|| {
                 assert!(allowlist.0.try_read().is_err());
@@ -689,33 +709,28 @@ mod allowlist_tests {
             })
             .await
             .unwrap();
-        assert!(
-            !allowlist
-                .contains(&peer_id_to_endpoint_id(&valid).unwrap())
-                .await
-        );
+        assert!(allowlist.snapshot().await.is_empty());
     }
 
     #[tokio::test]
     async fn failed_contact_replacement_keeps_the_previous_allowlist() {
         let valid = PeerId::from_canonical(SecretKey::from_bytes(&[32; 32]).public().to_string());
-        let allowlist = ContactAllowlist::from_peer_ids([valid.clone()]).unwrap();
-
+        let allowlist = ContactAllowlist::new([(valid.clone(), tests::grant())]).unwrap();
         assert!(
             allowlist
-                .contains(&peer_id_to_endpoint_id(&valid).unwrap())
-                .await
-        );
-        assert!(
-            allowlist
-                .replace_peer_ids([PeerId::from_canonical("not-an-endpoint-id".to_owned())])
+                .replace([(
+                    PeerId::from_canonical("not-an-endpoint-id".to_owned()),
+                    tests::grant()
+                )])
                 .await
                 .is_err()
         );
-        assert!(
+        assert_eq!(
             allowlist
-                .contains(&peer_id_to_endpoint_id(&valid).unwrap())
+                .snapshot()
                 .await
+                .get(&peer_id_to_endpoint_id(&valid).unwrap()),
+            Some(&tests::grant())
         );
     }
 }

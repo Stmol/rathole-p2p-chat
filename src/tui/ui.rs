@@ -119,30 +119,109 @@ mod tests {
     use ratatui::{Terminal, backend::TestBackend};
 
     use super::*;
-    use crate::{
-        network::identity::peer_id_from_secret,
-        tui::{
-            action::{Action, Panel},
-            model::{ContactView, short_peer_id},
-        },
+    use crate::tui::{
+        action::{Action, Panel},
+        tests::contact,
     };
 
-    fn peer_id_for_test(byte: u8) -> crate::domain::identity::PeerId {
-        peer_id_from_secret(&iroh::SecretKey::from_bytes(&[byte; 32]))
+    fn sample_app() -> TuiApp {
+        let contact = contact(6);
+        let mut app = TuiApp::demo();
+        app.apply_command(crate::tui::UiCommand::ContactsReplaced(vec![contact]));
+        app
     }
 
-    fn sample_app() -> TuiApp {
-        let contact = ContactView::from_peer_id(peer_id_for_test(6));
+    #[test]
+    fn narrow_contact_menu_identifies_the_exact_removal_target_without_details() {
+        let mut row = contact(6);
+        row.account_id = Some(crate::tui::tests::account_id());
+        let mut linked = contact(7).devices.remove(0);
+        linked.grant.contact = row.id();
+        let peer = linked.peer_id.clone();
+        row.devices.push(linked);
         let mut app = TuiApp::demo();
-        app.apply_command(crate::tui::UiCommand::ContactAdded(contact));
-        app
+        app.apply_command(crate::tui::UiCommand::ContactsReplaced(vec![row]));
+        app.update(Action::OpenContextMenu);
+        app.update(Action::Navigate(4));
+        app.update(Action::Activate);
+        let label = "2 of 2 · Linked #7";
+        assert!(render_text(&app, 120, 26).contains(label));
+        app.update(Action::FocusList);
+        app.update(Action::OpenContextMenu);
+        app.update(Action::Navigate(6));
+        app.update(Action::Activate);
+        for width in [40, 80, 119] {
+            let text = render_text(&app, width, 13);
+            assert!(
+                text.contains("Remove only this device?") && text.contains(label),
+                "{text}"
+            );
+            assert!(!text.contains(peer.as_str()));
+        }
+    }
+
+    #[test]
+    fn narrow_refusal_stays_visible_when_a_sibling_is_available() {
+        use crate::tui::{DeliveryState, UiCommand};
+        let mut app = TuiApp::demo();
+        let mut row = contact(6);
+        row.account_id = Some(crate::tui::tests::account_id());
+        let mut linked = contact(7).devices.remove(0);
+        linked.grant.contact = row.id();
+        linked.connection_state = crate::domain::connection::ContactConnectionState::Connected;
+        row.devices.push(linked);
+        let contact_id = row.id();
+        let message_id = crate::protocol::MessageId::new([1; 16]);
+        app.apply_command(UiCommand::ContactsReplaced(vec![row]));
+        app.apply_command(UiCommand::OutgoingQueued {
+            contact_id,
+            message_id,
+            sent_at_unix_ms: 0,
+            body: "long text ".repeat(30),
+        });
+        app.apply_command(UiCommand::OutgoingSettled {
+            contact_id,
+            message_id,
+            delivery: DeliveryState::UnknownContact,
+        });
+        app.update(Action::FocusNext);
+        for height in [12, 13] {
+            let text = render_text(&app, 40, height);
+            assert!(!text.contains("Approval needed"));
+            assert!(text.contains("long text"), "{text}");
+            assert!(text.contains("This device has not approved you"), "{text}");
+        }
+    }
+
+    #[test]
+    fn all_rejected_still_allows_one_manual_submission() {
+        let mut app = sample_app();
+        let mut row = contact(6);
+        row.approval_required = true;
+        row.devices[0].connection_state =
+            crate::domain::connection::ContactConnectionState::Connected;
+        let id = row.id();
+        app.apply_command(crate::tui::UiCommand::ContactsReplaced(vec![row]));
+        app.update(Action::FocusNext);
+        app.update(Action::EnterInsert);
+        app.update(Action::Paste("try again".into()));
+        assert!(render_text(&app, 120, 24).contains("Approval needed"));
+        assert_eq!(app.take_effect(), None);
+        app.update(Action::SubmitDraft);
+        assert_eq!(
+            app.take_effect(),
+            Some(crate::tui::UiEffect::SendText {
+                contact_id: id,
+                body: "try again".into()
+            })
+        );
     }
 
     #[test]
     fn wide_render_contains_all_three_panel_titles() {
         let app = sample_app();
         let text = render_text(&app, 140, 36);
-        let compact = short_peer_id(&app.data.contacts[0].peer_id);
+        let compact = app.data.contacts[0].compact_label();
         assert!(text.contains("Contacts"));
         assert!(text.contains(&compact));
         assert!(text.contains("Contact details"));

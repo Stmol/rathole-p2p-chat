@@ -28,7 +28,7 @@ use crate::tui::{
         relay_policy::{DIRECT_LIMITS, HOME_RELAYS},
     },
     config::DetailsConfig,
-    model::{ContactView, TransportMode},
+    model::{DeviceView, TransportMode},
     theme::{UiTheme, panel_block_with_theme},
 };
 
@@ -105,11 +105,14 @@ pub(super) fn render_document(
 }
 
 fn contact_details(props: &DetailsProps<'_>, theme: &UiTheme) -> Text<'static> {
-    let Some(contact) = props.contact else {
+    let Some(row) = props.contact else {
         return Text::from(Line::from(Span::styled(
             "No contact selected",
             Style::new().fg(theme.muted),
         )));
+    };
+    let Some(contact) = row.devices.get(props.device_index) else {
+        return Text::from("No approved devices");
     };
     let (status, color) = match contact.connection_state {
         ContactConnectionState::Connected => ("Connected", theme.green),
@@ -143,7 +146,18 @@ fn contact_details(props: &DetailsProps<'_>, theme: &UiTheme) -> Text<'static> {
         labeled("Address", address_label, theme.text, theme.muted),
         labeled("Connected for", duration_label, theme.text, theme.muted),
     ];
-    if let Some(account) = contact.account_id {
+    if row.account_id.is_some() {
+        lines.insert(
+            0,
+            labeled(
+                "Device",
+                row.device_label(props.device_index),
+                theme.text,
+                theme.muted,
+            ),
+        );
+    }
+    if let Some(account) = row.account_id {
         lines.insert(
             0,
             labeled("Verified account", account.npub(), theme.text, theme.muted),
@@ -163,7 +177,7 @@ fn contact_details(props: &DetailsProps<'_>, theme: &UiTheme) -> Text<'static> {
 /// The countdown is derived from the stored absolute deadline on every frame, so
 /// it stays accurate without a dedicated tick.
 fn recovery_labels(
-    contact: &ContactView,
+    contact: &DeviceView,
     mode: IrohPathMode,
     theme: &UiTheme,
 ) -> Vec<Line<'static>> {
@@ -337,26 +351,64 @@ mod tests {
             connection::{ContactConnectionState, ContactRecovery, SelectedPath, SelectedPathKind},
             relay::RelaySource,
         },
-        network::identity::peer_id_from_secret,
+        tui::tests::contact,
         tui::{
-            action::SidebarTab,
-            components::props::DetailsProps,
-            config::UiConfig,
-            model::{ContactView, RelayView},
-            theme::UiTheme,
+            action::SidebarTab, components::props::DetailsProps, config::UiConfig,
+            model::RelayView, theme::UiTheme,
         },
     };
 
     #[test]
+    fn grouped_status_does_not_transfer_a_live_path_to_the_other_device() {
+        let mut row = contact(1);
+        row.account_id = Some(crate::tui::tests::account_id());
+        row.devices[0].connection_state = ContactConnectionState::Connecting;
+        let mut linked = contact(2).devices.remove(0);
+        linked.grant.contact = row.id();
+        linked.connection_state = ContactConnectionState::Connected;
+        linked.selected_path =
+            SelectedPath::new(SelectedPathKind::Relay, Some("relay.example".into()));
+        row.devices.push(linked);
+        assert_eq!(row.connection_state(), ContactConnectionState::Connected);
+        for index in [0, 1] {
+            let text = render_details_text(
+                DetailsProps {
+                    device_index: index,
+                    focused: true,
+                    tab: SidebarTab::Contacts,
+                    contact: Some(&row),
+                    relay: None,
+                    transport_mode: TransportMode::Saved(IrohPathMode::Auto),
+                    connected_for: Some(Duration::from_secs(31)),
+                    scroll: 0,
+                },
+                &UiConfig::default().details,
+                &UiTheme::default(),
+                80,
+                20,
+            );
+            assert!(
+                text.contains(&format!("Device: {} of 2", index + 1)),
+                "{text}"
+            );
+            assert_eq!(text.contains("relay.example"), index == 1);
+            assert_eq!(text.contains("00:00:31"), index == 1);
+        }
+        row.devices[1].connection_state = ContactConnectionState::NotConnected;
+        assert_eq!(row.connection_state(), ContactConnectionState::Connecting);
+    }
+
+    #[test]
     fn details_show_the_complete_endpoint_id_and_connection_status() {
-        let mut contact = ContactView::from_peer_id(peer_id_for_test(4));
-        contact.connection_state = ContactConnectionState::Connected;
-        contact.selected_path = SelectedPath::new(
+        let mut contact = contact(4);
+        contact.devices[0].connection_state = ContactConnectionState::Connected;
+        contact.devices[0].selected_path = SelectedPath::new(
             SelectedPathKind::DirectIp,
             Some("ip:192.0.2.10:44321".into()),
         );
         let text = render_details_text(
             DetailsProps {
+                device_index: 0,
                 focused: false,
                 tab: SidebarTab::Contacts,
                 contact: Some(&contact),
@@ -370,7 +422,7 @@ mod tests {
             80,
             20,
         );
-        assert!(text.contains(contact.peer_id.as_str()));
+        assert!(text.contains(contact.devices[0].peer_id.as_str()));
         assert!(!text.contains("Verified account"));
         assert!(text.contains("Connection"));
         assert!(text.contains("Connected"));
@@ -384,12 +436,13 @@ mod tests {
 
     #[test]
     fn approved_contact_displays_full_account_and_endpoint_in_the_sidebar_width() {
-        let mut contact = ContactView::from_peer_id(peer_id_for_test(9));
+        let mut contact = contact(9);
         let account = crate::tui::tests::account_id();
         contact.account_id = Some(account);
         let config = UiConfig::default();
         let text = render_details_text(
             DetailsProps {
+                device_index: 0,
                 focused: true,
                 tab: SidebarTab::Contacts,
                 contact: Some(&contact),
@@ -406,15 +459,19 @@ mod tests {
         let compact: String = text.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
         assert!(text.contains("Verified account"));
         assert!(compact.contains(&account.npub()), "{text}");
-        assert!(compact.contains(contact.peer_id.as_str()), "{text}");
+        assert!(
+            compact.contains(contact.devices[0].peer_id.as_str()),
+            "{text}"
+        );
     }
 
     #[test]
     fn details_show_detecting_while_connecting() {
-        let mut contact = ContactView::from_peer_id(peer_id_for_test(5));
-        contact.connection_state = ContactConnectionState::Connecting;
+        let mut contact = contact(5);
+        contact.devices[0].connection_state = ContactConnectionState::Connecting;
         let text = render_details_text(
             DetailsProps {
+                device_index: 0,
                 focused: false,
                 tab: SidebarTab::Contacts,
                 contact: Some(&contact),
@@ -435,14 +492,14 @@ mod tests {
 
     #[test]
     fn details_clear_diagnostics_when_not_connected() {
-        let mut contact = ContactView::from_peer_id(peer_id_for_test(6));
-        contact.connection_state = ContactConnectionState::NotConnected;
-        contact.selected_path = SelectedPath::new(
+        let mut contact = contact(6);
+        contact.devices[0].selected_path = SelectedPath::new(
             SelectedPathKind::Relay,
             Some("relay:https://stale.example".into()),
         );
         let text = render_details_text(
             DetailsProps {
+                device_index: 0,
                 focused: false,
                 tab: SidebarTab::Contacts,
                 contact: Some(&contact),
@@ -466,9 +523,8 @@ mod tests {
     /// Recovery rows must appear while a failed session keeps retrying.
     #[test]
     fn details_show_recovery_rows_while_retrying() {
-        let mut contact = ContactView::from_peer_id(peer_id_for_test(8));
-        contact.connection_state = ContactConnectionState::NotConnected;
-        contact.recovery = ContactRecovery {
+        let mut contact = contact(8);
+        contact.devices[0].recovery = ContactRecovery {
             dial_failures: 3,
             next_dial_at: Some(Instant::now() + Duration::from_secs(4)),
             last_dial_error: Some("connection dial timed out".to_owned()),
@@ -481,6 +537,7 @@ mod tests {
             for config in [UiConfig::default(), UiConfig::compact()] {
                 let text = render_details_text(
                     DetailsProps {
+                        device_index: 0,
                         focused: false,
                         tab: SidebarTab::Contacts,
                         contact: Some(&contact),
@@ -523,11 +580,11 @@ mod tests {
     /// Recovery rows must not appear for a connected session.
     #[test]
     fn details_hide_recovery_rows_when_connected() {
-        let mut contact = ContactView::from_peer_id(peer_id_for_test(9));
-        contact.connection_state = ContactConnectionState::Connected;
-        contact.recovery = ContactRecovery::idle();
+        let mut contact = contact(9);
+        contact.devices[0].connection_state = ContactConnectionState::Connected;
         let text = render_details_text(
             DetailsProps {
+                device_index: 0,
                 focused: false,
                 tab: SidebarTab::Contacts,
                 contact: Some(&contact),
@@ -548,10 +605,10 @@ mod tests {
     /// A never-attempted contact must not render empty recovery rows.
     #[test]
     fn details_omit_recovery_rows_for_a_never_attempted_session() {
-        let mut contact = ContactView::from_peer_id(peer_id_for_test(10));
-        contact.connection_state = ContactConnectionState::NotConnected;
+        let contact = contact(10);
         let text = render_details_text(
             DetailsProps {
+                device_index: 0,
                 focused: false,
                 tab: SidebarTab::Contacts,
                 contact: Some(&contact),
@@ -571,11 +628,11 @@ mod tests {
 
     #[test]
     fn details_show_unknown_path_when_connected_without_selection() {
-        let mut contact = ContactView::from_peer_id(peer_id_for_test(7));
-        contact.connection_state = ContactConnectionState::Connected;
-        contact.selected_path = SelectedPath::unknown();
+        let mut contact = contact(7);
+        contact.devices[0].connection_state = ContactConnectionState::Connected;
         let text = render_details_text(
             DetailsProps {
+                device_index: 0,
                 focused: false,
                 tab: SidebarTab::Contacts,
                 contact: Some(&contact),
@@ -605,6 +662,7 @@ mod tests {
         };
         let text = render_details_text(
             DetailsProps {
+                device_index: 0,
                 focused: false,
                 tab: SidebarTab::Relays,
                 contact: None,
@@ -645,6 +703,7 @@ mod tests {
         };
         let text = render_details_text(
             DetailsProps {
+                device_index: 0,
                 focused: false,
                 tab: SidebarTab::Relays,
                 contact: None,
@@ -667,10 +726,11 @@ mod tests {
     /// The contact panel must show the configured mode next to the observed path.
     #[test]
     fn contact_details_show_the_configured_transport_mode() {
-        let mut contact = ContactView::from_peer_id(peer_id_for_test(11));
-        contact.connection_state = ContactConnectionState::Connected;
+        let mut contact = contact(11);
+        contact.devices[0].connection_state = ContactConnectionState::Connected;
         let text = render_details_text(
             DetailsProps {
+                device_index: 0,
                 focused: false,
                 tab: SidebarTab::Contacts,
                 contact: Some(&contact),
@@ -687,10 +747,6 @@ mod tests {
 
         assert!(text.contains("Transport mode: Relay only"));
         assert!(text.contains("Path: Unknown"));
-    }
-
-    fn peer_id_for_test(byte: u8) -> crate::domain::identity::PeerId {
-        peer_id_from_secret(&iroh::SecretKey::from_bytes(&[byte; 32]))
     }
 
     fn render_details_text(
