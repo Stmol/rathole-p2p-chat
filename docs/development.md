@@ -85,16 +85,53 @@ The development profile stores its identity and contacts under:
 ~/.config/rathole/device.key
 ~/.config/rathole/account.npub
 ~/.config/rathole/identity.lock
+~/.config/rathole/profile.lock
+~/.config/rathole/roster.json
+~/.config/rathole/friends.json
 ~/.config/rathole/contacts.toml
 ```
 
 `device.key` contains exactly 32 raw bytes. On Unix it is created with owner-only `0600` permissions. It is intentionally unencrypted. Never copy, share, commit, or synchronize it. Development derives a separate Nostr key in memory using HKDF-SHA256 with no salt and info `rathole/dev/nostr-account/v1`. Anyone with this file controls both development identities. Use disposable accounts only.
 
-Both profiles lock `identity.lock` during bootstrap and pin the public account in `account.npub` in the profile directory. Missing or inconsistent account credentials stop startup. The public marker cannot recover a lost secret. To discard **both** development identities intentionally, stop all development clients and remove both development `device.key` and `account.npub`. This permanently changes the peer ID and account on next launch. Never delete the marker to bypass a mismatch on a valued identity.
+Both profiles lock `identity.lock` during bootstrap and pin the public account in `account.npub` in the profile directory. Missing or inconsistent account credentials stop startup. The public marker cannot recover a lost secret. Removing only the device key and pin leaves the old signed roster, contact permissions and revision history behind.
+
+For a fresh disposable Unix profile, build first and run the binary with an isolated home. Keep the same `dev_home` for all commands on that profile.
+
+```sh
+set -euo pipefail
+cargo build --locked --bin rathole
+dev_home=$(mktemp -d)
+HOME="$dev_home" RATHOLE_STORAGE_PROFILE=dev target/debug/rathole account
+HOME="$dev_home" RATHOLE_STORAGE_PROFILE=dev target/debug/rathole invite create
+```
 
 Development logs created by `just dev` remain under `target/debug/rathole-logs/`.
 
 Each launch writes two diagnostic files: the application JSONL log and, next to it, the Iroh trace (`.trace.log`) described in [`diagnostics.md`](diagnostics.md). The normal profile uses the platform-specific Rathole data directory for contacts and both log files. The application prints the exact paths before entering the TUI.
+
+## Offline invitations
+
+The TUI and commands that change invitations hold an exclusive `profile.lock`
+through completion. Identity inspection uses the shorter `identity.lock`.
+The application signs locally with the account key and obtains separate
+consent from the Iroh device key. The TUI receives only public identifiers.
+
+`roster.json` contains the last locally signed public event.
+`friends.json` version 1 stores approved events and local removal decisions
+separately from device-only contacts. It is limited to 1 MiB and 256 records,
+including removal history. Both files reveal account-to-device links.
+Never publish profile directories. Writes sync a temporary file before
+atomic replacement, then sync the parent directory on Unix. Deleting these
+documents destroys local revision history.
+
+The invitation is a Rathole-specific NIP-01 event of kind 32187 with one
+`d` tag set to `rathole/devices/v1`. Its canonical JSON content binds the
+revision (positive Unix issuance seconds), import expiry (seven days later)
+and one device. The device signs the UTF-8 bytes of
+`rathole/device-consent/v1\n<npub>\n<peer-id>`, using LF separators and no
+trailing newline. The consent signature uses lowercase hex. The outer
+account signature covers the roster. A second issue within the same second
+returns the stored event. Clock rollback fails visibly.
 
 ## OpenSpec workflow
 

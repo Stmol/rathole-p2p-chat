@@ -33,6 +33,12 @@ The TUI and `rathole account` bootstrap under an exclusive profile file lock. A 
 
 Contacts are local and one-way. Adding a contact validates and stores an `EndpointId`; it does not prove that the peer is online, reachable, or willing to communicate. The chat transport authorises incoming traffic by comparing the authenticated Iroh peer identity with this local contact allowlist.
 
+The application accesses the Nostr signing key only during account bootstrap and offline signing. The TUI receives public identifiers. A private invitation contains a signed Nostr event and Iroh device consent. Inspection verifies the evidence offline. Acceptance also requires an independently confirmed account npub and an open seven-day import window. Both parties must approve each other for two-way chat.
+
+`FriendRepository` combines v1 device-only contacts with active approvals from `friends.json`. This public, versioned document stores up to 256 signed records within 1 MiB. Startup verifies every signature again, including removed records. Import expiry does not end an existing approval. The same endpoint cannot receive overlapping permissions. The details panel shows the verified account only for approved endpoints.
+
+Removing an approved contact records the highest revision as inactive, even during a connection attempt. A newer invitation for that account and device requires fresh approval. Replaying a removed revision fails. A device-only edit writes only `contacts.toml`, and withdrawing approval writes only `friends.json`. A separate exclusive profile lock covers the TUI through shutdown and offline writes. If the parent directory fails to sync after replacement, the session still revokes access and reports that the change may not survive a crash.
+
 Both profiles refuse to create a replacement device when a public account pin exists. Local account creation grants no contact permissions and makes no Nostr network requests. An npub cannot restore lost signing access. Recovery and device linking are outside this local identity flow.
 
 ## Chat session flow

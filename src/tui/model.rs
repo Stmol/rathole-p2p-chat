@@ -28,6 +28,8 @@ pub type RelayId = usize;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ContactView {
     pub peer_id: PeerId,
+    /// Present only for endpoints with active verified local approval.
+    pub account_id: Option<AccountId>,
     pub unread_count: usize,
     pub connection_state: ContactConnectionState,
     /// Observed selected transport path for the current connected session.
@@ -43,6 +45,7 @@ impl ContactView {
     pub fn from_peer_id(peer_id: PeerId) -> Self {
         Self {
             peer_id,
+            account_id: None,
             unread_count: 0,
             connection_state: ContactConnectionState::NotConnected,
             selected_path: SelectedPath::unknown(),
@@ -171,6 +174,7 @@ impl TuiData {
                 .into_iter()
                 .map(|contact| {
                     let mut view = ContactView::from_peer_id(contact.peer_id().clone());
+                    view.account_id = contact.account_id();
                     view.connection_state = ContactConnectionState::Connecting;
                     view
                 })
@@ -263,7 +267,7 @@ mod tests {
         let data = TuiData::from_configuration(
             own.clone(),
             account,
-            vec![Contact::new(peer.clone())],
+            vec![Contact::approved(peer.clone(), account)],
             Vec::new(),
             IrohPathMode::Auto,
         );
@@ -272,6 +276,7 @@ mod tests {
         assert_eq!(data.own_account_id, account);
         assert_eq!(data.contacts.len(), 1);
         assert_eq!(data.contacts[0].peer_id, peer);
+        assert_eq!(data.contacts[0].account_id, Some(account));
         assert_eq!(
             data.contacts[0].connection_state,
             ContactConnectionState::Connecting

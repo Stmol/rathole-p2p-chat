@@ -740,13 +740,14 @@ impl<R: ContactRepository> SessionRuntime<R> {
             "contact_remove_requested",
             LogFields::default().peer(&peer_id),
         );
-        let Some(candidate) = remove_contact_candidate(&self.contacts, &peer_id) else {
+        let Some((removed, candidate)) = remove_contact_candidate(&self.contacts, &peer_id) else {
             self.emit(UiCommand::ShowStatus(
                 "Contact was already removed".to_owned(),
             ));
             return;
         };
-        if self.client.connection_state(&peer_id).await == Some(ContactConnectionState::Connecting)
+        if let Some(state) = self.client.connection_state(&peer_id).await
+            && !crate::domain::contact::removal_allowed(removed.account_id(), state)
         {
             self.emit(UiCommand::ShowStatus(
                 "Contact cannot be removed while connection check is in progress".to_owned(),
@@ -793,14 +794,29 @@ impl<R: ContactRepository> SessionRuntime<R> {
         }
     }
 
-    fn report_contact_cleanup(&self, applied: AppliedTransport) {
-        if let AppliedTransport::PreviousShutdownFailed(error) = applied {
+    fn report_contact_cleanup(&self, applied: ContactUpdate) {
+        let mut warnings = Vec::new();
+        if let Some(error) = applied.sync_warning {
+            logging::log_warn(
+                "session",
+                "contact_sync_failed",
+                LogFields::default().error(&error),
+            );
+            warnings.push(format!("Change may not survive a crash. {error}"));
+        }
+        if let AppliedTransport::PreviousShutdownFailed(error) = applied.transport {
             logging::log_warn(
                 "session",
                 "contact_cleanup_failed",
                 LogFields::default().error(&error),
             );
-            self.emit(UiCommand::ShowStatus(format!("Contacts updated. {error}")));
+            warnings.push(error.to_string());
+        }
+        if !warnings.is_empty() {
+            self.emit(UiCommand::ShowStatus(format!(
+                "Contacts updated. {}",
+                warnings.join(" ")
+            )));
         }
     }
 }
@@ -1006,13 +1022,16 @@ fn add_contact_candidate(contacts: &[Contact], peer_id: &PeerId) -> Option<Vec<C
     Some(candidate)
 }
 
-fn remove_contact_candidate(contacts: &[Contact], peer_id: &PeerId) -> Option<Vec<Contact>> {
-    let candidate = contacts
+fn remove_contact_candidate(
+    contacts: &[Contact],
+    peer_id: &PeerId,
+) -> Option<(Contact, Vec<Contact>)> {
+    let index = contacts
         .iter()
-        .filter(|contact| contact.peer_id() != peer_id)
-        .cloned()
-        .collect::<Vec<_>>();
-    (candidate.len() != contacts.len()).then_some(candidate)
+        .position(|contact| contact.peer_id() == peer_id)?;
+    let mut candidate = contacts.to_vec();
+    let removed = candidate.remove(index);
+    Some((removed, candidate))
 }
 
 enum PersistError {
@@ -1020,15 +1039,27 @@ enum PersistError {
     Transport(ChatStartError),
 }
 
+struct ContactUpdate {
+    transport: AppliedTransport,
+    sync_warning: Option<crate::storage::ParentSyncError>,
+}
+
 async fn replace_contacts<R: ContactRepository>(
     transport: &ChatTransport,
     repository: &R,
     contacts: &mut Vec<Contact>,
     candidate: Vec<Contact>,
-) -> Result<AppliedTransport, PersistError> {
-    repository
-        .replace(&candidate)
-        .map_err(PersistError::Repository)?;
+) -> Result<ContactUpdate, PersistError> {
+    // A parent sync failure happens after atomic replacement. Keep live
+    // permissions consistent with the document that the next launch sees.
+    let sync_warning = match repository.replace(&candidate) {
+        Ok(()) => None,
+        Err(error) => Some(
+            error
+                .downcast::<crate::storage::ParentSyncError>()
+                .map_err(PersistError::Repository)?,
+        ),
+    };
     let applied = match transport
         .replace_contacts(candidate.iter().map(|contact| contact.peer_id().clone()))
         .await
@@ -1038,7 +1069,10 @@ async fn replace_contacts<R: ContactRepository>(
         Err(error) => return Err(PersistError::Transport(error)),
     };
     *contacts = candidate;
-    Ok(applied)
+    Ok(ContactUpdate {
+        transport: applied,
+        sync_warning,
+    })
 }
 
 #[cfg(test)]
@@ -1056,6 +1090,7 @@ mod tests {
     struct MemoryContactRepository {
         contacts: Mutex<Vec<Contact>>,
         fail_replace: Mutex<bool>,
+        fail_parent_sync: bool,
     }
 
     impl ContactRepository for MemoryContactRepository {
@@ -1068,6 +1103,12 @@ mod tests {
                 anyhow::bail!("simulated replace failure");
             }
             *self.contacts.lock().expect("contacts lock") = contacts.to_vec();
+            if self.fail_parent_sync {
+                return Err(anyhow::Error::new(crate::storage::ParentSyncError(
+                    std::io::Error::other("simulated parent sync failure"),
+                ))
+                .context("could not save friends.json"));
+            }
             Ok(())
         }
     }
@@ -1887,14 +1928,99 @@ mod tests {
         );
         assert!(add_contact_candidate(&contacts, &alice).is_none());
 
-        let remove_candidate =
+        let (removed, remove_candidate) =
             remove_contact_candidate(&contacts, &alice).expect("remove candidate");
+        assert_eq!(removed.peer_id(), &alice);
         assert_eq!(
             contacts,
             vec![Contact::new(alice.clone()), Contact::new(bob.clone())]
         );
         assert_eq!(remove_candidate, vec![Contact::new(bob.clone())]);
         assert!(remove_contact_candidate(&contacts, &carol).is_none());
+    }
+
+    #[tokio::test]
+    async fn revoked_contact_stays_revoked_after_parent_sync_failure() {
+        let mut pair = connected_sessions().await;
+        let peer = pair.alice.contacts[0].peer_id().clone();
+        *pair.alice.repository.fail_replace.lock().unwrap() = true;
+        pair.alice.remove_contact(peer.clone()).await;
+        assert!(
+            matches!(pair.commands.try_recv(),Ok(UiCommand::ShowStatus(message)) if message.contains("simulated replace failure"))
+        );
+        assert_eq!(
+            pair.alice.client.connection_state(&peer).await,
+            Some(ContactConnectionState::Connected)
+        );
+        *pair.alice.repository.fail_replace.lock().unwrap() = false;
+        pair.alice.repository.fail_parent_sync = true;
+        pair.alice.remove_contact(peer.clone()).await;
+        assert_eq!(
+            pair.commands.try_recv().unwrap(),
+            UiCommand::ContactRemoved(peer.clone())
+        );
+        assert!(
+            matches!(pair.commands.try_recv(),Ok(UiCommand::ShowStatus(message)) if message.contains("simulated parent sync failure"))
+        );
+        assert!(pair.alice.repository.load().unwrap().is_empty());
+        assert!(pair.alice.contacts.is_empty());
+        assert_eq!(pair.alice.client.connection_state(&peer).await, None);
+        pair.alice.transport.shutdown().await.unwrap();
+        pair.bob.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn signed_grant_can_be_removed_during_dial_and_stays_removed_on_reload() {
+        use crate::{invitation::test_invitation, storage::friends::FriendRepository};
+        let directory = tempfile::tempdir().unwrap();
+        let secret = SecretKey::generate();
+        let own = peer_id_from_secret(&secret);
+        let local = crate::domain::identity::AccountId::from_public_key(
+            nostr::key::Keys::generate().public_key(),
+        )
+        .unwrap();
+        let repository = || FriendRepository::new(directory.path(), local, own.clone());
+        let device = SecretKey::generate();
+        let peer = peer_id_from_secret(&device);
+        repository()
+            .accept(test_invitation(
+                &nostr::key::Keys::generate(),
+                &device,
+                nostr::types::Timestamp::now().as_secs(),
+            ))
+            .unwrap();
+        let mut startup = startup_for_test(secret, repository().load().unwrap(), repository());
+        startup.transport.dial_timeout = Duration::from_secs(5);
+        let (effects, rx) = mpsc::channel(8);
+        let (tx, commands) = std::sync::mpsc::channel();
+        let session = ChatSession::start(startup, rx, tx).await.unwrap();
+        assert!(matches!(
+            recv_command(&commands).await,
+            UiCommand::PeerConnectionStateChanged {
+                state: ContactConnectionState::Connecting,
+                ..
+            }
+        ));
+        effects
+            .send(UiEffect::RemoveContact(peer.clone()))
+            .await
+            .unwrap();
+        assert_eq!(
+            recv_non_connection_command(&commands).await,
+            UiCommand::ContactRemoved(peer.clone())
+        );
+        effects
+            .send(UiEffect::SendText {
+                peer_id: peer.clone(),
+                body: "denied".into(),
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(recv_non_connection_command(&commands).await,UiCommand::SendRejected{peer_id,..} if peer_id==peer)
+        );
+        session.shutdown().await.unwrap();
+        assert!(repository().load().unwrap().is_empty());
     }
 
     #[tokio::test]

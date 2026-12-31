@@ -464,9 +464,13 @@ impl TuiApp {
     }
 
     fn details_reset(&mut self) {
+        self.set_details_scroll(0);
+    }
+
+    pub(crate) fn set_details_scroll(&mut self, offset: u16) {
         match self.sidebar.tab {
-            SidebarTab::Contacts => self.details.contacts_scroll = 0,
-            SidebarTab::Relays => self.details.relays_scroll = 0,
+            SidebarTab::Contacts => self.details.contacts_scroll = offset,
+            SidebarTab::Relays => self.details.relays_scroll = offset,
         }
     }
 
@@ -508,10 +512,9 @@ impl TuiApp {
                         .insert(id, move_index(current, -delta, len));
                 }
             }
-            Panel::Details => match self.sidebar.tab {
-                SidebarTab::Contacts => self.details.contacts_scroll = 0,
-                SidebarTab::Relays => self.details.relays_scroll = 0,
-            },
+            Panel::Details => {
+                self.set_details_scroll(self.details_props().scroll.saturating_add_signed(delta));
+            }
         }
     }
 
@@ -603,9 +606,17 @@ impl TuiApp {
             | MenuAction::AddRelay => true,
             MenuAction::SetTransportMode(mode) => data.transport_mode != *mode,
             MenuAction::ToggleRelay(url) => data.relays.iter().any(|relay| &relay.url == url),
-            MenuAction::Reconnect(id)
-            | MenuAction::RemoveContact(id)
-            | MenuAction::ClearChat(id) => data
+            MenuAction::RemoveContact(id) => data
+                .contacts
+                .iter()
+                .find(|contact| &contact.peer_id == id)
+                .is_some_and(|contact| {
+                    crate::domain::contact::removal_allowed(
+                        contact.account_id,
+                        contact.connection_state,
+                    )
+                }),
+            MenuAction::Reconnect(id) | MenuAction::ClearChat(id) => data
                 .contacts
                 .iter()
                 .find(|contact| &contact.peer_id == id)
@@ -1724,6 +1735,21 @@ mod tests {
 
         assert!(app.overlay.overlay.is_none());
         assert_eq!(app.take_effect(), Some(UiEffect::RetryContact(peer)));
+    }
+
+    #[test]
+    fn connecting_grant_can_be_withdrawn_without_waiting_for_a_handshake() {
+        let peer = peer_id_for_test(76);
+        let mut contact = ContactView::from_peer_id(peer.clone());
+        contact.account_id = Some(crate::tui::tests::account_id());
+        contact.connection_state = ContactConnectionState::Connecting;
+        let mut app = app_with_contacts(vec![contact]);
+        app.update(Action::OpenContextMenu);
+        app.update(Action::Navigate(3));
+        app.update(Action::Activate);
+        app.update(Action::Navigate(1));
+        app.update(Action::Activate);
+        assert_eq!(app.take_effect(), Some(UiEffect::RemoveContact(peer)));
     }
 
     #[test]

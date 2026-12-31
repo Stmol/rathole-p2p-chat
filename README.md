@@ -18,7 +18,8 @@ The first client is a Rust terminal application. Future compatible clients may b
 
 ### Local account (unreleased)
 
-The first launch of the TUI or `rathole account` creates a local Nostr account.
+The first launch of the TUI, `rathole account`, `invite create` or a valid
+`invite accept` initialises a local Nostr account.
 Run `rathole account` to print its full public identifier (`npub`) offline.
 For the same profile as `just dev`, use `RATHOLE_STORAGE_PROFILE=dev cargo run -- account`.
 The development account depends on the development device key. The public
@@ -27,6 +28,28 @@ identifier alone cannot restore a lost account.
 In the Contacts list, press `x` and choose **My identity** to see both IDs.
 Press `Enter` to copy the Iroh peer ID or `Esc` to close without copying.
 Creating an account does not publish it to Nostr or change existing contacts.
+
+### Private invitations (unreleased)
+
+Close the TUI before creating or accepting invitations. On the sending
+device run `rathole invite create > invitation.json` and share the file
+privately. Anyone who receives it can see and forward the association
+between your public account and device. Nothing is published automatically.
+
+On the receiving device run `rathole invite inspect < invitation.json`.
+Confirm the **full npub** independently with the sender, for example by
+comparing it in person with their `rathole account` output. Then run
+`rathole invite accept <expected-npub> < invitation.json`, replacing
+`<expected-npub>` with that confirmed value. Inspection alone grants no
+access. Repeat in the other direction for two-way chat.
+
+Invitations accept one compact JSON event up to 16 KiB plus an optional
+final newline. Import within seven days. Approved contacts stay authorised
+after the import window closes. View the verified npub in contact details.
+Remove the contact to withdraw access locally. Re-approval requires a newer
+invitation. A device already in the ordinary contact list cannot also be
+added as a verified contact. Remove the ordinary entry first if you intend
+to change how you authorise that device.
 
 ### Transport modes
 

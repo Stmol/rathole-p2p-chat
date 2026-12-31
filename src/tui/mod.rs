@@ -62,10 +62,7 @@ fn run_loop(
             widgets::{Block, Paragraph},
         };
         frame.render_widget(Block::new().style(Style::default()), frame.area());
-        frame.render_widget(
-            Paragraph::new("Creating your peer identity…").centered(),
-            frame.area(),
-        );
+        frame.render_widget(Paragraph::new("Opening chat…").centered(), frame.area());
     })?;
 
     let mut app = TuiApp::new(data, config::UiConfig::default());
@@ -85,7 +82,11 @@ fn run_loop(
             app.advance_connecting_animation();
             next_connecting_frame = now + connecting_frame_interval;
         }
-        terminal.draw(|frame| ui::render(frame, &app))?;
+        let mut details_scroll = None;
+        terminal.draw(|frame| details_scroll = ui::render(frame, &app))?;
+        if let Some(offset) = details_scroll {
+            app.set_details_scroll(offset);
+        }
         let timeout = next_blink
             .saturating_duration_since(Instant::now())
             .min(next_connecting_frame.saturating_duration_since(Instant::now()))

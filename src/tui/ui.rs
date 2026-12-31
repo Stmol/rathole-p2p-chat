@@ -16,7 +16,7 @@ use super::{
 };
 
 /// Renders one complete TUI frame from an immutable application snapshot.
-pub fn render(frame: &mut Frame, app: &TuiApp) {
+pub fn render(frame: &mut Frame, app: &TuiApp) -> Option<u16> {
     let config = app.config();
     frame.render_widget(
         Block::new().style(Style::new().bg(config.theme.canvas)),
@@ -33,7 +33,7 @@ pub fn render(frame: &mut Frame, app: &TuiApp) {
             .centered(),
             frame.area(),
         );
-        return;
+        return None;
     }
     if let Some(area) = layout.list {
         render_sidebar(
@@ -47,15 +47,15 @@ pub fn render(frame: &mut Frame, app: &TuiApp) {
     if let Some(area) = layout.chat {
         render_chat(frame, area, app.chat_props(), &config.chat, &config.theme);
     }
-    if let Some(area) = layout.details {
+    let scroll = layout.details.map(|area| {
         render_details(
             frame,
             area,
             app.details_props(),
             &config.details,
             &config.theme,
-        );
-    }
+        )
+    });
     if let Some(area) = layout.footer {
         render_footer(
             frame,
@@ -74,6 +74,7 @@ pub fn render(frame: &mut Frame, app: &TuiApp) {
             &config.theme,
         );
     }
+    scroll
 }
 
 #[cfg(test)]
@@ -84,7 +85,7 @@ mod tests {
     use crate::{
         network::identity::peer_id_from_secret,
         tui::{
-            action::Panel,
+            action::{Action, Panel},
             model::{ContactView, short_peer_id},
         },
     };
@@ -115,6 +116,48 @@ mod tests {
     }
 
     #[test]
+    fn minimum_height_allows_scrolling_past_both_ids_to_connection_details() {
+        let mut app = sample_app();
+        app.data.contacts[0].account_id = Some(crate::tui::tests::account_id());
+        app.update(Action::FocusPrevious);
+        let mut terminal = Terminal::new(TestBackend::new(120, 12)).unwrap();
+        let mut draw = |app: &mut TuiApp| {
+            let mut offset = None;
+            terminal.draw(|frame| offset = render(frame, app)).unwrap();
+            app.set_details_scroll(offset.expect("details visible"));
+            terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>()
+        };
+        let top = draw(&mut app);
+        assert!(top.contains("Verified account"));
+        assert!(!top.contains("Connected for"));
+        app.update(Action::Navigate(1));
+        draw(&mut app);
+        assert_eq!(app.details_props().scroll, 1);
+        for _ in 0..3 {
+            app.update(Action::Page(1));
+            draw(&mut app);
+        }
+        let bottom = draw(&mut app);
+        assert!(bottom.contains("Connected for: unavailable"));
+        assert!(bottom.contains("Connection: Not connected"));
+        let end = app.details_props().scroll;
+        app.update(Action::Navigate(-1));
+        draw(&mut app);
+        assert_eq!(app.details_props().scroll, end - 1);
+        for _ in 0..3 {
+            app.update(Action::Page(-1));
+            draw(&mut app);
+        }
+        assert!(draw(&mut app).contains("Verified account"));
+    }
+
+    #[test]
     fn tiny_render_contains_only_resize_guidance() {
         let text = render_text(&sample_app(), 39, 11);
         assert!(text.contains("Terminal too small"));
@@ -136,7 +179,11 @@ mod tests {
     fn render_text(app: &TuiApp, width: u16, height: u16) -> String {
         let backend = TestBackend::new(width, height);
         let mut terminal = Terminal::new(backend).expect("terminal");
-        terminal.draw(|frame| render(frame, app)).expect("draw");
+        terminal
+            .draw(|frame| {
+                render(frame, app);
+            })
+            .expect("draw");
         let buffer = terminal.backend().buffer();
         let mut out = String::new();
         for y in 0..buffer.area.height {

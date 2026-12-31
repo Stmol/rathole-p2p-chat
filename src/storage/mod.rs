@@ -3,7 +3,11 @@
 //! Profiles select secret storage and account bootstrap policy. Contacts
 //! and relays are file-backed public configuration in both profiles.
 
-use std::path::{Path, PathBuf};
+use std::{
+    fs::{self, File},
+    io::Write,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context, Result};
 use directories::{BaseDirs, ProjectDirs};
@@ -11,6 +15,7 @@ use directories::{BaseDirs, ProjectDirs};
 pub(crate) mod account;
 pub mod contacts_toml;
 pub mod file;
+pub(crate) mod friends;
 pub mod keyring;
 pub mod relays_toml;
 
@@ -21,6 +26,63 @@ pub use relays_toml::{RelayRepository, TomlRelayRepository};
 
 /// Environment variable selecting the device-key storage profile.
 pub const STORAGE_PROFILE_ENV: &str = "RATHOLE_STORAGE_PROFILE";
+
+fn open_lock(directory: &Path, name: &str) -> Result<File> {
+    fs::create_dir_all(directory).context("could not create profile directory")?;
+    File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(directory.join(name))
+        .with_context(|| format!("could not open {name} in {}", directory.display()))
+}
+
+/// Keep the lock alive through TUI shutdown or one complete offline mutation.
+pub(crate) struct ProfileLock {
+    _file: File,
+}
+
+impl ProfileLock {
+    pub(crate) fn acquire(directory: &Path) -> Result<Self> {
+        let file = open_lock(directory, "profile.lock")?;
+        file.try_lock().with_context(|| {
+            format!(
+                "cannot exclusively lock profile {} (close other Rathole sessions)",
+                directory.display()
+            )
+        })?;
+        Ok(Self { _file: file })
+    }
+}
+
+/// The replacement is visible, but may be lost after a crash. Live access
+/// changes must still follow the visible document.
+#[derive(Debug, thiserror::Error)]
+#[error("public document replaced but parent sync failed: {0}")]
+pub(crate) struct ParentSyncError(pub(crate) std::io::Error);
+
+/// Replace a public document without exposing a partial write to a reader.
+pub(crate) fn write_public(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path.parent().context("missing public document directory")?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    temporary.write_all(bytes)?;
+    temporary.as_file().sync_all()?;
+    temporary.persist(path).map_err(|error| error.error)?;
+    sync_public_parent(path)
+}
+
+/// A retry can see a previous replacement even if its parent sync failed.
+pub(crate) fn sync_public_parent(path: &Path) -> Result<()> {
+    let parent = path.parent().context("missing public document directory")?;
+    #[cfg(unix)]
+    File::open(parent)
+        .and_then(|directory| directory.sync_all())
+        .map_err(ParentSyncError)?;
+    #[cfg(not(unix))]
+    let _ = parent;
+    Ok(())
+}
 
 /// Storage policy selected during application bootstrap.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -90,6 +152,15 @@ pub fn app_data_dir() -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_profile_has_one_mutating_owner_until_drop() {
+        let home = tempfile::tempdir().unwrap();
+        let owner = ProfileLock::acquire(home.path()).unwrap();
+        assert!(ProfileLock::acquire(home.path()).is_err());
+        drop(owner);
+        assert!(ProfileLock::acquire(home.path()).is_ok());
+    }
 
     #[test]
     fn missing_profile_defaults_to_keychain() {

@@ -4182,6 +4182,7 @@ dependencies = [
  "assert_cmd",
  "clap",
  "crossterm",
+ "data-encoding",
  "directories",
  "hkdf",
  "iroh",

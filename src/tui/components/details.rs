@@ -8,10 +8,11 @@ use std::time::Duration;
 
 use ratatui::{
     Frame,
-    layout::Rect,
+    buffer::Buffer,
+    layout::{Margin, Rect},
     style::{Modifier, Style},
     text::{Line, Span, Text},
-    widgets::{Block, Padding, Paragraph, Wrap},
+    widgets::{Paragraph, Widget, Wrap},
 };
 
 use crate::domain::{
@@ -33,20 +34,24 @@ const UNAVAILABLE: &str = "unavailable";
 /// Text shown while a value is still being derived for the current session.
 const DETECTING: &str = "detecting";
 
-/// Renders the details panel for the active sidebar tab.
+/// Returns the actual offset after clipping to the wrapped document. The
+/// caller commits it after drawing so reverse navigation responds immediately.
 pub fn render_details(
     frame: &mut Frame,
     area: Rect,
     props: DetailsProps<'_>,
     config: &DetailsConfig,
     theme: &UiTheme,
-) {
+) -> u16 {
     let title = match props.tab {
         SidebarTab::Contacts => " Contact details ",
         SidebarTab::Relays => " Relay details ",
     };
     let block = panel_block_with_theme(theme, title, props.focused);
-    let inner = block.inner(area);
+    let inner = block.inner(area).inner(Margin::new(
+        config.content_padding_x,
+        config.content_padding_y,
+    ));
     frame.render_widget(block, area);
 
     let text = match props.tab {
@@ -54,19 +59,35 @@ pub fn render_details(
         SidebarTab::Relays => relay_details(&props, theme),
     };
 
-    frame.render_widget(
-        Paragraph::new(text)
-            .style(Style::new().bg(theme.panel))
-            .wrap(Wrap { trim: false })
-            .scroll((props.scroll, 0))
-            .block(Block::new().padding(Padding::new(
-                config.content_padding_x,
-                config.content_padding_x,
-                config.content_padding_y,
-                config.content_padding_y,
-            ))),
-        inner,
-    );
+    let paragraph = Paragraph::new(text)
+        .style(Style::new().bg(theme.panel))
+        .wrap(Wrap { trim: false });
+    if props.scroll == 0 || inner.is_empty() {
+        frame.render_widget(paragraph, inner);
+        return 0;
+    }
+    // Details contain no blank rows. Probe the last visible row with the
+    // same wrapping rules. On resize the document may shrink by many rows.
+    let row = Rect::new(0, 0, inner.width, 1);
+    let mut buffer = Buffer::empty(row);
+    let mut paragraph = paragraph;
+    let mut low = 0;
+    let mut high = props.scroll;
+    let mut scroll = high;
+    while low < high {
+        let last = scroll.saturating_add(inner.height - 1);
+        paragraph = paragraph.scroll((last, 0));
+        (&paragraph).render(row, &mut buffer);
+        if buffer.content().iter().any(|cell| cell.symbol() != " ") {
+            low = scroll;
+            buffer.reset();
+        } else {
+            high = scroll - 1;
+        }
+        scroll = low + (high - low).div_ceil(2);
+    }
+    frame.render_widget(paragraph.scroll((scroll, 0)), inner);
+    scroll
 }
 
 fn contact_details(props: &DetailsProps<'_>, theme: &UiTheme) -> Text<'static> {
@@ -108,6 +129,12 @@ fn contact_details(props: &DetailsProps<'_>, theme: &UiTheme) -> Text<'static> {
         labeled("Address", address_label, theme.text, theme.muted),
         labeled("Connected for", duration_label, theme.text, theme.muted),
     ];
+    if let Some(account) = contact.account_id {
+        lines.insert(
+            0,
+            labeled("Verified account", account.npub(), theme.text, theme.muted),
+        );
+    }
     lines.extend(recovery_lines);
     Text::from(lines)
 }
@@ -319,6 +346,7 @@ mod tests {
             20,
         );
         assert!(text.contains(contact.peer_id.as_str()));
+        assert!(!text.contains("Verified account"));
         assert!(text.contains("Connection"));
         assert!(text.contains("Connected"));
         assert!(text.contains("Path: Direct IP"));
@@ -327,6 +355,33 @@ mod tests {
         assert!(!text.contains("Online"));
         assert!(!text.contains("Offline"));
         assert!(!text.contains("presence"));
+    }
+
+    #[test]
+    fn approved_contact_displays_full_account_and_endpoint_in_the_sidebar_width() {
+        let mut contact = ContactView::from_peer_id(peer_id_for_test(9));
+        let account = crate::tui::tests::account_id();
+        contact.account_id = Some(account);
+        let config = UiConfig::default();
+        let text = render_details_text(
+            DetailsProps {
+                focused: true,
+                tab: SidebarTab::Contacts,
+                contact: Some(&contact),
+                relay: None,
+                transport_mode: IrohPathMode::DirectOnly,
+                connected_for: None,
+                scroll: 0,
+            },
+            &config.details,
+            &config.theme,
+            config.layout.details_width,
+            24,
+        );
+        let compact: String = text.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+        assert!(text.contains("Verified account"));
+        assert!(compact.contains(&account.npub()), "{text}");
+        assert!(compact.contains(contact.peer_id.as_str()), "{text}");
     }
 
     #[test]
@@ -615,7 +670,9 @@ mod tests {
         let backend = TestBackend::new(width, height);
         let mut terminal = Terminal::new(backend).expect("terminal");
         terminal
-            .draw(|frame| render_details(frame, frame.area(), props, config, theme))
+            .draw(|frame| {
+                render_details(frame, frame.area(), props, config, theme);
+            })
             .expect("draw");
         let buffer = terminal.backend().buffer();
         let mut out = String::new();

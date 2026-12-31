@@ -6,6 +6,7 @@
 //! implementation details into the domain model.
 
 mod chat_session;
+mod invitations;
 
 use std::{env, path::PathBuf};
 
@@ -19,8 +20,8 @@ use crate::{
     network::chat::{ChatTransportConfig, IrohPathMode, PATH_MODE_ENV},
     network::identity::{generate_secret, peer_id_from_secret, restore_secret},
     storage::{
-        ContactRepository, RelayRepository, STORAGE_PROFILE_ENV, StorageProfile,
-        TomlContactRepository, TomlRelayRepository, account,
+        ContactRepository, ProfileLock, RelayRepository, STORAGE_PROFILE_ENV, StorageProfile,
+        TomlRelayRepository, account, friends::FriendRepository,
     },
     tracing_log,
     tui::{self, RelayView, TuiData},
@@ -37,37 +38,48 @@ fn storage_profile() -> Result<StorageProfile> {
     StorageProfile::from_env_value(value.as_deref())
 }
 
-fn bootstrap_identity() -> Result<(PathBuf, account::Identity)> {
+fn exclusive_identity() -> Result<(ProfileLock, PathBuf, account::Identity)> {
     let profile = storage_profile()?;
     let directory = profile.data_dir()?;
-    let identity = account::bootstrap(profile, &directory, || {
+    let lock = ProfileLock::acquire(&directory)?;
+    let identity = bootstrap_identity(profile, &directory)?;
+    Ok((lock, directory, identity))
+}
+
+fn bootstrap_identity(
+    profile: StorageProfile,
+    directory: &std::path::Path,
+) -> Result<account::Identity> {
+    account::bootstrap(profile, directory, || {
         Zeroizing::new(generate_secret().to_bytes())
     })
-    .with_context(|| format!("could not initialise identity in {}", directory.display()))?;
-    Ok((directory, identity))
+    .with_context(|| format!("could not initialise identity in {}", directory.display()))
 }
 
 /// Runs the selected CLI command, and for the default command the full TUI
 /// application lifecycle.
 ///
-/// Startup loads or creates the device identity, initializes secret-safe
+/// Startup loads or creates the device and account identities, initializes secret-safe
 /// logging, reads contacts and relay configuration, starts the chat session,
 /// and then runs the TUI. Shutdown is attempted after the TUI returns; the TUI
 /// and transport results are both preserved so neither failure is discarded.
 pub async fn run(cli: Cli) -> Result<()> {
     match cli.command {
         None => {
-            print!("Creating your peer identity…");
+            print!("Opening local profile…");
             use std::io::Write;
             std::io::stdout().flush()?;
             let (
+                _profile_lock,
                 data_dir,
                 account::Identity {
                     device,
                     created,
                     account_id,
+                    signer,
                 },
-            ) = bootstrap_identity()?;
+            ) = exclusive_identity()?;
+            drop(signer);
             let secret_key = restore_secret(device.as_ref())?;
             drop(device);
             let peer_id = peer_id_from_secret(&secret_key);
@@ -81,7 +93,7 @@ pub async fn run(cli: Cli) -> Result<()> {
                 LogFields::default().detail("created", created.to_string()),
             );
             println!();
-            let repository = TomlContactRepository::new(data_dir.join("contacts.toml"));
+            let repository = FriendRepository::new(&data_dir, account_id, peer_id.clone());
             let contacts = repository.load()?;
             logging::log_event(
                 "application",
@@ -160,8 +172,10 @@ pub async fn run(cli: Cli) -> Result<()> {
             shutdown_result
         }
         Some(Command::Relays) => print_relays(cli_command_path_mode()?),
+        Some(Command::Invite(command)) => invitations::run(command),
         Some(Command::Account) => {
-            let account = bootstrap_identity()?.1.account_id;
+            let profile = storage_profile()?;
+            let account = bootstrap_identity(profile, &profile.data_dir()?)?.account_id;
             println!("{}", account.npub());
             Ok(())
         }

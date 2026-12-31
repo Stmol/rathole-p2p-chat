@@ -1,9 +1,9 @@
-//! Account credentials stay inside the local profile bootstrap.
+//! Return verified credentials only to local application orchestration.
 
 use anyhow::{Context, Result, anyhow, ensure};
 use nostr::key::{Keys, SecretKey};
 use std::{
-    fs::{self, File},
+    fs::File,
     io::{ErrorKind, Read, Write},
     path::Path,
 };
@@ -17,6 +17,7 @@ pub(crate) struct Identity {
     pub device: Zeroizing<[u8; 32]>,
     pub created: bool,
     pub account_id: AccountId,
+    pub signer: Keys,
 }
 
 /// Serialise both credentials and their public pin. A process interrupted
@@ -26,14 +27,7 @@ pub(crate) fn bootstrap(
     directory: &Path,
     create_device: impl FnOnce() -> Zeroizing<[u8; 32]>,
 ) -> Result<Identity> {
-    fs::create_dir_all(directory).context("could not create identity directory")?;
-    let lock = File::options()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(directory.join("identity.lock"))
-        .context("could not open identity lock")?;
+    let lock = super::open_lock(directory, "identity.lock")?;
     lock.lock().context("could not lock local identity")?;
     let marker = directory.join("account.npub");
     let pinned = read_marker(&marker).context("could not read account.npub")?;
@@ -71,6 +65,7 @@ pub(crate) fn bootstrap(
         device,
         created,
         account_id,
+        signer: keys,
     })
 }
 
@@ -145,6 +140,7 @@ fn development_keys(device: &[u8; 32]) -> Result<Keys> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     #[test]
     fn interrupted_keychain_creation_reuses_secret_and_pin_prevents_replacement() {
         let directory = tempfile::tempdir().unwrap();

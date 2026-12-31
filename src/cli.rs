@@ -1,8 +1,7 @@
 //! Command-line definitions for the Rathole binary.
 //!
-//! Parsing is deliberately limited to selecting the top-level command. The
-//! application layer decides which commands are currently implemented and owns
-//! all runtime initialization.
+//! Parsing selects an operation and captures its arguments. The application
+//! validates account inputs before opening a profile or granting access.
 
 use clap::{Parser, Subcommand};
 
@@ -27,10 +26,26 @@ pub struct Cli {
 pub enum Command {
     /// Initialise the local Nostr account if needed and print its public npub offline.
     Account,
+    /// Exchange signed device invitations offline.
+    #[command(subcommand)]
+    Invite(InviteCommand),
     /// Manage the local one-way contact list.
     Contacts,
     /// Inspect and manage relay configuration.
     Relays,
     /// Create, restore, and inspect the local identity.
     Identity,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum InviteCommand {
+    /// Print a new signed invitation for this device.
+    Create,
+    /// Verify a signed invitation from stdin without changing contacts.
+    Inspect,
+    /// Approve an invitation from stdin after independent account confirmation.
+    Accept {
+        /// Full canonical npub confirmed through a trusted channel.
+        expected_npub: String,
+    },
 }
