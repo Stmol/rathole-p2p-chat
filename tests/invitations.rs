@@ -179,6 +179,11 @@ fn secondary_link_is_explicit_persistent_and_never_grants_account_authority() {
         .failure()
         .stderr(contains("cannot sign"));
     client(&secondary)
+        .args(["discover", "publish", "--relay", "ws://127.0.0.1:1"])
+        .assert()
+        .failure()
+        .stderr(contains("cannot sign"));
+    client(&secondary)
         .args(["devices", "revoke", peer])
         .assert()
         .failure()

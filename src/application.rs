@@ -6,6 +6,7 @@
 //! implementation details into the domain model.
 
 mod chat_session;
+mod discovery;
 mod invitations;
 
 use std::{env, path::PathBuf};
@@ -179,6 +180,7 @@ pub async fn run(cli: Cli) -> Result<()> {
         Some(Command::Relays) => print_relays(cli_command_path_mode()?),
         Some(Command::Invite(command)) => invitations::run(command),
         Some(Command::Devices(command)) => invitations::devices(command),
+        Some(Command::Discover(command)) => discovery::run(command).await,
         Some(Command::Account) => {
             let profile = storage_profile()?;
             let account = bootstrap_identity(profile, &profile.data_dir()?)?.account_id;

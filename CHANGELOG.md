@@ -4,6 +4,8 @@
 
 ### Added
 
+- Opt into public discovery with `rathole discover publish` on a selected Nostr relay. Publication exposes active and withdrawn device IDs. Find friends by npub or a hosted NIP-05 name with `discover lookup`, then confirm their full npub with `discover add` to grant access.
+
 - Link additional devices without sharing the owner's account key. Use `rathole devices` for offline requests, approval, linking, listing and withdrawal. Choose one device per chat. Friends must accept the updated roster for a withdrawal to take effect.
 
 - Exchange signed invitations privately with `rathole invite create`, `inspect` and `accept`. Confirm the account before granting chat access and check its device in contact details. Close the TUI before creating or accepting invitations.

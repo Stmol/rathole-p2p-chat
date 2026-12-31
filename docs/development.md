@@ -144,6 +144,41 @@ account signature covers the roster. Renewal within the same second
 returns the stored event. A roster mutation waits one second if needed to
 advance the revision. Clock rollback fails visibly.
 
+## Testing account discovery
+
+Use isolated development profiles and local services. Plain `ws://` is
+restricted to canonical loopback IP literals for testing. Otherwise use
+`wss://`. The client accepts one explicit URL and rejects embedded
+credentials and fragments. Each exchange allows ten seconds, 64 inbound
+messages and 64 KiB per WebSocket frame and message. A matching EOSE
+completes a query. Only a positive OK for the signed event ID confirms
+submission. The canonical roster limit remains 16 KiB.
+
+NIP-05 accepts 1–64 lowercase ASCII letters, digits, periods, underscores
+and hyphens before the at sign, with no empty dot-separated segment. Use
+a public lowercase ASCII DNS domain of up to 253 characters. The HTTPS
+client resolves once, pins the checked public addresses, validates the
+hostname and ignores proxy settings, redirects and relay hints. It caps
+the response at 64 KiB and the operation at ten seconds including DNS.
+The add command compares the key against the confirmed npub before any
+relay request. A timed-out system resolver can remain blocked in the
+background. Discovery waits at most 100 ms for runtime shutdown without
+claiming to cancel the operating system call.
+
+Run the local WebSocket and HTTPS suites with
+
+```sh
+set -euo pipefail
+cargo test --locked --all-features --lib network::nip05
+cargo test --locked --all-features --lib discovery
+```
+
+The test fixtures bind loopback sockets. An isolated test-only CA and
+pinned address exercise HTTPS while preserving certificate and hostname
+checks. Production has no test trust override. The application test
+publishes to an in-process WebSocket server, checks both lookup routes
+and reloads the resulting permission from a disposable profile.
+
 ## OpenSpec workflow
 
 Every repository change follows [OpenSpec](https://github.com/Fission-AI/OpenSpec/blob/v2.5.0/docs/workflows.md), including reviews that lead to fixes, documentation and tooling. Use the project root and the `spec-driven` schema. The CLI and generated integrations here were tested with 2.5.0.

@@ -1,4 +1,4 @@
-//! Offline invitation workflows. Inspection never opens a local profile.
+//! Shared invitation workflows. Inspection never opens a local profile.
 //! Mutations hold a profile lock from bootstrap through durable commit.
 
 use std::{
@@ -28,44 +28,60 @@ const APPROVAL_NOTICE: &str =
 
 pub(super) fn run(command: InviteCommand) -> Result<()> {
     match command {
-        InviteCommand::Create => return update_owner(Change::Renew),
-        InviteCommand::Inspect => {
-            let invitation = VerifiedInvitation::read(std::io::stdin().lock())?;
-            invitation.check_window(Timestamp::now())?;
-            println!("Account: {}", invitation.account().npub());
-            show_devices(&invitation, std::io::stdout().lock())?;
-            println!("Revision: {}", invitation.revision());
-            println!("Issued: {}", invitation.revision());
-            println!("Expires: {}", invitation.expires_at());
-            println!("{APPROVAL_NOTICE}");
-        }
+        InviteCommand::Create => update_owner(Change::Renew),
+        InviteCommand::Inspect => inspect(VerifiedInvitation::read(std::io::stdin().lock())?),
         InviteCommand::Accept { expected_npub } => {
             let expected = AccountId::parse_npub(&expected_npub)?;
-            let invitation = VerifiedInvitation::read(std::io::stdin().lock())?
-                .confirm(expected, Timestamp::now())?;
-            let (_lock, directory, identity) = exclusive_identity()?;
-            let own_peer = peer_id_from_secret(&restore_secret(identity.device.as_ref())?);
-            FriendRepository::new(&directory, identity.account_id, own_peer).accept(
-                invitation,
-                |updated, restored| {
-                    let mut output = std::io::stderr().lock();
-                    writeln!(output, "{APPROVAL_NOTICE}")?;
-                    show_devices(updated, &mut output)?;
-                    for peer in restored {
-                        writeln!(
-                            output,
-                            "Restoring locally removed device: {}",
-                            peer.as_str()
-                        )?;
-                    }
-                    output.flush()?;
-                    Ok(())
-                },
-            )?;
-            println!("Approved {}", expected.npub());
+            accept(VerifiedInvitation::read(std::io::stdin().lock())?, expected)
         }
     }
+}
+
+pub(super) fn inspect(invitation: VerifiedInvitation) -> Result<()> {
+    invitation.check_window(Timestamp::now())?;
+    let mut output = std::io::stdout().lock();
+    writeln!(output, "Account: {}", invitation.account().npub())?;
+    show_devices(&invitation, &mut output)?;
+    writeln!(output, "Revision: {}", invitation.revision())?;
+    writeln!(output, "Issued: {}", invitation.revision())?;
+    writeln!(output, "Expires: {}", invitation.expires_at())?;
+    writeln!(output, "{APPROVAL_NOTICE}")?;
+    output
+        .flush()
+        .context("could not write inspection report")?;
     Ok(())
+}
+
+pub(super) fn accept(invitation: VerifiedInvitation, expected: AccountId) -> Result<()> {
+    let invitation = invitation.confirm(expected, Timestamp::now())?;
+    let (_lock, directory, identity) = exclusive_identity()?;
+    let own_peer = peer_id_from_secret(&restore_secret(identity.device.as_ref())?);
+    FriendRepository::new(&directory, identity.account_id, own_peer).accept(
+        invitation,
+        |updated, restored| {
+            let mut output = std::io::stderr().lock();
+            writeln!(output, "{APPROVAL_NOTICE}")?;
+            show_devices(updated, &mut output)?;
+            for peer in restored {
+                writeln!(
+                    output,
+                    "Restoring locally removed device: {}",
+                    peer.as_str()
+                )?;
+            }
+            output.flush()?;
+            Ok(())
+        },
+    )?;
+    let mut output = std::io::stdout().lock();
+    writeln!(output, "Approved {}", expected.npub())
+        .and_then(|()| output.flush())
+        .with_context(|| {
+            format!(
+                "approved {} but could not write confirmation",
+                expected.npub()
+            )
+        })
 }
 
 pub(super) fn devices(command: DeviceCommand) -> Result<()> {
@@ -101,6 +117,7 @@ pub(super) fn devices(command: DeviceCommand) -> Result<()> {
                 Authority::Linked(event) => Some((**event).clone()),
             };
             println!("Account: {}", identity.account_id.npub());
+            println!("Public key (hex): {}", identity.account_id.hex());
             if let Some(roster) = roster {
                 show_devices(&roster, std::io::stdout().lock())?;
                 println!("Revision: {}", roster.revision());
@@ -155,7 +172,7 @@ fn load_roster(
     }
 }
 
-fn issue(
+pub(super) fn issue(
     directory: &Path,
     identity: &Identity,
     change: Change,

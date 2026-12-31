@@ -17,8 +17,8 @@ use crate::{
     network::identity::{parse_endpoint_id, peer_id_from_secret, peer_id_to_endpoint_id},
 };
 
-const KIND: Kind = Kind::Custom(32187);
-const IDENTIFIER: &str = "rathole/devices/v1";
+pub(crate) const KIND: Kind = Kind::Custom(32187);
+pub(crate) const IDENTIFIER: &str = "rathole/devices/v1";
 const IMPORT_WINDOW: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 pub(crate) const MAX_EVENT_BYTES: usize = 16 * 1024;
 const MAX_ACTIVE: usize = 8;
@@ -346,6 +346,9 @@ impl VerifiedInvitation {
     }
     pub(crate) fn event_id(&self) -> String {
         self.event.id.to_hex()
+    }
+    pub(crate) fn event(&self) -> &Event {
+        &self.event
     }
     pub(crate) fn json(&self) -> String {
         serde_json::to_string(&self.event).expect("verified Nostr event is serializable")

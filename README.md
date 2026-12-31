@@ -91,6 +91,74 @@ log out the device. Use `rathole invite create` on the primary to renew an
 expired invitation. Keep the latest `roster.json` intact. Losing it or
 restoring an older copy can allow approval of an old request again.
 
+### Public discovery (unreleased)
+
+Use private invitations unless you want anyone to find your device list.
+**Publishing publicly links your npub to all current and withdrawn device
+IDs.** Recipients can copy that information indefinitely. An expired
+invitation can still reveal those links. Publication is always manual.
+
+Set `relay` to a trusted Nostr relay's `wss://` URL. Rathole has no default
+discovery relay. The Relays tab configures Iroh chat transport separately.
+Close the TUI to publish or add a friend. Only the primary can publish.
+
+```sh
+rathole discover publish --relay "$relay"
+```
+
+Give your friend the chosen relay and confirm the full account npub through
+an independent channel. For example, compare `rathole account` in person.
+The friend sets `expected_npub` to that value and runs
+
+```sh
+rathole discover lookup "$expected_npub" --relay "$relay"
+```
+
+Lookup only displays verified information. Review all device IDs before
+granting access with
+
+```sh
+rathole discover add "$expected_npub" "$expected_npub" --relay "$relay"
+```
+
+The first argument identifies who to find. The second pins the confirmed
+account. A mismatch stops the add command before it contacts the relay.
+Adding fetches the latest available list again and approves all
+active devices, including previously removed devices on newer revisions.
+Repeat in the other direction for two-way chat. Queries reveal the requested
+key to the relay and a name lookup also reveals the name to its domain.
+
+A positive acknowledgement covers only the selected relay. Relays can
+omit newer events. Publish again after changing devices or to renew the
+seven-day import window. Each friend must add again to apply a withdrawal.
+Existing chat permissions do not expire automatically.
+
+#### Host a NIP-05 name
+
+Run `rathole devices list` and take the 64 lowercase hexadecimal characters
+from **Public key (hex)**. For `amy@example.org`, configure your own domain
+to serve the following JSON directly with HTTP 200 and a valid certificate
+at `https://example.org/.well-known/nostr.json?name=amy`. Replace the
+placeholder with that public key. Use a public DNS address and no redirects.
+
+```json
+{"names":{"amy":"<public-key-hex>"}}
+```
+
+On the primary, opt into name publication with
+`rathole discover publish --nip05 amy@example.org --relay "$relay"`.
+Rathole checks the domain mapping and the latest signed profile on that
+relay. It leaves a matching profile untouched and refuses a conflicting
+profile. **If the relay reports no profile, the new minimal name profile
+may replace metadata stored elsewhere.** Choose a relay that knows your
+current profile. The profile and roster are independent writes. If only
+the name was acknowledged, check the relay and retry publication.
+
+Friends can now run `rathole discover lookup amy@example.org --relay "$relay"`
+and, after confirming the npub independently,
+`rathole discover add amy@example.org "$expected_npub" --relay "$relay"`.
+The domain mapping and the latest signed profile must agree.
+
 ### Transport modes
 
 The built-in relay set is bootstrap configuration, not an authority. The public relays operated by n0 are intended for development and testing; a production deployment should configure its own relays from the Relays tab.

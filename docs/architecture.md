@@ -8,6 +8,7 @@ This document is a map of the current implementation. It explains which layer ow
 flowchart LR
     CLI["CLI parsing"] --> APP["Application bootstrap"]
     APP --> STORAGE["Identity and contacts storage"]
+    APP --> DISCOVERY["Explicit Nostr discovery and NIP-05 verification"]
     APP --> SESSION["ChatSession"]
     APP --> TUI["Terminal UI"]
     SESSION --> NETWORK["Iroh chat transport"]
@@ -21,7 +22,7 @@ The main boundaries are:
 - `src/application.rs` bootstraps identity, storage, logging, the chat session, and the TUI.
 - `src/domain/` contains product concepts that do not depend on Ratatui, Crossterm, filesystem access, or Iroh runtime objects.
 - `src/storage/` owns credential storage, the public account pin, contacts and relay configuration.
-- `src/network/` owns the Iroh identity boundary and online chat transport.
+- `src/network/` owns the Iroh identity boundary, online chat transport, Nostr relay exchanges and HTTPS name resolution.
 - `src/protocol/` owns the standalone v1 CBOR document contract. See [`src/protocol/README.md`](../src/protocol/README.md).
 - `src/tui/` owns Ratatui rendering, input mapping, local presentation state, and UI effects.
 
@@ -35,7 +36,9 @@ A clean device atomically pins an owner-specific request before releasing signed
 
 Contacts are local and one-way. Adding a contact validates and stores an `EndpointId`; it does not prove that the peer is online, reachable, or willing to communicate. The chat transport authorises incoming traffic by comparing the authenticated Iroh peer identity with this local contact allowlist.
 
-The application accesses the Nostr signing key only during account bootstrap and offline signing. The TUI receives public identifiers. A private invitation contains a signed Nostr event and Iroh device consent. Inspection verifies the evidence offline. Acceptance also requires an independently confirmed account npub and an open seven-day import window. Both parties must approve each other for two-way chat.
+The application accesses the Nostr signing key during owner bootstrap and local signing, including explicit publication. The TUI receives public identifiers. A private invitation contains a signed Nostr event and Iroh device consent. Inspection verifies the evidence offline. Acceptance also requires an independently confirmed account npub and an open seven-day import window. Both parties must approve each other for two-way chat.
+
+Only `discover` commands contact Nostr relays for account discovery. The primary signs the same roster used for private invitations and stores it under the profile lock before sending. A relay acknowledgement cannot establish global propagation. NIP-05 additionally requires an exact HTTPS mapping and matching signed kind 0 metadata. Lookup needs no local identity and cannot grant permission. Adding fetches fresh evidence before acquiring the profile lock and uses the same approval path as an offline import, including a final expiry check and local revision history. Neither a domain nor a relay can bypass device consent or the independently confirmed account key.
 
 `FriendRepository` combines v1 device-only contacts with active approvals from `friends.json`. This public document stores up to 256 signed records and 256 active verified endpoints within 1 MiB. Version 2 preserves a local selection of endpoints per signed record. Version 1 upgrades on the next change. Startup verifies every signature again, including removed records. Import expiry does not end an existing approval. The same endpoint cannot receive overlapping permissions. Each approved device has its own row, draft and chat session. The sidebar groups identities visually by account prefix and details show the full verified account. Only the selected device receives a message.
 

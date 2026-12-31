@@ -1,0 +1,262 @@
+use super::*;
+use crate::{
+    invitation::{IDENTIFIER, KIND},
+    network::identity::{peer_id_from_secret, restore_secret},
+    storage::{ContactRepository, StorageProfile, friends::FriendRepository},
+};
+use futures_util::{SinkExt, StreamExt};
+use nostr::event::Event;
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+async fn mapping(account: AccountId) -> Mapping {
+    let name = Identifier::parse("amy@example.test").unwrap();
+    let account = name.resolve_fixture(account).await.unwrap();
+    Mapping { name, account }
+}
+
+struct LocalRelay {
+    listener: TcpListener,
+    account: AccountId,
+}
+
+impl LocalRelay {
+    async fn start(account: AccountId) -> (Self, Relay) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay = Relay::parse(&format!("ws://{}", listener.local_addr().unwrap())).unwrap();
+        (Self { listener, account }, relay)
+    }
+
+    async fn request(
+        &self,
+    ) -> (
+        tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+        Value,
+    ) {
+        let (connection, _) = self.listener.accept().await.unwrap();
+        let mut ws = accept_async(connection).await.unwrap();
+        let message = ws.next().await.unwrap().unwrap();
+        (
+            ws,
+            serde_json::from_str(message.to_text().unwrap()).unwrap(),
+        )
+    }
+
+    async fn read(&self, kind: Kind, event: Option<&Event>) {
+        let (mut ws, message) = self.request().await;
+        assert_eq!(message[0], "REQ");
+        assert_eq!(message[2]["authors"], json!([self.account.hex()]));
+        assert_eq!(message[2]["kinds"], json!([kind]));
+        if kind == KIND {
+            assert_eq!(message[2]["#d"], json!([IDENTIFIER]));
+        }
+        let id = &message[1];
+        if let Some(event) = event {
+            ws.send(Message::text(json!(["EVENT", id, event]).to_string()))
+                .await
+                .unwrap();
+        }
+        ws.send(Message::text(json!(["EOSE", id]).to_string()))
+            .await
+            .unwrap();
+    }
+
+    async fn write(&self, kind: Kind, accept: bool) -> Event {
+        let (mut ws, message) = self.request().await;
+        assert_eq!(message[0], "EVENT");
+        let event: Event = serde_json::from_value(message[1].clone()).unwrap();
+        event.verify().unwrap();
+        assert_eq!(event.kind, kind);
+        assert_eq!(event.pubkey.to_hex(), self.account.hex());
+        ws.send(Message::text(
+            json!(["OK", event.id, accept, ""]).to_string(),
+        ))
+        .await
+        .unwrap();
+        event
+    }
+}
+
+#[tokio::test]
+async fn domain_publication_lookup_and_explicit_grant_survive_restart() {
+    let owner = tempfile::tempdir().unwrap();
+    let friend = tempfile::tempdir().unwrap();
+    let bootstrap =
+        |path| crate::application::bootstrap_identity(StorageProfile::DevFile, path).unwrap();
+    let identity = bootstrap(owner.path());
+    let account = identity.account_id;
+    let (server, relay) = LocalRelay::start(account).await;
+    let requests = async {
+        server.read(Kind::Metadata, None).await;
+        let profile = server.write(Kind::Metadata, true).await;
+        assert_eq!(
+            profile.content,
+            json!({"nip05":"amy@example.test"}).to_string()
+        );
+        server.write(KIND, true).await;
+        // A second publication must leave matching metadata intact.
+        server.read(Kind::Metadata, Some(&profile)).await;
+        let roster = server.write(KIND, true).await;
+        server.read(Kind::Metadata, Some(&profile)).await;
+        server.read(KIND, Some(&roster)).await;
+        server.read(KIND, Some(&roster)).await;
+    };
+    let client = async {
+        for attempt in 0..2 {
+            let receipt = publish(
+                &relay,
+                owner.path(),
+                &identity,
+                Some(mapping(account).await),
+            )
+            .await
+            .unwrap();
+            if attempt == 0 {
+                let error = receipt.report(&mut [][..]).unwrap_err().to_string();
+                assert!(error.contains("Relay acknowledged name profile"));
+                assert!(error.contains("Relay acknowledged roster"));
+            } else {
+                let mut output = Vec::new();
+                receipt.report(&mut output).unwrap();
+                assert!(output.starts_with(b"Relay acknowledged roster"));
+            }
+        }
+        let verified = Target::Name(mapping(account).await)
+            .lookup(&relay, Some(account))
+            .await
+            .unwrap();
+        assert_eq!(
+            verified.json(),
+            Target::resolve(&account.npub())
+                .await
+                .unwrap()
+                .lookup(&relay, None)
+                .await
+                .unwrap()
+                .json()
+        );
+        assert!(!friend.path().join("friends.json").exists());
+        let repository = || {
+            let local = bootstrap(friend.path());
+            let peer = peer_id_from_secret(&restore_secret(local.device.as_ref()).unwrap());
+            FriendRepository::new(friend.path(), local.account_id, peer)
+        };
+        let approved = verified.confirm(account, Timestamp::now()).unwrap();
+        repository().accept(approved, |_, _| Ok(())).unwrap();
+        let stored = repository().load().unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].account_id(), Some(account));
+        assert_eq!(
+            stored[0].peer_id(),
+            &peer_id_from_secret(&restore_secret(identity.device.as_ref()).unwrap())
+        );
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(requests, client);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn mismatched_key_prevents_any_relay_connection() {
+    let account = AccountId::from_public_key(nostr::key::Keys::generate().public_key()).unwrap();
+    let other = AccountId::from_public_key(nostr::key::Keys::generate().public_key()).unwrap();
+    let (server, relay) = LocalRelay::start(account).await;
+    for target in [
+        Target::resolve(&other.npub()).await.unwrap(),
+        Target::Name(mapping(other).await),
+    ] {
+        tokio::select! {
+            connection = server.listener.accept() => panic!("unexpected relay connection: {connection:?}"),
+            result = target.lookup(&relay, Some(account)) => assert!(result.unwrap_err().to_string().contains("expected npub")),
+        }
+    }
+}
+
+#[tokio::test]
+async fn relay_replay_cannot_reverse_an_imported_withdrawal() {
+    let owner = nostr::key::Keys::generate();
+    let account = AccountId::from_public_key(owner.public_key()).unwrap();
+    let friend = tempfile::tempdir().unwrap();
+    let local =
+        crate::application::bootstrap_identity(StorageProfile::DevFile, friend.path()).unwrap();
+    let repository = FriendRepository::new(
+        friend.path(),
+        local.account_id,
+        peer_id_from_secret(&restore_secret(local.device.as_ref()).unwrap()),
+    );
+    let primary = iroh::SecretKey::generate();
+    let secondary = iroh::SecretKey::generate();
+    let now = Timestamp::now();
+    let initial =
+        crate::invitation::test_roster(&owner, &[&primary, &secondary], &[], now.as_secs() - 1)
+            .into_verified(now)
+            .unwrap();
+    let withdrawn = crate::invitation::test_roster(
+        &owner,
+        &[&primary],
+        &[peer_id_from_secret(&secondary)],
+        now.as_secs(),
+    )
+    .into_verified(now)
+    .unwrap();
+    let (server, relay) = LocalRelay::start(account).await;
+    for (event, success, count) in [
+        (&initial, true, 2),
+        (&withdrawn, true, 1),
+        (&initial, false, 1),
+    ] {
+        let (_, found) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(
+                server.read(KIND, Some(event.event())),
+                relay.roster(account)
+            )
+        })
+        .await
+        .unwrap();
+        let evidence = found.unwrap();
+        assert!(
+            evidence
+                .clone()
+                .confirm(local.account_id, Timestamp::now())
+                .is_err()
+        );
+        let confirmed = evidence.confirm(account, Timestamp::now()).unwrap();
+        assert_eq!(repository.accept(confirmed, |_, _| Ok(())).is_ok(), success);
+        assert_eq!(repository.load().unwrap().len(), count);
+    }
+}
+
+#[tokio::test]
+async fn named_publication_distinguishes_mapping_mismatch_and_partial_failure() {
+    let owner = tempfile::tempdir().unwrap();
+    let identity =
+        crate::application::bootstrap_identity(StorageProfile::DevFile, owner.path()).unwrap();
+    let account = identity.account_id;
+    let (server, relay) = LocalRelay::start(account).await;
+    let other = AccountId::from_public_key(nostr::key::Keys::generate().public_key()).unwrap();
+    let error = publish(&relay, owner.path(), &identity, Some(mapping(other).await))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("domain mapping"));
+    assert!(!owner.path().join("roster.json").exists());
+    let requests = async {
+        server.read(Kind::Metadata, None).await;
+        server.write(Kind::Metadata, true).await;
+        server.write(KIND, false).await;
+    };
+    let name = mapping(account).await;
+    let (_, result) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(
+            requests,
+            publish(&relay, owner.path(), &identity, Some(name))
+        )
+    })
+    .await
+    .unwrap();
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("Relay acknowledged name profile"));
+    assert!(error.contains("roster publication unconfirmed"));
+}

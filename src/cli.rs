@@ -32,6 +32,9 @@ pub enum Command {
     /// Authorise and withdraw devices without sharing account secrets.
     #[command(subcommand)]
     Devices(DeviceCommand),
+    /// Publish or find signed rosters on one explicitly selected Nostr relay.
+    #[command(subcommand)]
+    Discover(DiscoverCommand),
     /// Manage the local one-way contact list.
     Contacts,
     /// Inspect and manage relay configuration.
@@ -65,4 +68,31 @@ pub enum DeviceCommand {
     List,
     /// Withdraw a secondary endpoint and print the updated roster for distribution.
     Revoke { peer: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DiscoverCommand {
+    /// Publicly expose the account and all active and withdrawn device IDs.
+    Publish {
+        /// WSS relay URL. Plain WS is restricted to loopback IPs.
+        #[arg(long)]
+        relay: String,
+        /// Verify a hosted name and publish minimal metadata if the relay has no profile.
+        #[arg(long)]
+        nip05: Option<String>,
+    },
+    /// Verify a public npub or user@domain without granting access.
+    Lookup {
+        identifier: String,
+        #[arg(long)]
+        relay: String,
+    },
+    /// Approve the whole verified roster, including previously removed active devices.
+    Add {
+        identifier: String,
+        /// Full npub confirmed independently with the owner.
+        expected_npub: String,
+        #[arg(long)]
+        relay: String,
+    },
 }

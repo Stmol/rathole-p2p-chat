@@ -13,12 +13,15 @@ clap = { version = "4.5", features = ["derive"] }
 crossterm = "0.29.0"
 data-encoding = "2.12"
 directories = "6"
+futures-util = { version = "0.3", features = ["sink"] }
 hkdf = "0.13"
 iroh = "1.7.0"
 iroh-mdns-address-lookup = "0.6.1"
 keyring = "4.1.5"
 rand = "0.10"
 ratatui = "0.30.2"
+reqwest = { version = "0.13.6", default-features = false, features = ["rustls-no-provider"] }
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_bytes = "0.11"
 serde_cbor = "0.11"
@@ -29,15 +32,20 @@ sha2 = "0.11"
 tempfile = "3"
 time = { version = "0.3", features = ["formatting"] }
 thiserror = "2"
-tokio = { version = "1", features = ["io-util", "macros", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 toml = "0.9"
 tracing = "0.1"
 # The JSON format is selected so the Iroh trace beside the application JSONL can
 # be filtered and joined with jq; the text format would need a hand-written parser.
 tracing-subscriber = { version = "0.3", features = ["json"] }
 url = "2.5"
+webpki-roots = "1"
 zeroize = "1"
 
 [dev-dependencies]
 assert_cmd = "2"
 predicates = "3"
+rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "ring"] }
+tokio = { version = "1", features = ["test-util"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring"] }

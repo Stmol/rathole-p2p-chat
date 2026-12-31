@@ -51,6 +51,11 @@ impl AccountId {
         Ok(account)
     }
 
+    /// NIP-01 authors and NIP-05 name mappings use the full lowercase key.
+    pub fn hex(self) -> String {
+        self.0.to_hex()
+    }
+
     pub fn npub(self) -> String {
         use nostr::nips::nip19::ToBech32;
         self.0
