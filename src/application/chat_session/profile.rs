@@ -17,8 +17,9 @@ use crate::{
     },
     domain::{
         account_profile::{
-            MetadataStatus, ProfileIntent, ProfileRole, ProfileUpdate, ProfileView, PublishId,
-            REFRESH_PAUSE, RefreshId, Renewal, RequestId, SETTINGS_PAUSE, ShareId, Status,
+            Kind, MetadataStatus, ProfileIntent, ProfileRole, ProfileUpdate, ProfileView,
+            PublishId, REFRESH_PAUSE, RefreshId, Renewal, RequestId, SETTINGS_PAUSE, ShareId,
+            Status,
         },
         nostr::{NostrPolicy, Relay, RelayHint},
     },
@@ -63,6 +64,7 @@ impl ContactBook {
             publication: self.status_at(Timestamp::now())?,
             metadata: self.metadata_status()?,
             publication_pause: None,
+            failed_stops: self.failed_stops.clone(),
             refresh_relays: snapshot.profiles.refresh_relays().iter().cloned().collect(),
             refresh_pause: None,
         })
@@ -196,7 +198,7 @@ impl ProfileSession {
         let boundary = status.and_then(|status| match status.renewal {
             Renewal::Current => Some(status.expires_at - RENEWAL_WINDOW),
             Renewal::Due => Some(status.expires_at),
-            Renewal::Expired => None,
+            Renewal::ClockBehind | Renewal::Expired => None,
         });
         let pending = status
             .into_iter()
@@ -498,6 +500,11 @@ impl<R: ContactRepository> SessionRuntime<R> {
                 }
                 ReviewPublication(id, choice, sources) => {
                     primary()?;
+                    if (choice.devices.is_some() && view.failed_stops.contains(&Kind::Roster))
+                        || (choice.name.is_some() && view.failed_stops.contains(&Kind::Metadata))
+                    {
+                        return Err("Retry Stop before approving this publication.");
+                    }
                     if sources != choice.sources(&view.sources) {
                         return Err(SETTINGS_CHANGED);
                     }

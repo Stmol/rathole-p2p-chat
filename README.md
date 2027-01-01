@@ -353,6 +353,11 @@ Expiry leaves existing chat permissions intact. Confirm a stop with `y`
 to cancel pending work for that item. Remote copies and independent search
 permissions can remain.
 
+If Profile reports **Stop not saved**, the affected sends are paused for
+this session. Retry Stop before restarting. The previous approval can
+still resume on restart. If the device list is ahead of the system clock,
+chat and Stop remain available. Correct the clock before publishing again.
+
 ```sh
 rathole discover publish --relay "$relay"
 ```

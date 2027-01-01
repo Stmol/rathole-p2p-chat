@@ -260,6 +260,8 @@ fn abrupt_exit_restarts_from_every_public_phase() {
     }
     for phase in [
         "backup",
+        "candidate-open",
+        "candidate-schema",
         "import",
         "verified",
         "installed",
@@ -275,6 +277,11 @@ fn abrupt_exit_restarts_from_every_public_phase() {
         fs::write(path.join("config.toml"), "unchanged").unwrap();
         let mut process = child(path, phase);
         assert_eq!(process.wait().unwrap().code(), Some(73));
+        if matches!(phase, "candidate-open" | "candidate-schema") {
+            assert!(!path.join(STAGING).exists());
+            assert!(!path.join(DATABASE).exists());
+            assert_eq!(sources(path).unwrap(), original);
+        }
         for _ in 0..2 {
             let local = launch(path).unwrap();
             assert_eq!(local.account_id, id);
@@ -347,7 +354,13 @@ fn adopted_state_never_reimports_legacy_permissions_or_recreates_missing_credent
         assert_eq!(launch(path).unwrap().account_id, local.account_id);
         let target = path.join(name);
         fs::remove_file(&target).unwrap();
-        assert!(launch(path).is_err());
+        let error = launch(path).err().expect("missing profile component");
+        let issue = error.downcast_ref::<Recovery>();
+        match name {
+            DATABASE => assert!(matches!(issue, Some(Recovery::MissingDatabase))),
+            "device.key" => assert!(matches!(issue, Some(Recovery::Credentials))),
+            _ => assert!(matches!(issue, Some(Recovery::Incomplete))),
+        }
         assert!(!target.exists());
         fs::write(&target, "corrupt").unwrap();
         assert!(launch(path).is_err());

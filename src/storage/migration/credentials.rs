@@ -135,6 +135,11 @@ impl Credentials {
         &self,
         local: &LocalIdentity,
     ) -> Result<(Secret, Option<Keys>)> {
+        self.verified_keys(local)
+            .context(crate::storage::Recovery::Credentials)
+    }
+
+    fn verified_keys(&self, local: &LocalIdentity) -> Result<(Secret, Option<Keys>)> {
         let device = self
             .device
             .load()?

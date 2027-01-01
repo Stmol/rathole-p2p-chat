@@ -89,7 +89,7 @@ pub(in crate::storage) fn projection(path: &Path) -> Result<Projection> {
         schema::V3_VERSION => initial_projection(snapshot::read_v3(&tx)?)?,
         schema::V4_VERSION => initial_projection(snapshot::read_v4(&tx)?)?,
         schema::VERSION => initial_projection(snapshot::read(&tx)?)?,
-        version => anyhow::bail!("unsupported SQLite schema version {version}"),
+        version => anyhow::bail!(crate::storage::Recovery::Schema(version)),
     };
     tx.commit()?;
     Ok(decisions)

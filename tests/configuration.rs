@@ -149,6 +149,14 @@ fn interactive_paths_stay_private_even_when_diagnostic_setup_fails() {
     assert!(!report.contains(&endpoint[..8]));
     let diagnostic = fs::read_to_string(&log).unwrap();
     assert!(diagnostic.contains(&endpoint) && diagnostic.contains("local_peer_id"));
+    launch
+        .env("RATHOLE_LOG_FILE", private.join("encoding.jsonl"))
+        .env(
+            "RATHOLE_TRACE_FILTER",
+            OsStr::from_bytes(b"private-filter-\xff"),
+        );
+    let report = failure(&mut launch);
+    assert!(report.contains("RATHOLE_TRACE_FILTER") && !report.contains("private-filter"));
 }
 
 #[test]

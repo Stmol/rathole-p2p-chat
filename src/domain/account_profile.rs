@@ -28,6 +28,7 @@ pub enum Coverage {
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Renewal {
+    ClockBehind,
     Current,
     Due,
     Expired,
@@ -87,6 +88,7 @@ pub(crate) struct ProfileView {
     pub publication: Option<Status>,
     pub metadata: Option<MetadataStatus>,
     pub publication_pause: Option<&'static str>,
+    pub failed_stops: std::collections::BTreeSet<Kind>,
     pub refresh_relays: Vec<Relay>,
     pub refresh_pause: Option<&'static str>,
 }

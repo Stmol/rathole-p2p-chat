@@ -2,6 +2,7 @@
 //! array records absence too, so a retry cannot add or omit a source.
 
 use super::{BACKUP, MARKER, ROSTER};
+use crate::storage::Recovery;
 use crate::{
     invitation::MAX_EVENT_BYTES,
     storage::{create_private_directory, friends, sync_public_parent, write_public},
@@ -22,7 +23,8 @@ fn metadata(path: &Path) -> Result<Option<Metadata>> {
                 use std::os::unix::fs::MetadataExt;
                 ensure!(
                     metadata.uid() == rustix::process::geteuid().as_raw(),
-                    "unexpected owner at {path:?}"
+                    anyhow::Error::new(Recovery::Permissions)
+                        .context(format!("unexpected owner at {path:?}"))
                 );
             }
             Ok(Some(metadata))
@@ -36,23 +38,85 @@ pub(in crate::storage) fn regular(path: &Path, private: bool) -> Result<bool> {
     let Some(metadata) = metadata(path)? else {
         return Ok(false);
     };
-    ensure!(metadata.is_file(), "expected regular file at {path:?}");
+    check_file(path, &metadata, private)?;
+    Ok(true)
+}
+
+fn check_file(path: &Path, metadata: &Metadata, private: bool) -> Result<()> {
+    ensure!(
+        metadata.is_file(),
+        anyhow::Error::new(Recovery::Permissions)
+            .context(format!("expected regular file at {path:?}"))
+    );
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         ensure!(
             metadata.nlink() == 1,
-            "refusing hard-linked file at {path:?}"
+            anyhow::Error::new(Recovery::Permissions)
+                .context(format!("refusing hard-linked file at {path:?}"))
         );
         let prohibited = if private { 0o077 } else { 0o022 };
         ensure!(
             metadata.mode() & prohibited == 0,
-            "unsafe file permissions at {path:?}"
+            anyhow::Error::new(Recovery::Permissions)
+                .context(format!("unsafe file permissions at {path:?}"))
         );
     }
     #[cfg(not(unix))]
     let _ = private;
+    Ok(())
+}
+
+pub(in crate::storage) fn settings_directory(path: &Path) -> Result<bool> {
+    let Some(info) = metadata(path)? else {
+        return Ok(false);
+    };
+    ensure!(
+        info.is_dir(),
+        anyhow::Error::new(Recovery::Permissions)
+            .context(format!("expected a settings directory at {path:?}"))
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        ensure!(info.mode() & 0o022 == 0, Recovery::Permissions);
+    }
     Ok(true)
+}
+
+pub(in crate::storage) fn settings_file(path: &Path) -> Result<Option<File>> {
+    if !settings_directory(path.parent().expect("settings have a parent"))? {
+        return Ok(None);
+    }
+    let Some(expected) = metadata(path)? else {
+        return Ok(None);
+    };
+    check_file(path, &expected, false)?;
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use rustix::fs::OFlags;
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits().cast_signed());
+    }
+    let file = options
+        .open(path)
+        .with_context(|| format!("could not read {path:?}"))?;
+    let opened = file.metadata()?;
+    check_file(path, &opened, false)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        ensure!(
+            opened.uid() == expected.uid()
+                && opened.dev() == expected.dev()
+                && opened.ino() == expected.ino(),
+            Recovery::Permissions
+        );
+    }
+    Ok(Some(file))
 }
 
 pub(in crate::storage) fn private_directory(path: &Path, restrict_legacy: bool) -> Result<()> {
@@ -66,7 +130,8 @@ pub(in crate::storage) fn private_directory(path: &Path, restrict_legacy: bool) 
         if mode != 0o700 {
             ensure!(
                 restrict_legacy && mode & 0o7022 == 0 && mode & 0o700 == 0o700,
-                "unsafe directory permissions {mode:o} at {path:?}"
+                anyhow::Error::new(Recovery::Permissions)
+                    .context(format!("unsafe directory permissions {mode:o} at {path:?}"))
             );
             restrict_directory(path, &metadata)?;
         }

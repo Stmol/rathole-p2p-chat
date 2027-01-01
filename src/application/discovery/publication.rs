@@ -139,6 +139,8 @@ impl ContactBook {
 
     pub(crate) fn stop_publication(&mut self, kind: Kind) -> Result<()> {
         self.cancel_kind(kind);
+        // Only a verified snapshot without this job releases the session hold.
+        self.failed_stops.insert(kind);
         self.offline(|db, expected| db.revoke_publication(expected, kind))
     }
 
@@ -164,18 +166,17 @@ impl ContactBook {
             unreachable!("publication requires a verified owner proof");
         };
         let event = VerifiedInvitation::parse(proof)?;
-        ensure!(
-            event.revision() <= now.as_secs(),
-            "clock precedes published roster"
-        );
         let renewal = match event.expires_at().saturating_sub(now.as_secs()) {
+            _ if event.revision() > now.as_secs() => Renewal::ClockBehind,
             0 => Renewal::Expired,
             1..=RENEWAL_WINDOW => Renewal::Due,
             _ => Renewal::Current,
         };
         let (coverage, targets) =
             relay_status(job, Timestamp::from_secs(event.revision()), |time| {
-                time.as_secs() < event.expires_at() && renewal != Renewal::Expired
+                time.as_secs() < event.expires_at()
+                    && matches!(renewal, Renewal::Current | Renewal::Due)
+                    && !self.failed_stops.contains(&Kind::Roster)
             });
         Ok(Some(Status {
             event_id: event.event_id(),
@@ -195,7 +196,9 @@ impl ContactBook {
         if let Some(name) = profile.display_name() {
             crate::domain::profile::public_name(name.to_owned())?;
         }
-        let (coverage, targets) = relay_status(job, profile.created_at(), |_| true);
+        let (coverage, targets) = relay_status(job, profile.created_at(), |_| {
+            !self.failed_stops.contains(&Kind::Metadata)
+        });
         Ok(Some(MetadataStatus {
             event_id: profile.id().to_hex(),
             display_name: profile.display_name().map(str::to_owned),
@@ -228,25 +231,31 @@ impl ContactBook {
             .into_iter()
             .flat_map(|status| status.targets)
             .map(|row| (Kind::Metadata, row));
-        let mut work = Vec::new();
-        for (kind, row) in roster.chain(metadata) {
-            if row.due.is_some_and(|time| time <= now) {
-                self.offline(|db, expected| db.reserve(expected, kind, &row.relay, now))?;
-                let reservation = self
-                    .current()?
-                    .discovery
-                    .publication(kind)
-                    .expect("committed publication reservation")
-                    .reservation(&row.relay)?;
-                let (sender, cancel) = watch::channel(());
-                self.submissions.insert((kind, row.relay), sender);
-                work.push(Submission {
-                    reservation,
-                    lock: self.lock.clone(),
-                    profile: self.profile,
-                    cancel,
-                });
-            }
+        let due: Vec<_> = roster
+            .chain(metadata)
+            .filter(|(_, row)| row.due.is_some_and(|time| time <= now))
+            .map(|(kind, row)| (kind, row.relay))
+            .collect();
+        if due.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.offline(|db, expected| db.reserve_round(expected, &due, now))?;
+        let mut work = Vec::with_capacity(due.len());
+        for (kind, relay) in due {
+            let reservation = self
+                .current()?
+                .discovery
+                .publication(kind)
+                .expect("committed publication reservation")
+                .reservation(&relay)?;
+            let (sender, cancel) = watch::channel(());
+            self.submissions.insert((kind, relay), sender);
+            work.push(Submission {
+                reservation,
+                lock: self.lock.clone(),
+                profile: self.profile,
+                cancel,
+            });
         }
         Ok(work)
     }

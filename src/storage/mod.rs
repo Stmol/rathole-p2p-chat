@@ -29,6 +29,29 @@ pub use keyring::{DeviceKeyStore, KeyringDeviceKeyStore};
 /// Environment variable selecting the device-key storage profile.
 pub const STORAGE_PROFILE_ENV: &str = "RATHOLE_STORAGE_PROFILE";
 
+/// Safe to display without the underlying path, key material or SQLite text.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum Recovery {
+    #[error("Missing adopted rathole.db. Restore the verified current database while stopped.")]
+    MissingDatabase,
+    #[error(
+        "Incomplete profile migration. Keep staging files and journals in place. Check migration progress while stopped."
+    )]
+    Incomplete,
+    #[error(
+        "Could not verify migration sources or backup. Check the original documents and backup before restarting."
+    )]
+    Sources,
+    #[error("Check the original device and account credentials for this profile before retrying.")]
+    Credentials,
+    #[error(
+        "Unsafe file type, ownership or permissions. Check the profile and settings paths while stopped."
+    )]
+    Permissions,
+    #[error("Unsupported SQLite schema version {0}. Use a compatible client.")]
+    Schema(i64),
+}
+
 /// Technical commands retain the affected path. Interactive recovery uses
 /// the failing field or document alone, even for custom profile directories.
 #[derive(Debug, thiserror::Error)]

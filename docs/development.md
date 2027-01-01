@@ -134,7 +134,12 @@ use mode `0600`.
    `friends.json` v1 or v2, `roster.json` and the old `account.npub` under
    `legacy-backup/`. A fresh profile has no legacy backup. Keep these
    files private because they reveal who can contact whom.
-2. The client reopens `rathole.db.staging`, checks identity and permissions
+2. The client builds the database in a private `.rathole-import-*`
+   directory inside the profile. Only a committed and closed database moves
+   to `rathole.db.staging`. A crash can leave a private scratch directory
+   containing public profile data. Restart ignores it and checks the original
+   migration evidence. Never promote or share those files.
+   The client reopens `rathole.db.staging`, checks identity and permissions
    against the originals and verifies the installed `rathole.db` again.
    Replacing `account.npub` with the exact text `sqlite-v1` switches
    authority to SQLite. Use `rathole account` to read the npub.
@@ -210,6 +215,9 @@ Never share one settings file across independent locks.
 Use a real settings directory and regular files for the configuration,
 legacy settings and marker. Symbolic links are rejected at these paths,
 as are hard-linked files on Unix.
+On Unix the settings directory and files must belong to the current user
+and deny writes to group and others. Inspection rejects unsafe settings
+without changing permissions. Check ownership and access while stopped.
 
 On first chat startup, the profile owner imports a complete legacy
 `relays.toml` v2 if present, otherwise seeds the shipped set. A present
@@ -532,6 +540,12 @@ none. On a write error the book reopens and verifies the result. A crash
 can consume an attempt without recording a confirmation.
 
 The TUI resumes eligible work at startup even when Profile stays closed.
+It reserves all due targets of both kinds in one transaction before sending.
+A rollback consumes no attempts. An interrupted committed round may consume
+an attempt for each reserved target. If Stop fails and the previous approval
+is intact, that kind stays paused in this session. Retry Stop before restart.
+If the saved roster revision is ahead of the clock, chat and Stop remain
+available. Correct the clock and restart to refresh publication status.
 With explicit retry consent, the session can retry an interrupted or
 transiently failed submission after five seconds, then once more after
 30 seconds. A refusal or invalid reply stops retries. Restart preserves

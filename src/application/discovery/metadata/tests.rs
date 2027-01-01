@@ -324,7 +324,11 @@ async fn withdrawn_destinations_cannot_authorise_replay_after_reopening() {
         .unwrap();
     let attempted = owner
         .repository
-        .reserve(&approved_state, PublicationKind::Metadata, &first, at)
+        .reserve_round(
+            &approved_state,
+            &[(PublicationKind::Metadata, first.clone())],
+            at,
+        )
         .unwrap();
     let policy = |publish_first| {
         NostrPolicy::new(

@@ -107,6 +107,15 @@ fn destinations(doc: &mut Document, targets: &PublicationTargets, normal: Style,
 }
 
 pub(super) fn summary(doc: &mut Document, view: &ProfileView, warning: Style, muted: Style) {
+    for kind in &view.failed_stops {
+        doc.push(
+            &format!(
+                "{} paused. Stop not saved. Retry Stop before restarting or sends may resume.",
+                label(*kind)
+            ),
+            warning,
+        );
+    }
     if view.metadata.is_none() && view.publication.is_none() {
         if view.publication_pause.is_none() {
             doc.push("Publication · Off", muted);
@@ -126,6 +135,7 @@ pub(super) fn summary(doc: &mut Document, view: &ProfileView, warning: Style, mu
     }
     if let Some(status) = &view.publication {
         let renewal = match status.renewal {
+            Renewal::ClockBehind => "Paused. Correct the system clock and restart.",
             Renewal::Current => "Current",
             Renewal::Due => "Renewal due",
             Renewal::Expired => "Expired",
@@ -138,7 +148,10 @@ pub(super) fn summary(doc: &mut Document, view: &ProfileView, warning: Style, mu
             ),
             warning,
         );
-        if status.renewal != Renewal::Current && view.publication_pause.is_none() {
+        if matches!(status.renewal, Renewal::Due | Renewal::Expired)
+            && view.publication_pause.is_none()
+            && !view.failed_stops.contains(&Kind::Roster)
+        {
             doc.push(&format!("Renew via {PUBLISH_PROFILE}."), muted);
         }
     } else {

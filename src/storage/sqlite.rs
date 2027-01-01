@@ -252,12 +252,16 @@ impl Repository {
     pub(super) fn import(path: &Path, source: &Projection) -> Result<Self> {
         let connection = schema::connect(path, schema::Access::Create)
             .with_context(|| format!("could not create SQLite database {path:?}"))?;
+        #[cfg(test)]
+        super::migration::checkpoint("candidate-open")?;
         let mut repository = Self {
             connection: Some(connection),
         };
         repository
             .transaction(Access::Write, |db| {
                 schema::install(db, &source.local)?;
+                #[cfg(test)]
+                super::migration::checkpoint("candidate-schema")?;
                 snapshot::populate(db, source)
             })
             .with_context(|| format!("could not initialize SQLite database {path:?}"))?;

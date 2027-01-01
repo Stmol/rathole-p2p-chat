@@ -684,6 +684,81 @@ async fn linked_profile_cannot_review_or_publish() {
 }
 
 #[tokio::test]
+async fn failed_stop_holds_only_that_kind_until_verified_withdrawal() {
+    use crate::domain::account_profile::PublicationTargets;
+    use nostr::event::{EventBuilder, FinalizeEvent};
+    for stopped in [Kind::Roster, Kind::Metadata] {
+        let home = tempfile::tempdir().unwrap();
+        let mut book = open(&home);
+        let relay = Relay::saved("wss://relay.example/").unwrap();
+        approve(
+            &mut book,
+            std::slice::from_ref(&relay),
+            Retry::RetryTransient,
+        );
+        let (identity, _) = account::bootstrap(book.profile, &book.lock).unwrap();
+        let event = EventBuilder::new(nostr::event::Kind::Metadata, r#"{"display_name":"Bob"}"#)
+            .custom_created_at(start())
+            .finalize(identity.authority.signer().unwrap())
+            .unwrap();
+        let profile =
+            Metadata::parse(identity.account_id, &serde_json::to_string(&event).unwrap()).unwrap();
+        let targets = PublicationTargets {
+            relays: vec![relay],
+            retry: Retry::RetryTransient,
+        };
+        book.offline(|db, snapshot| {
+            db.approve_review(snapshot, None, Some((&profile, &targets)), start())
+        })
+        .unwrap();
+        let initial = book.reserve_at(start()).unwrap();
+        assert_eq!(initial.len(), 2);
+        drop(initial);
+        let blocker = rusqlite::Connection::open(home.path().join("rathole.db")).unwrap();
+        blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert!(book.stop_publication(stopped).is_err());
+        blocker.execute_batch("ROLLBACK").unwrap();
+        assert!(
+            book.current()
+                .unwrap()
+                .discovery
+                .publication(stopped)
+                .is_some()
+        );
+        let retry = book.reserve_at(at(105)).unwrap();
+        assert_eq!(retry.len(), 1);
+        assert_ne!(retry[0].reservation.kind(), stopped);
+        assert!(book.failed_stops.contains(&stopped));
+        book.stop_publication(stopped).unwrap();
+        assert!(book.failed_stops.is_empty());
+        assert!(
+            book.current()
+                .unwrap()
+                .discovery
+                .publication(stopped)
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn clock_rollback_keeps_roster_visible_and_stoppable_without_dispatch() {
+    let home = tempfile::tempdir().unwrap();
+    let mut book = open(&home);
+    approve(
+        &mut book,
+        &[Relay::saved("wss://relay.example/").unwrap()],
+        Retry::Once,
+    );
+    let status = book.status_at(at(99)).unwrap().unwrap();
+    assert_eq!(status.renewal, Renewal::ClockBehind);
+    assert!(status.targets[0].due.is_none());
+    assert!(book.reserve_at(at(99)).unwrap().is_empty());
+    book.stop_publication(Kind::Roster).unwrap();
+    assert!(book.status_at(start()).unwrap().is_none());
+}
+
+#[tokio::test]
 async fn metadata_retry_pins_bytes_across_local_edits_and_stops_on_newer_evidence() {
     use crate::domain::{account_profile::PublicationTargets, contact::Alias};
     use nostr::event::{EventBuilder, FinalizeEvent, Kind::Metadata as Profile};

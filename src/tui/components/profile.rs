@@ -474,6 +474,14 @@ mod tests {
             assert!(text.contains(expected), "{expected} missing from {text}");
         }
         assert!(!text.contains("private event reference"));
+        view.publication.as_mut().unwrap().renewal = Renewal::ClockBehind;
+        let (text, _) = draw(&view, &state, 90, 25);
+        assert!(text.contains("Correct the system clock") && text.contains("Stop publication"));
+        view.failed_stops
+            .insert(crate::domain::account_profile::Kind::Roster);
+        let (text, _) = draw(&view, &state, 90, 25);
+        assert!(text.contains("Stop not saved") && text.contains("Retry Stop"));
+        view.failed_stops.clear();
         let status = view.publication.as_mut().unwrap();
         status.renewal = Renewal::Expired;
         status.targets[1].due = None;

@@ -331,6 +331,7 @@ mod tests {
             publication: None,
             metadata: None,
             publication_pause: None,
+            failed_stops: Default::default(),
         }
     }
 

@@ -13,7 +13,7 @@ use std::{fs, path::Path};
 use tempfile::TempPath;
 
 use super::{
-    ProfileLock,
+    ProfileLock, Recovery,
     account::IdentityLock,
     friends,
     sqlite::{Projection, Repository, schema::SIDECARS, upgrade},
@@ -22,6 +22,7 @@ use super::{
 pub(super) use credentials::{Credentials, Session};
 use files::{Sources, backup, backup_exists, read, retire, sources};
 pub(super) use files::{private_directory, regular};
+pub(super) use files::{settings_directory, settings_file};
 
 pub(super) const MARKER: &str = "account.npub";
 const ROSTER: &str = "roster.json";
@@ -69,14 +70,18 @@ fn progress(directory: &Path) -> Result<Option<Phase>> {
     }
     ensure!(
         path.metadata()?.len() <= 2048,
-        "oversized migration progress at {path:?}"
+        anyhow::Error::new(Recovery::Incomplete)
+            .context(format!("oversized migration progress at {path:?}"))
     );
     let bytes = fs::read(&path)?;
     let progress: Progress = serde_json::from_slice(&bytes)
-        .map_err(|_| anyhow::anyhow!("invalid migration progress at {path:?}"))?;
+        .map_err(|_| anyhow::anyhow!("invalid migration progress at {path:?}"))
+        .context(Recovery::Incomplete)?;
     ensure!(
         progress.version == 1 && serde_json::to_vec(&progress)? == bytes,
-        "unsupported or noncanonical migration progress at {path:?}"
+        anyhow::Error::new(Recovery::Incomplete).context(format!(
+            "unsupported or noncanonical migration progress at {path:?}"
+        ))
     );
     Ok(Some(progress.phase))
 }
@@ -109,13 +114,16 @@ pub(super) fn complete(directory: &Path) -> Result<bool> {
     if !matches!(progress(directory)?, Some(Phase::Complete)) {
         return Ok(false);
     }
-    let marker = read(directory, MARKER)?.context("missing account.npub after SQLite adoption")?;
+    let marker = read(directory, MARKER)?
+        .context("missing account.npub after SQLite adoption")
+        .context(Recovery::Incomplete)?;
     ensure!(
         marker == ADOPTED,
-        "invalid account.npub after SQLite adoption"
+        anyhow::Error::new(Recovery::Incomplete)
+            .context("invalid account.npub after SQLite adoption")
     );
-    absent(directory, STAGING)?;
-    reject_sidecars(directory, STAGING)?;
+    absent(directory, STAGING).context(Recovery::Incomplete)?;
+    reject_sidecars(directory, STAGING).context(Recovery::Incomplete)?;
     sync_public_parent(&directory.join(PROGRESS))?;
     Ok(true)
 }
@@ -124,7 +132,8 @@ fn database_path(directory: &Path) -> Result<std::path::PathBuf> {
     let path = directory.join(DATABASE);
     ensure!(
         regular(&path, true)?,
-        "missing adopted database {path:?}; restore verified profile while stopped"
+        anyhow::Error::new(Recovery::MissingDatabase)
+            .context(format!("missing adopted database {path:?}"))
     );
     Ok(path)
 }
@@ -155,6 +164,30 @@ fn compare(path: &Path, expected: &Projection) -> Result<()> {
     Ok(())
 }
 
+/// Only a closed, committed database can occupy the resumable staging name.
+/// A crash in SQLite construction leaves a private directory with no authority.
+fn build_candidate(directory: &Path, staging: &Path, snapshot: &Projection) -> Result<()> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".rathole-import-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    let scratch = builder.tempdir_in(directory)?;
+    let path = scratch.path().join(DATABASE);
+    drop(Repository::import(&path, snapshot)?);
+    reject_sidecars(scratch.path(), DATABASE)?;
+    TempPath::try_from_path(&path)?
+        .persist_noclobber(staging)
+        .map_err(|error| error.error)
+        .context("could not stage committed profile")?;
+    sync_public_parent(staging)?;
+    scratch
+        .close()
+        .context("could not retire migration workspace")
+}
+
 pub(super) fn open(
     lock: &ProfileLock,
     guard: &IdentityLock,
@@ -164,24 +197,29 @@ pub(super) fn open(
     if complete(directory)? {
         return adopted(lock, guard, credentials);
     }
-    reject_sidecars(directory, STAGING)?;
-    reject_sidecars(directory, DATABASE)?;
+    reject_sidecars(directory, STAGING).context(Recovery::Incomplete)?;
+    reject_sidecars(directory, DATABASE).context(Recovery::Incomplete)?;
     let phase = progress(directory)?;
     if read(directory, MARKER)?.as_deref() == Some(ADOPTED) {
         let Some(Phase::Verified { evidence, database }) = phase else {
-            anyhow::bail!("missing or inconsistent migration progress after SQLite adoption")
+            return Err(anyhow::anyhow!(
+                "missing or inconsistent migration progress after SQLite adoption"
+            )
+            .context(Recovery::Incomplete));
         };
-        absent(directory, STAGING)?;
+        absent(directory, STAGING).context(Recovery::Incomplete)?;
         let path = directory.join(DATABASE);
         ensure!(
             regular(&path, true)? && files::digest(&path)? == database,
-            "installed database lost or changed before retirement"
+            anyhow::Error::new(Recovery::Incomplete)
+                .context("installed database lost or changed before retirement")
         );
         let local = upgrade::projection(&path)?.local;
         credentials.verify(&local)?;
         ensure!(
             local.peer().as_str() == evidence.peer && local.account().npub() == evidence.account,
-            "installed identity changed before retirement"
+            anyhow::Error::new(Recovery::Incomplete)
+                .context("installed identity changed before retirement")
         );
         finish(directory, &evidence.sources)?;
         return adopted(lock, guard, credentials);
@@ -191,28 +229,31 @@ pub(super) fn open(
     let staged = regular(&staging, true)?;
     let installed = regular(&database, true)?;
     let original = sources(directory)?;
+    if let Some(prior) = match &phase {
+        Some(Phase::Preparing { sources, .. }) => Some(sources),
+        Some(Phase::Staging(evidence) | Phase::Verified { evidence, .. }) => {
+            Some(&evidence.sources)
+        }
+        _ => None,
+    } {
+        ensure!(prior == &original, Recovery::Sources);
+    }
     match &phase {
         None => ensure!(
             !staged && !installed && !backup_exists(directory)?,
-            "unexpected migration artifacts without progress; restore verified profile"
+            anyhow::Error::new(Recovery::Incomplete).context(
+                "unexpected migration artifacts without progress; restore verified profile"
+            )
         ),
-        Some(Phase::Preparing { sources, .. }) => ensure!(
-            !staged && !installed && *sources == original,
-            "unexpected database or changed migration sources"
-        ),
-        Some(Phase::Staging(evidence)) => ensure!(
-            !installed && original == evidence.sources,
-            "unexpected installed database or changed migration sources"
-        ),
-        Some(Phase::Verified { evidence, .. }) => ensure!(
-            staged != installed && original == evidence.sources,
-            "missing or conflicting verified database or changed migration sources"
-        ),
+        Some(Phase::Preparing { .. }) => ensure!(!staged && !installed, Recovery::Incomplete),
+        Some(Phase::Staging(_)) => ensure!(!installed, Recovery::Incomplete),
+        Some(Phase::Verified { .. }) => ensure!(staged != installed, Recovery::Incomplete),
         Some(Phase::Complete) => anyhow::bail!("migration progress changed under lock"),
     }
     let plan = credentials
         .plan(directory)
-        .context("could not validate account.npub and local credentials")?;
+        .context("could not validate account.npub and local credentials")
+        .context(Recovery::Credentials)?;
     let snapshot = friends::legacy_snapshot(directory, plan.local)?;
     let created = plan.new_device.is_some();
     let evidence = Evidence {
@@ -228,7 +269,8 @@ pub(super) fn open(
                     && account
                         .as_ref()
                         .is_none_or(|id| plan.new_owner.is_none() && id == &evidence.account),
-                "credential lost or changed during profile initialization"
+                anyhow::Error::new(Recovery::Credentials)
+                    .context("credential lost or changed during profile initialization")
             );
         }
         Some(
@@ -238,7 +280,8 @@ pub(super) fn open(
             },
         ) => ensure!(
             !created && plan.new_owner.is_none() && *previous == evidence,
-            "credential lost or changed during migration"
+            anyhow::Error::new(Recovery::Credentials)
+                .context("credential lost or changed during migration")
         ),
         None => {}
         Some(Phase::Complete) => unreachable!("completed profile handled before import"),
@@ -275,10 +318,10 @@ pub(super) fn open(
     credentials.verify(&snapshot.local)?;
     ensure!(
         sources(directory)? == original,
-        "legacy sources changed during verification"
+        anyhow::Error::new(Recovery::Sources).context("legacy sources changed during verification")
     );
     let starting = matches!(phase, None | Some(Phase::Preparing { .. }));
-    backup(directory, &original, starting)?;
+    backup(directory, &original, starting).context(Recovery::Sources)?;
     if starting {
         checkpoint("backup")?;
         record(
@@ -292,16 +335,17 @@ pub(super) fn open(
     }
     let fingerprint = if !installed {
         if !staged {
-            drop(Repository::import(&staging, &snapshot)?);
+            build_candidate(directory, &staging, &snapshot).context(Recovery::Incomplete)?;
             checkpoint("import")?;
         }
-        compare(&staging, &snapshot)?;
+        compare(&staging, &snapshot).context(Recovery::Incomplete)?;
         credentials.verify(&snapshot.local)?;
         let fingerprint = files::digest(&staging)?;
         if let Some(Phase::Verified { database, .. }) = &phase {
             ensure!(
                 *database == fingerprint,
-                "staged database differs from verified candidate"
+                anyhow::Error::new(Recovery::Incomplete)
+                    .context("staged database differs from verified candidate")
             );
             sync_public_parent(&directory.join(PROGRESS))?;
         } else {
@@ -331,15 +375,16 @@ pub(super) fn open(
     sync_public_parent(&database)?;
     ensure!(
         files::digest(&database)? == fingerprint,
-        "installed database differs from verified candidate"
+        anyhow::Error::new(Recovery::Incomplete)
+            .context("installed database differs from verified candidate")
     );
-    compare(&database, &snapshot)?;
+    compare(&database, &snapshot).context(Recovery::Incomplete)?;
     credentials.verify(&snapshot.local)?;
     ensure!(
         sources(directory)? == original,
-        "legacy sources changed before cutover"
+        anyhow::Error::new(Recovery::Sources).context("legacy sources changed before cutover")
     );
-    backup(directory, &original, false)?;
+    backup(directory, &original, false).context(Recovery::Sources)?;
     write_public(&directory.join(MARKER), ADOPTED.as_bytes())?;
     checkpoint("marker")?;
     finish(directory, &original)?;

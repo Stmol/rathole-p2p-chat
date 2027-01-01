@@ -20,6 +20,12 @@ pub(super) fn cause(error: &anyhow::Error, fallback: &'static str) -> String {
             ProfileIssue::MissingSettings(_) => "missing config.toml after initialization. Restore verified settings while stopped".into(),
         };
     }
+    if let Some(issue) = error.downcast_ref::<crate::storage::Recovery>() {
+        if let Some(io) = error.downcast_ref::<std::io::Error>() {
+            return format!("{issue} ({})", io.kind());
+        }
+        return issue.to_string();
+    }
     if error.is::<super::contacts::UnexpectedPermissions>() {
         return super::contacts::UnexpectedPermissions.to_string();
     }
@@ -59,6 +65,26 @@ pub(super) fn failure(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn recovery_notices_do_not_expose_technical_context() {
+        use crate::storage::Recovery;
+        for issue in [
+            Recovery::MissingDatabase,
+            Recovery::Incomplete,
+            Recovery::Sources,
+            Recovery::Credentials,
+            Recovery::Permissions,
+            Recovery::Schema(99),
+        ] {
+            let expected = issue.to_string();
+            let error = anyhow::anyhow!("sensitive storage detail")
+                .context(issue)
+                .context("private path");
+            let public = failure("Open profile", "unknown")(error);
+            assert_eq!(format!("{public:?}"), format!("Open profile: {expected}"));
+        }
+    }
+
     #[test]
     fn public_errors_drop_the_entire_chain_including_debug_output() {
         let endpoint = iroh::SecretKey::generate().public().to_string();

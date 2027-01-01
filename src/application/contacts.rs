@@ -29,6 +29,7 @@ pub struct ContactBook {
     pub(super) profile: StorageProfile,
     pub(super) lock: Arc<ProfileLock>,
     pub(super) publications: tokio::sync::watch::Sender<()>,
+    pub(super) failed_stops: std::collections::BTreeSet<Kind>,
     pub(super) submissions: BTreeMap<(Kind, Relay), tokio::sync::watch::Sender<()>>,
     pub(super) lookup: tokio::sync::watch::Sender<()>,
     pub(super) unsafe_profiles: HashMap<AccountId, Timestamp>,
@@ -67,6 +68,7 @@ impl ContactBook {
             profile,
             lock,
             publications: tokio::sync::watch::Sender::new(()),
+            failed_stops: Default::default(),
             submissions: BTreeMap::new(),
             lookup: tokio::sync::watch::Sender::new(()),
             unsafe_profiles: HashMap::new(),
@@ -167,6 +169,8 @@ impl ContactBook {
     }
 
     fn install_snapshot(&mut self, prior: &Snapshot, next: Snapshot) {
+        self.failed_stops
+            .retain(|kind| next.discovery.publication(*kind).is_some());
         if prior.discovery.evidence.bindings != next.discovery.evidence.bindings {
             self.cancel_lookup();
         }

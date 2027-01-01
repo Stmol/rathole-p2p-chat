@@ -9,6 +9,18 @@ fn at(seconds: u64) -> Timestamp {
     Timestamp::from_secs(seconds)
 }
 
+impl Repository {
+    pub(in crate::storage::sqlite) fn reserve(
+        &mut self,
+        snapshot: &Snapshot,
+        kind: Kind,
+        relay: &Relay,
+        now: Timestamp,
+    ) -> anyhow::Result<Snapshot> {
+        self.reserve_round(snapshot, &[(kind, relay.clone())], now)
+    }
+}
+
 fn approved(path: &std::path::Path) -> (Repository, Snapshot, [Relay; 2]) {
     let _lock = crate::storage::ProfileLock::acquire(path.parent().unwrap()).unwrap();
     let owner = Keys::generate();
@@ -52,6 +64,33 @@ fn approved(path: &std::path::Path) -> (Repository, Snapshot, [Relay; 2]) {
 
 fn job(state: &Snapshot, kind: Kind) -> &Publication {
     state.discovery.publication(kind).unwrap()
+}
+
+#[test]
+fn a_round_commits_both_kinds_together_or_consumes_no_attempts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.db");
+    let (mut repo, state, [a, b]) = approved(&path);
+    let invalid = [
+        (Kind::Roster, a.clone()),
+        (
+            Kind::Metadata,
+            Relay::saved("wss://unapproved.example/").unwrap(),
+        ),
+    ];
+    assert!(repo.reserve_round(&state, &invalid, at(100)).is_err());
+    assert_eq!(repo.load().unwrap(), state);
+    let round = [
+        (Kind::Roster, a.clone()),
+        (Kind::Metadata, a),
+        (Kind::Roster, b.clone()),
+        (Kind::Metadata, b),
+    ];
+    let saved = repo.reserve_round(&state, &round, at(100)).unwrap();
+    for (kind, relay) in round {
+        assert!(job(&saved, kind).reservation(&relay).is_ok());
+    }
+    assert_eq!(Repository::open(&path).unwrap().load().unwrap(), saved);
 }
 
 #[test]

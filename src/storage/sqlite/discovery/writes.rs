@@ -190,39 +190,52 @@ impl Repository {
         })
     }
 
-    pub(crate) fn reserve(
+    /// Validate one snapshot pair for the entire round. No socket can start
+    /// until all reservations have committed together.
+    pub(crate) fn reserve_round(
         &mut self,
         expected: &Snapshot,
-        kind: Kind,
-        relay: &Relay,
+        due: &[(Kind, Relay)],
         now: Timestamp,
     ) -> Result<Snapshot> {
+        ensure!(
+            (1..=KINDS.len() * MAX_RELAYS).contains(&due.len()),
+            "invalid publication round size {}",
+            due.len()
+        );
         self.edit(|db, current| {
             ensure!(
                 current == expected,
                 "publication changed before reservation"
             );
-            let job = current
-                .discovery
-                .publication(kind)
-                .context("missing publication consent")?;
-            let target = job
-                .targets
-                .iter()
-                .find(|t| t.relay == *relay)
-                .context("unapproved relay")?;
-            ensure!(
-                target.due(job.retry).is_some_and(|due| due <= now),
-                "no eligible publication attempt"
-            );
-            Target {
-                attempt: target.attempt + 1,
-                started: Some(now),
-                outcome: Outcome::Interrupted,
-                failed: None,
-                ..target.clone()
+            for (index, (kind, relay)) in due.iter().enumerate() {
+                ensure!(
+                    !due[..index].contains(&due[index]),
+                    "duplicate reservation at index {index}"
+                );
+                let job = current
+                    .discovery
+                    .publication(*kind)
+                    .context("missing publication consent")?;
+                let target = job
+                    .targets
+                    .iter()
+                    .find(|t| t.relay == *relay)
+                    .context("unapproved relay")?;
+                ensure!(
+                    target.due(job.retry).is_some_and(|due| due <= now),
+                    "no eligible publication attempt"
+                );
+                Target {
+                    attempt: target.attempt + 1,
+                    started: Some(now),
+                    outcome: Outcome::Interrupted,
+                    failed: None,
+                    ..target.clone()
+                }
+                .save(db, job.scope)?;
             }
-            .save(db, job.scope)
+            Ok(())
         })
     }
 

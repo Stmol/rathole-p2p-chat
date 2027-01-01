@@ -198,7 +198,7 @@ fn verify_schema(
     let version = version(db)?;
     ensure!(
         version == expected,
-        "unsupported SQLite schema version {version}"
+        crate::storage::Recovery::Schema(version)
     );
     let mut statement =
         db.prepare("SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY name")?;

@@ -80,3 +80,15 @@ All identity, roster and contact operations SHALL read and commit public decisio
 - **WHEN** the client cannot determine whether a removal committed
 - **THEN** it reports the uncertainty and verifies the authoritative store before continuing
 - **AND** it stops affected access if the result cannot be established
+
+### Requirement: Isolated migration construction
+
+New imports SHALL construct SQLite outside the recognized staging path until committed. Recovery SHALL reject ambiguous prior artifacts and report safe recovery categories.
+
+#### Scenario: Process dies during construction
+- **WHEN** the process exits before the staging file is published
+- **THEN** restart can rebuild from verified unchanged sources without reading abandoned scratch data
+
+#### Scenario: Lost database
+- **WHEN** the adopted database is absent
+- **THEN** interactive startup identifies the missing database without exposing the profile path

@@ -265,3 +265,11 @@ The application SHALL use the default trace filter only when RATHOLE_TRACE_FILTE
 #### Scenario: Invalid encoding
 - **WHEN** the supplied filter cannot be represented as Unicode
 - **THEN** startup returns InvalidInput naming the variable without printing its value
+
+### Requirement: Trusted Unix settings
+
+Settings reads SHALL reject foreign ownership and group or other write access on the settings directory or file and verify the opened file identity.
+
+#### Scenario: Writable configuration
+- **WHEN** a settings file or its directory allows group writes on Unix
+- **THEN** inspection and adoption reject it before applying the policy

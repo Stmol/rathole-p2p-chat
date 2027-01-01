@@ -50,6 +50,10 @@
 
 ### Fixed
 
+- Failed publication stops pause the affected item and warn when consent remains on disk. A clock behind the published device list no longer prevents chat startup.
+- Unix settings reject foreign ownership and group or other write access. Interrupted profile imports can restart after a crash during SQLite construction. Startup reports recovery steps without exposing private paths.
+- Publication rounds reserve all due destinations in one transaction, reducing repeated verification and preventing partial reservations.
+
 - Chat cards now follow terminal word wrapping and keep the draft cursor visible around wide and combined characters. Context menus wrap without narrowing selection indices.
 - Startup rejects non-Unicode `RATHOLE_TRACE_FILTER` values without displaying their contents.
 

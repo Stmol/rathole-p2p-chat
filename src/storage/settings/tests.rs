@@ -221,6 +221,31 @@ fn invalid_legacy_is_never_repaired() {
 
 #[cfg(unix)]
 #[test]
+fn writable_policy_or_directory_blocks_inspection_live_use_and_adoption() {
+    use std::os::unix::fs::PermissionsExt;
+    for directory in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let store = adopt(root.path()).unwrap();
+        let config = store.config_path();
+        let target = if directory {
+            config.parent().unwrap()
+        } else {
+            config
+        };
+        fs::set_permissions(
+            target,
+            fs::Permissions::from_mode(if directory { 0o770 } else { 0o602 }),
+        )
+        .unwrap();
+        assert!(paths(root.path()).inspect().is_err());
+        assert!(store.verify_current().is_err());
+        drop(store);
+        assert!(adopt(root.path()).is_err());
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn links_and_nonregular_or_inaccessible_files_never_signal_absence() {
     use std::os::unix::fs::{PermissionsExt, symlink};
     let root = tempfile::tempdir().unwrap();

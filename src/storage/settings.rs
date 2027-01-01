@@ -6,13 +6,15 @@ mod schema;
 mod tests;
 
 use std::{
-    fs,
-    io::{ErrorKind, Read},
+    io::Read,
     path::{Path, PathBuf},
     sync::Arc,
 };
 
+use super::migration::{settings_directory, settings_file};
 use anyhow::{Context, Result, anyhow, ensure};
+#[cfg(any(test, windows))]
+use std::fs;
 
 use super::{
     ParentSyncError, ProfileLock, StorageProfile, create_private_directory, project_dirs,
@@ -87,24 +89,11 @@ impl SettingsPaths {
     }
 
     fn read_config(&self) -> Result<Option<Vec<u8>>> {
-        // A dev/ symlink to its parent would silently share Linux settings
-        // with the normal profile while holding an unrelated lock.
-        let directory = self.config.parent().expect("settings path has a directory");
-        match fs::symlink_metadata(directory) {
-            Ok(metadata) => ensure!(
-                metadata.is_dir(),
-                "expected a settings directory at {directory:?}"
-            ),
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(error) => {
-                return Err(error).with_context(|| format!("could not inspect {directory:?}"));
-            }
-        }
         read_regular(&self.config)
     }
 
     fn initialized(&self) -> Result<bool> {
-        let Some(file) = open_regular(&self.marker)? else {
+        let Some(file) = settings_file(&self.marker)? else {
             return Ok(false);
         };
         // One byte of evidence and at most one byte proving trailing data.
@@ -159,6 +148,10 @@ impl SettingsPaths {
             let directory = self.config.parent().expect("settings path has a directory");
             create_private_directory(directory)
                 .with_context(|| format!("could not prepare settings directory {directory:?}"))?;
+            ensure!(
+                settings_directory(directory)?,
+                "missing settings directory {directory:?}"
+            );
             write_public(&self.config, &policy.encode()?)
                 .with_context(|| format!("could not initialize {:?}", self.config))?;
         }
@@ -173,12 +166,17 @@ impl SettingsPaths {
         let initialized = self.initialized()?;
         if source == SettingsSource::Current {
             if !initialized {
+                #[cfg(windows)]
                 fs::File::options()
                     .read(true)
                     .write(cfg!(windows))
                     .open(&self.config)
                     .and_then(|file| file.sync_all())
                     .with_context(|| format!("could not sync {:?}", self.config))?;
+                #[cfg(not(windows))]
+                settings_file(&self.config)?
+                    .context("missing config.toml before sync")?
+                    .sync_all()?;
             }
             sync_public_parent(&self.config)
                 .with_context(|| format!("could not sync parent of {:?}", self.config))?;
@@ -208,30 +206,8 @@ impl SettingsPaths {
     }
 }
 
-/// A missing directory entry alone means absence. In particular a dangling
-/// symlink must never trigger initialization from legacy data or defaults.
-fn open_regular(path: &Path) -> Result<Option<fs::File>> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error).with_context(|| format!("could not inspect {path:?}")),
-    };
-    ensure!(metadata.is_file(), "expected a regular file at {path:?}");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        ensure!(
-            metadata.nlink() == 1,
-            "refusing hard-linked settings file at {path:?}"
-        );
-    }
-    Ok(Some(
-        fs::File::open(path).with_context(|| format!("could not read {path:?}"))?,
-    ))
-}
-
 fn read_regular(path: &Path) -> Result<Option<Vec<u8>>> {
-    let Some(mut file) = open_regular(path)? else {
+    let Some(mut file) = settings_file(path)? else {
         return Ok(None);
     };
     let mut bytes = Vec::new();
