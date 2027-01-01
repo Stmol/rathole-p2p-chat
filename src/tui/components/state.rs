@@ -6,12 +6,14 @@
 
 use std::collections::BTreeMap;
 
-use crate::tui::{
-    action::{ChatMode, SidebarTab},
-    model::ContactId,
-};
+use crate::domain::contact::{ContactId, Grant};
+use crate::tui::action::{ChatMode, SidebarTab};
 
 use super::{editor::TextEditor, overlay::Overlay};
+
+pub(crate) mod friend;
+pub(crate) mod profile;
+pub(crate) mod settings;
 
 /// Number of glyphs used by the sidebar connecting animation.
 pub(crate) const CONNECTING_FRAME_COUNT: usize = 4;
@@ -130,8 +132,8 @@ pub(crate) struct ChatState {
     pub drafts: BTreeMap<ContactId, Drafts>,
     /// Per-contact transcript scroll offsets.
     pub scroll: BTreeMap<ContactId, usize>,
+    pub retired_unread: BTreeMap<ContactId, usize>,
 }
-
 impl Default for ChatState {
     fn default() -> Self {
         Self {
@@ -139,6 +141,7 @@ impl Default for ChatState {
             cursor_visible: true,
             drafts: BTreeMap::new(),
             scroll: BTreeMap::new(),
+            retired_unread: BTreeMap::new(),
         }
     }
 }
@@ -146,6 +149,8 @@ impl Default for ChatState {
 /// Independent scroll offsets for contact and relay details documents.
 #[derive(Debug, Default)]
 pub(crate) struct DetailsState {
+    /// Device under inspection only. Sending never consults this selection.
+    pub device: Option<Grant>,
     /// Scroll offset for contact details.
     pub contacts_scroll: u16,
     /// Scroll offset for relay details.
@@ -155,6 +160,19 @@ pub(crate) struct DetailsState {
 /// Currently open overlay, if any.
 #[derive(Debug, Default)]
 pub(crate) struct OverlayState {
+    pub settings: Option<settings::SettingsState>,
+    pub applying_settings: Option<settings::PendingSettings>,
+    pub friend: Option<friend::FriendState>,
+    pub profile: Option<profile::ProfileState>,
+    pub last_request: u64,
     /// Modal/menu state rendered above the base panels.
     pub overlay: Option<Overlay>,
+    /// An asynchronous failure must leave any newly opened editor intact.
+    pub settings_error: Option<SettingsError>,
+}
+
+#[derive(Debug)]
+pub(crate) struct SettingsError {
+    pub message: String,
+    pub scroll: u16,
 }

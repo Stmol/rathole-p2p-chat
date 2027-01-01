@@ -9,6 +9,7 @@
 pub mod application;
 pub mod cli;
 pub mod domain;
+pub(crate) mod invitation;
 pub(crate) mod logging;
 pub mod network;
 pub mod protocol;

@@ -1,0 +1,30 @@
+# Design
+
+## Context
+
+Stages 12–15 supply the publication and friend state machines, approval guards and offline previews. The remaining gaps span profile forms, session results and rendering. The current account privacy scenario also excludes the safe name queries introduced by stage 15. The account delta aligns it with that input boundary.
+
+## Goals / Non-Goals
+
+Give a keyboard user a clear next action at each decision, including when a name cannot be found. Keep the existing application effects, domain validation, request ownership and recovery semantics. This change adds no publishing shortcut, automatic index selection, remote inspection on linked devices, new permission or storage migration.
+
+## Decisions
+
+1. **Keep one review.** Reuse the welcome editor and the Profile publication page. Label the default welcome action as private and keep Skip visible. An eligible primary can save and enter **Publish profile** after a verified save. Bind the continuation to the chosen control, avoiding a numeric menu position. Use **Publish profile** on Profile even during renewal. Point renewal reminders to that action. A linked device can inspect its role, local name and owner npub, copy or share under existing rules and manage its own name checks. Remote owner publication status stays unknown.
+2. **Guide each disclosure where it happens.** On the publication page explain that a name can be found only if an index has it. To try that route, add or enable a chosen relay accepting indexed profiles under Relays → Nostr → Publish and select it for **Public name**. For **Device list**, choose a relay the friend can query by key. Both items can use different relays or an explicitly approved common one. Never infer write support from [NIP-50](https://github.com/nostr-protocol/nips/blob/master/50.md) search. Keep URLs in the existing configuration and destination lists. The stage 15 two-relay experiment was local. It establishes no public replication or write policy.
+3. **Preserve lifecycle distinctions.** Use the existing per-kind summary, receipt rows, retry selection and stop controls. Make it clear that only the final review authorises dispatch. Explain fresh selection after incomplete preparation, and retain the warning that preparing a newer roster can retire previous retries even on cancellation. Closing a screen cancels outstanding review, while stopping authorised work is a separate confirmed action. Keep daily checks independent.
+4. **Carry the validated method into the preview.** Keep f and the menu on the same form. Retain the public input format at the strict parse boundary and pass a typed method through the existing search preview. A hint-free nprofile or one with only configured hints looks identical to an npub after filtering. Reconstructing the method from remaining hints or parsing raw input again in the TUI would be unreliable. Keep candidate and address provenance authoritative in the application. Use the existing index results and failure categories to suggest asking for a trusted ID or address and reopening f. For a missing roster explain where the owner can publish devices. Include a short **d → Edit alias** hint in Add review. Reuse that optional local edit after approval so cancellation needs no alias rollback and no second approval path.
+5. **Resolve contacts by identity.** Carry the affected ContactId with check results, address verification, reconnect and removal notices, including verified outcomes after a write error. Preserve original address and contact number in reassignment warnings. Keep the contact of a details request or an existing-contact review until that FriendId closes, including on failure. Prefer the explicit result ID when supplied. Resolve against committed contact views in the TUI, including for destructive prompts bound to a contact or grant. Avoid baking names into session strings, reading the selected row to identify a result or logging names in diagnostics. A missing target must never borrow another row's label or authorise an obsolete operation. Adding a second friend keeps the current conversation, so point to selecting the new friend before editing an alias.
+6. **Fit to the actual frame.** Extend ContactView and its existing label and suffix logic at the composition boundary. Renderers receive only the required immutable props. Account for actual cells after markers, unread counts, warnings and controls. A collision visible only after shortening also needs distinguishing suffixes. Prefer the suffix over decorative hints. Use the existing [Ratatui 0.30.2 span width and grapheme methods](https://docs.rs/ratatui/0.30.2/ratatui/text/struct.Span.html), shared form viewport and layout presets. Keep critical controls visible, use scrollable full keys in Profile, Friend details and review, and retain the resize guard. Keep device-only labels independent of transport identity.
+
+## Risks / Trade-offs
+
+After an owner lookup, refresh the publication view if committed name approval changed, even when the lookup itself failed. A record containing only disabled recipients does not represent live name approval. Require confirmation from a complete relay query before a new replacement, preserving the existing recovery path for an unconfirmed event with active consent.
+
+- Extra help can hide controls or allow an unread approval → keep help contextual, check both page directions and invalidate review on reflow.
+- A name can look like a verified address or a status message → keep labels visually separate from application warnings, verification and the stable target. Keep the full key comparison independent.
+- A relay may support reading and reject publication → show actual results and explain direct lookup without promising visibility or suggesting automatic redistribution.
+
+## Migration Plan
+
+Apply and sync after stage 15. Preserve its input, index and independent comparison scenarios. Reverting these presentation changes requires no data conversion and leaves approved retries, grants and daily decisions intact.

@@ -64,6 +64,7 @@ use super::{
 };
 use crate::domain::{
     connection::{ContactConnectionState, SelectedPath, SelectedPathKind},
+    contact::Grant,
     identity::PeerId,
 };
 use crate::logging::{self, LogFields};
@@ -103,6 +104,7 @@ pub(super) struct QueuedDelivery {
 /// silently losing a command.
 #[derive(Clone)]
 pub(super) struct PeerSession {
+    pub(super) grant: Grant,
     tx: mpsc::Sender<QueuedDelivery>,
     control: mpsc::UnboundedSender<SessionControl>,
     join: Arc<Mutex<Option<JoinHandle<()>>>>,
@@ -254,6 +256,7 @@ impl PeerSession {
     /// through delivery handles and connection diagnostics.
     pub(super) fn spawn(
         peer: EndpointId,
+        grant: Grant,
         inner: Arc<TransportInner>,
         session_permit: Option<OwnedSemaphorePermit>,
         start_outbound: bool,
@@ -272,6 +275,7 @@ impl PeerSession {
         let join = tokio::spawn(async move {
             let mut actor = SessionActor::new(
                 peer,
+                grant,
                 inner,
                 rx,
                 control_rx,
@@ -284,6 +288,7 @@ impl PeerSession {
             actor.run().await;
         });
         Self {
+            grant,
             tx,
             control,
             join: Arc::new(Mutex::new(Some(join))),
@@ -310,14 +315,20 @@ impl PeerSession {
     /// Successful commands become actor-owned and will receive exactly one
     /// terminal completion.
     pub(super) fn try_enqueue(&self, delivery: QueuedDelivery) -> Result<(), DeliveryError> {
-        let reserved = self
-            .queued
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                (current < OUTGOING_QUEUE_CAPACITY).then_some(current + 1)
-            })
-            .is_ok();
-        if !reserved {
-            return Err(DeliveryError::QueueFull);
+        let mut current = self.queued.load(Ordering::Acquire);
+        loop {
+            if current >= OUTGOING_QUEUE_CAPACITY {
+                return Err(DeliveryError::QueueFull);
+            }
+            match self.queued.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(observed) => current = observed,
+            }
         }
         match self.tx.try_send(delivery) {
             Ok(()) => Ok(()),
@@ -409,7 +420,7 @@ struct DialPlan {
     /// Consecutive failed attempts since the last successful connection.
     failures: u32,
     /// Most recent dial failure, retained for diagnostics only.
-    last_error: Option<String>,
+    last_error: Option<&'static str>,
 }
 
 impl DialPlan {
@@ -446,7 +457,7 @@ impl DialPlan {
 
     /// Records a failed attempt: increments the failure count and stores the
     /// error text, leaving scheduling to the caller.
-    fn record_failure(&mut self, error: String) {
+    fn record_failure(&mut self, error: &'static str) {
         self.failures = self.failures.saturating_add(1);
         self.last_error = Some(error);
     }
@@ -572,6 +583,7 @@ fn dial_timeout_for(
 
 struct SessionActor {
     peer: EndpointId,
+    grant: Grant,
     inner: Arc<TransportInner>,
     rx: mpsc::Receiver<QueuedDelivery>,
     control_rx: mpsc::UnboundedReceiver<SessionControl>,
@@ -610,6 +622,7 @@ impl SessionActor {
     #[allow(clippy::too_many_arguments)]
     fn new(
         peer: EndpointId,
+        grant: Grant,
         inner: Arc<TransportInner>,
         rx: mpsc::Receiver<QueuedDelivery>,
         control_rx: mpsc::UnboundedReceiver<SessionControl>,
@@ -621,6 +634,7 @@ impl SessionActor {
     ) -> Self {
         Self {
             peer,
+            grant,
             inner,
             rx,
             control_rx,
@@ -714,7 +728,13 @@ impl SessionActor {
                         if self.primary.is_some() {
                             return;
                         }
-                        self.dial.record_failure(error.to_string());
+                        self.dial.record_failure(match error {
+                            DialError::TimedOut => "Connection attempt timed out",
+                            DialError::CapacityTimeout => {
+                                "Timed out waiting for an outbound dial slot"
+                            }
+                            DialError::Transport(_) => "Transport connection failed",
+                        });
                         // Schedule before publishing so the state-change update
                         // already carries the retry deadline, and so an
                         // unchanged state needs only the explicit refresh below.
@@ -741,11 +761,20 @@ impl SessionActor {
                     slot.active_handlers += 1;
                     let connection = slot.connection.clone();
                     let peer = self.peer;
+                    let grant = self.grant;
                     let inner = self.inner.clone();
                     let control = self.control.clone();
                     tokio::spawn(async move {
-                        handle_inbound_stream(peer, inner, connection, connection_id, send, recv)
-                            .await;
+                        handle_inbound_stream(
+                            peer,
+                            grant,
+                            inner,
+                            connection,
+                            connection_id,
+                            send,
+                            recv,
+                        )
+                        .await;
                         drop(permit);
                         let _ = control.send(SessionControl::InboundFinished { connection_id });
                     });
@@ -834,17 +863,18 @@ impl SessionActor {
                 self.release_queued_slot();
                 continue;
             }
-            if !self.inner.contacts.contains(&self.peer).await {
-                self.release_queued_slot();
-                finish_command(&command, Err(DeliveryError::NotAContact)).await;
-                continue;
-            }
             if Instant::now() >= command.deadline {
                 self.release_queued_slot();
                 finish_command(&command, Err(DeliveryError::TimedOut)).await;
                 continue;
             }
             self.reconcile_closed_primary().await;
+            let inner = self.inner.clone();
+            let Some(_permission) = inner.contacts.authorise(self.peer, self.grant).await else {
+                self.release_queued_slot();
+                finish_command(&command, Err(DeliveryError::NotAContact)).await;
+                continue;
+            };
             let Some(primary) = self.primary.as_mut() else {
                 if self.recovery_is_pending() {
                     // The session is re-establishing its connection, so a message
@@ -1317,7 +1347,7 @@ impl SessionActor {
         // as one failure so the scheduled delay is the short reconnect delay,
         // and an escalation only happens if the following dial also fails.
         if was_primary && self.primary.is_none() {
-            self.dial.record_failure(reason);
+            self.dial.record_failure("Connection lost");
             self.schedule_retry(true);
             self.publish_diagnostics();
         }
@@ -1476,6 +1506,7 @@ impl SessionActor {
         connected_since: Option<StdInstant>,
     ) -> PeerConnectionEvent {
         PeerConnectionEvent {
+            grant: self.grant,
             peer_id: PeerId::from_canonical(self.peer.to_string()),
             state,
             selected_path,
@@ -1485,7 +1516,7 @@ impl SessionActor {
             // diagnostics use the standard instant type so application and TUI
             // data never depend on the Tokio runtime.
             next_dial_at: self.dial.next_at().map(Instant::into_std),
-            last_dial_error: self.dial.last_error.clone(),
+            last_dial_error: self.dial.last_error,
         }
     }
 
@@ -1787,8 +1818,7 @@ impl SessionActor {
             self.release_standby(retirement.dial_reason());
             self.log_state(SessionState::Disconnected);
             self.start_draining(primary);
-            self.dial
-                .record_failure(retirement.dial_reason().to_owned());
+            self.dial.record_failure(retirement.dial_reason());
             self.schedule_retry(true);
             self.publish_diagnostics();
         } else if let Some(index) = self
@@ -2435,6 +2465,7 @@ fn log_delivery_stage(
 /// leaves the connection available for future streams.
 async fn handle_inbound_stream(
     peer: EndpointId,
+    grant: Grant,
     inner: Arc<TransportInner>,
     connection: Connection,
     connection_id: usize,
@@ -2444,7 +2475,6 @@ async fn handle_inbound_stream(
     let mut stream = IrohDeliveryStream::new(send, recv);
     let stream_id = stream.stream_id();
     let cancellation = DeliveryCancellation::new();
-    let authorisation_inner = inner.clone();
     let mut message_id = None;
     let result = inbound_exchange(
         &mut stream,
@@ -2452,7 +2482,13 @@ async fn handle_inbound_stream(
         &inner.incoming_tx,
         Instant::now() + INBOUND_STREAM_TIMEOUT,
         &cancellation,
-        move || async move { authorisation_inner.contacts.contains(&peer).await },
+        || async {
+            inner
+                .contacts
+                .authorise(peer, grant)
+                .await
+                .map(|guard| (grant, guard))
+        },
         |stage| {
             if let DeliveryStage::TextFrameReceived {
                 message_id: decoded_message_id,
@@ -2543,13 +2579,17 @@ mod tests {
         let inner = transport.inner();
         inner
             .contacts
-            .replace_peer_ids([peer_id_from_secret(&secret)])
+            .replace([(
+                peer_id_from_secret(&secret),
+                crate::network::chat::tests::grant(),
+            )])
             .await
             .unwrap();
         transport.set_force_standby_retention(true);
         let (control, control_rx) = mpsc::unbounded_channel();
         let mut actor = SessionActor::new(
             remote.id(),
+            crate::network::chat::tests::grant(),
             inner.clone(),
             mpsc::channel(1).1,
             control_rx,
@@ -2593,7 +2633,7 @@ mod tests {
         duplicate.close(0u32.into(), b"lost duplicate");
         let message_id = MessageId::new([1; 16]);
         let deadline = Instant::now() + Duration::from_secs(5);
-        let (tx, _rx) = tokio::sync::oneshot::channel();
+        let (tx, rx) = tokio::sync::oneshot::channel();
         actor.queue.push_back(QueuedDelivery {
             envelope: WireEnvelope::new(ChatFrame::text(message_id, 1, "queued").unwrap()),
             message_id,
@@ -2621,6 +2661,17 @@ mod tests {
             .await;
         assert_eq!(actor.dial.failures, 1);
         assert!(matches!(actor.dial.work, DialWork::Scheduled(at) if at == retry));
+        inner
+            .contacts
+            .replace([(
+                peer_id_from_secret(&secret),
+                crate::network::chat::tests::permission(1, 2),
+            )])
+            .await
+            .unwrap();
+        actor.start_next_if_possible().await;
+        assert!(actor.queue.is_empty());
+        assert!(matches!(rx.await.unwrap(), Err(DeliveryError::NotAContact)));
         actor.finish_shutdown(DeliveryError::ShutDown).await;
         transport.shutdown().await.unwrap();
         remote.close().await;
@@ -2769,9 +2820,9 @@ mod tests {
     #[tokio::test]
     async fn successful_attachment_cancels_backoff_but_preserves_a_running_dial() {
         let mut plan = DialPlan::new();
-        plan.record_failure("boom".to_owned());
+        plan.record_failure("boom");
         assert_eq!(plan.failures, 1);
-        assert_eq!(plan.last_error.as_deref(), Some("boom"));
+        assert_eq!(plan.last_error, Some("boom"));
 
         let scheduled = Instant::now() + Duration::from_millis(50);
         plan.work = DialWork::Scheduled(scheduled);

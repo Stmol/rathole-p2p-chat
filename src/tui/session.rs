@@ -2,7 +2,7 @@
 
 use std::io::{self, Write};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use crossterm::{
     cursor::Show,
     event::{DisableBracketedPaste, EnableBracketedPaste},
@@ -11,8 +11,21 @@ use crossterm::{
 };
 
 pub(super) fn run(body: impl FnOnce() -> Result<()>) -> Result<()> {
-    enable_raw_mode().context("enable raw mode")?;
-    with_raw_terminal(io::stdout(), disable_raw_mode, body)
+    enable_raw_mode().map_err(|error| {
+        anyhow::anyhow!(
+            "Enable terminal raw mode: {}. Use an interactive terminal.",
+            error.kind()
+        )
+    })?;
+    with_raw_terminal(io::stdout(), disable_raw_mode, || {
+        body().map_err(|error| {
+            let kind = error
+                .downcast_ref::<io::Error>()
+                .map(|error| error.kind().to_string())
+                .unwrap_or_else(|| "backend failure".into());
+            anyhow::anyhow!("Terminal input or display failed: {kind}")
+        })
+    })
 }
 
 fn with_raw_terminal(
@@ -25,7 +38,12 @@ fn with_raw_terminal(
         reset: Some(reset),
     };
     let result = execute!(guard.output, EnterAlternateScreen, EnableBracketedPaste)
-        .context("enter alternate screen and enable bracketed paste")
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "enter alternate screen and enable bracketed paste: {}",
+                error.kind()
+            )
+        })
         .and_then(|()| body());
     guard.restore(result)
 }
@@ -41,13 +59,20 @@ impl<W: Write, F: FnOnce() -> io::Result<()>> TerminalGuard<W, F> {
             return result;
         };
         // A failed command in a single execute! batch skips all later commands.
-        for step in [
-            execute!(self.output, DisableBracketedPaste).context("disable bracketed paste"),
-            execute!(self.output, LeaveAlternateScreen).context("leave alternate screen"),
-            execute!(self.output, Show).context("show cursor"),
-            reset().context("disable raw mode"),
+        for (operation, step) in [
+            (
+                "disable bracketed paste",
+                execute!(self.output, DisableBracketedPaste),
+            ),
+            (
+                "leave alternate screen",
+                execute!(self.output, LeaveAlternateScreen),
+            ),
+            ("show cursor", execute!(self.output, Show)),
+            ("disable raw mode", reset()),
         ] {
             if let Err(error) = step {
+                let error = anyhow::anyhow!("{operation}: {}. Reset the terminal.", error.kind());
                 result = match result {
                     Ok(()) => Err(error),
                     Err(original) => Err(original.context(format!("{error:#}"))),
@@ -62,7 +87,15 @@ impl<W: Write, F: FnOnce() -> io::Result<()>> Drop for TerminalGuard<W, F> {
     fn drop(&mut self) {
         if let Err(error) = self.restore(Ok(())) {
             // Stderr may also be unavailable during unwinding.
-            let _ = writeln!(io::stderr(), "Terminal restoration failed: {error:#}");
+            let _ = writeln!(
+                io::stderr(),
+                "Terminal restoration failed. Reset the terminal."
+            );
+            crate::logging::log_warn(
+                "tui",
+                "terminal_restore_failed",
+                crate::logging::LogFields::default().error(error),
+            );
         }
     }
 }
@@ -85,7 +118,10 @@ mod tests {
         .unwrap_err();
         let report = format!("{error:#}");
         assert!(report.contains("backend failed"), "{report}");
-        assert!(report.contains("raw reset failed"), "{report}");
+        assert!(
+            report.contains("disable raw mode") && !report.contains("raw reset failed"),
+            "{report}"
+        );
         assert_eq!(output, SESSION);
     }
 

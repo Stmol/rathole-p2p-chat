@@ -148,16 +148,16 @@ pub(super) fn health_from_report(
 /// Converts Iroh's home-relay status list into app-owned reports.
 ///
 /// This is the only place that reads Iroh relay types, so no session, domain, or
-/// TUI value depends on them. The error string is Iroh's display form for a
-/// private failure chain; it carries no secret material and is meant to be
-/// logged.
+/// TUI value depends on them. Scrub URLs before retaining any failure text.
 #[must_use]
 pub(super) fn reports_from_statuses(statuses: &[RelayStatus]) -> Vec<RelayReport> {
     statuses
         .iter()
         .map(|status| RelayReport {
             connected: status.is_connected(),
-            last_error: status.last_error().map(|error| error.to_string()),
+            last_error: status
+                .last_error()
+                .map(|error| logging::safe_diagnostic(error.to_string())),
         })
         .collect()
 }

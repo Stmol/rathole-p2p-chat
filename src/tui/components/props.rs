@@ -6,11 +6,10 @@
 
 use std::time::Duration;
 
-use crate::network::chat::IrohPathMode;
 use crate::tui::{
     action::{ChatMode, Panel, SidebarTab},
     components::overlay::Overlay,
-    model::{ContactView, MessageView, RelayView, TuiData},
+    model::{ContactView, MessageView, RelayView, TransportMode, TuiData},
 };
 
 /// Data required to render the sidebar tabs and list.
@@ -23,6 +22,8 @@ pub(crate) struct SidebarProps<'a> {
     pub contacts: &'a [ContactView],
     /// Relay rows visible to the renderer.
     pub relays: &'a [RelayView],
+    /// Warn when the running policy can no longer be compared with disk.
+    pub transport_mode: TransportMode,
     /// Requested selection index for the active list.
     pub selected: usize,
     /// Current frame of the connecting animation.
@@ -57,13 +58,14 @@ pub(crate) struct DetailsProps<'a> {
     pub tab: SidebarTab,
     /// Selected contact, when the contacts tab is active.
     pub contact: Option<&'a ContactView>,
+    pub device_index: usize,
     /// Selected relay, when the relays tab is active.
     pub relay: Option<&'a RelayView>,
     /// Transport mode the live endpoint is actually bound with.
     ///
     /// Distinct from a contact's observed selected path: the mode is the local
     /// policy input, while the selected path is what Iroh currently uses.
-    pub transport_mode: IrohPathMode,
+    pub transport_mode: TransportMode,
     /// Live elapsed logical connection duration derived at the composition boundary.
     pub connected_for: Option<Duration>,
     /// Scroll offset of the active details document.
@@ -72,6 +74,9 @@ pub(crate) struct DetailsProps<'a> {
 
 /// Data required to render the footer hint or status line.
 pub(crate) struct FooterProps<'a> {
+    /// Identifies the subject of a notice even while another chat has focus.
+    pub contact_label: Option<String>,
+    pub sidebar_tab: SidebarTab,
     /// Current panel focus.
     pub focus: Panel,
     /// Current chat composer mode.
@@ -82,10 +87,14 @@ pub(crate) struct FooterProps<'a> {
 
 /// Data required to render an overlay above the current frame.
 pub(crate) struct OverlayProps<'a> {
+    /// Contact bound to the pending confirmation.
+    pub contact: Option<&'a ContactView>,
     /// Panel that opened the overlay.
     pub focus: Panel,
     /// Sidebar tab, which selects the menu label set.
     pub sidebar_tab: SidebarTab,
+    /// Persistence and active mode for the Relays menu.
+    pub transport_mode: TransportMode,
     /// Active overlay state, if one is open.
     pub overlay: Option<&'a Overlay>,
 }
@@ -93,12 +102,14 @@ pub(crate) struct OverlayProps<'a> {
 /// Input-only context consumed by the pure key mapping.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct InputContext {
+    pub sidebar_tab: SidebarTab,
     /// Currently focused panel.
     pub focus: Panel,
     /// Current composer mode.
     pub chat_mode: ChatMode,
     /// Whether an open overlay traps normal navigation.
     pub overlay_open: bool,
+    pub form_open: bool,
     /// Whether the active overlay accepts text entry.
     pub overlay_text_entry: bool,
 }

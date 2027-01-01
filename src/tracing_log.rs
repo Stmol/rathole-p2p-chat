@@ -20,8 +20,8 @@
 //! layer reports them to its own writer and never panics, because diagnostics
 //! must not become a new failure mode for the chat runtime.
 //!
-//! Privacy: the captured records are Iroh's own. Rathole adds nothing, and no
-//! message body, key material, or device secret passes through this module.
+//! Privacy: JSON formatting includes parent spans. Filter URL-bearing fields
+//! after span expansion, before any part of the record reaches disk.
 
 use std::{
     env, fs, io,
@@ -52,6 +52,7 @@ const TRACE_FILE_EXTENSION: &str = "trace.log";
 /// log path. Must be called at most once per process and before any Iroh
 /// endpoint is bound.
 pub(crate) fn init(app_log_path: &Path) -> io::Result<PathBuf> {
+    let filter = configured_filter(env::var(TRACE_FILTER_ENV))?;
     let path = trace_path_for(app_log_path);
     if let Some(parent) = path
         .parent()
@@ -63,7 +64,6 @@ pub(crate) fn init(app_log_path: &Path) -> io::Result<PathBuf> {
         .create_new(true)
         .write(true)
         .open(&path)?;
-    let filter = trace_filter(env::var(TRACE_FILTER_ENV).ok().as_deref())?;
     tracing::subscriber::set_global_default(subscriber(file, filter))
         .map_err(|error| io::Error::other(error.to_string()))?;
     Ok(path)
@@ -82,6 +82,17 @@ fn trace_path_for(app_log_path: &Path) -> PathBuf {
 /// A configured value that does not parse is an error naming the value, not a
 /// silent fallback to the built-in filter: admitting it would report one filter
 /// and capture another.
+fn configured_filter(value: Result<String, env::VarError>) -> io::Result<Targets> {
+    match value {
+        Ok(filter) => trace_filter(Some(&filter)),
+        Err(env::VarError::NotPresent) => trace_filter(None),
+        Err(env::VarError::NotUnicode(_)) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{TRACE_FILTER_ENV} must be valid Unicode"),
+        )),
+    }
+}
+
 fn trace_filter(configured: Option<&str>) -> io::Result<Targets> {
     match configured {
         Some(value) => value.parse::<Targets>().map_err(|error| {
@@ -112,9 +123,48 @@ fn subscriber(file: fs::File, filter: Targets) -> impl tracing::Subscriber + Sen
             .with_ansi(false)
             .with_target(true)
             .with_level(true)
+            .event_format(SafeJson)
             .with_writer(writer)
             .with_filter(filter),
     )
+}
+
+struct SafeJson;
+
+impl<S, N> fmt::FormatEvent<S, N> for SafeJson
+where
+    S: tracing::Subscriber + for<'s> tracing_subscriber::registry::LookupSpan<'s>,
+    N: for<'a> fmt::FormatFields<'a> + 'static,
+{
+    fn format_event(
+        &self,
+        context: &fmt::FmtContext<'_, S, N>,
+        mut writer: fmt::format::Writer<'_>,
+        event: &tracing::Event<'_>,
+    ) -> std::fmt::Result {
+        use serde_json::Value;
+        fn scrub(value: &mut Value) {
+            match value {
+                Value::Array(values) => values.iter_mut().for_each(scrub),
+                Value::Object(fields) => fields.values_mut().for_each(scrub),
+                Value::String(text) if text.contains("://") => {
+                    *text = crate::logging::safe_diagnostic(std::mem::take(text));
+                }
+                Value::String(text) if text.contains('/') => *text = "[path redacted]".into(),
+                _ => {}
+            }
+        }
+        let mut line = String::new();
+        fmt::format()
+            .json()
+            .format_event(context, fmt::format::Writer::new(&mut line), event)?;
+        if !line.contains('/') {
+            return writer.write_str(&line);
+        }
+        let mut record: Value = serde_json::from_str(&line).map_err(|_| std::fmt::Error)?;
+        scrub(&mut record);
+        writeln!(writer, "{record}")
+    }
 }
 
 /// Writer factory handing each event the shared trace file.
@@ -175,6 +225,18 @@ mod tests {
     }
 
     #[test]
+    fn invalid_encoding_is_distinct_from_an_absent_filter() {
+        configured_filter(Err(env::VarError::NotPresent)).unwrap();
+        let error =
+            configured_filter(Err(env::VarError::NotUnicode("private".into()))).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            error.to_string(),
+            format!("{TRACE_FILTER_ENV} must be valid Unicode")
+        );
+    }
+
+    #[test]
     fn the_built_in_filter_parses() {
         let filter = trace_filter(None).expect("the built-in filter must be valid");
         assert!(filter.to_string().contains("iroh::_events"));
@@ -194,6 +256,29 @@ mod tests {
             error.to_string().contains("not a filter = ="),
             "the error must name the rejected value: {error}"
         );
+    }
+
+    #[test]
+    fn relay_routes_never_reach_nested_trace_records() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("relay.trace.log");
+        let subscriber = subscriber(
+            fs::File::create(&path).unwrap(),
+            trace_filter(Some("trace")).unwrap(),
+        );
+        tracing::subscriber::with_default(subscriber, || {
+            let url =
+                crate::network::chat::parse_public_relay_url("https://relay.test/route-marker")
+                    .unwrap();
+            let _span = tracing::info_span!("relay", ?url).entered();
+            tracing::info!(path = url.path(), "connected to {url}");
+        });
+        let captured = read_trace(&path);
+        assert!(captured.contains("https://relay.test"));
+        assert!(!captured.contains("route-marker"));
+        for line in captured.lines() {
+            serde_json::from_str::<serde_json::Value>(line).unwrap();
+        }
     }
 
     #[test]

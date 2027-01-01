@@ -47,6 +47,8 @@ impl UiConfig {
 /// Sidebar-specific spacing and marker glyphs.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct SidebarConfig {
+    /// Npub payload characters shown beside each verified contact.
+    pub account_prefix_length: usize,
     /// Height reserved for the tab row.
     pub tab_height: u16,
     /// Vertical padding around list content.
@@ -73,6 +75,7 @@ impl SidebarConfig {
 impl Default for SidebarConfig {
     fn default() -> Self {
         Self {
+            account_prefix_length: 6,
             tab_height: 2,
             content_padding_y: 1,
             active_glyph: "●",
@@ -188,9 +191,15 @@ impl Default for FooterConfig {
 /// Overlay/modal dimensions and internal padding.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct OverlayConfig {
+    /// Preferred width for public account forms.
+    pub identity_width: u16,
     /// Width of context menus.
     pub context_width: u16,
-    /// Width of confirmation and add-contact modals.
+    /// Width for wrapped configuration notices and diagnostics.
+    pub settings_width: u16,
+    /// Preferred height for a scrollable settings diagnostic.
+    pub settings_height: u16,
+    /// Width of confirmation modals.
     pub confirmation_width: u16,
     /// Height of confirmation modals.
     pub confirmation_height: u16,
@@ -205,7 +214,10 @@ impl OverlayConfig {
     /// Returns the compact modal dimension preset.
     fn compact() -> Self {
         Self {
-            context_width: 30,
+            identity_width: 66,
+            context_width: 34,
+            settings_width: 52,
+            settings_height: 10,
             confirmation_width: 40,
             confirmation_height: 6,
             menu_chrome_height: 5,
@@ -217,7 +229,10 @@ impl OverlayConfig {
 impl Default for OverlayConfig {
     fn default() -> Self {
         Self {
+            identity_width: 68,
             context_width: 36,
+            settings_width: 62,
+            settings_height: 12,
             confirmation_width: 48,
             confirmation_height: 7,
             menu_chrome_height: 6,

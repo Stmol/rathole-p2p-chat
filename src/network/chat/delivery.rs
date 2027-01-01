@@ -15,7 +15,7 @@ use tokio::{
 use super::framing::{FrameError, read_single_document, write_document};
 use super::{DeliveryCancellation, DeliveryError, DeliveryReceipt, IncomingText, unix_ms_now};
 use crate::{
-    domain::identity::PeerId,
+    domain::{contact::Grant, identity::PeerId},
     protocol::{ChatFrame, MessageId, RejectionCode, WireEnvelope},
 };
 
@@ -182,11 +182,11 @@ where
 /// `authorise` runs only after a complete text frame is decoded, and before any
 /// [`IncomingText`] publication. The read, authorisation, publication, receipt
 /// write, and finish stages all share the supplied deadline and cancellation token.
-/// A false result writes `UnknownContact` and returns [`InboundOutcome::Rejected`]
+/// A missing grant writes `UnknownContact` and returns [`InboundOutcome::Rejected`]
 /// without resetting. Every malformed, timed-out, cancelled, EOF, publication, or
 /// stream-write failure resets this stream once; the surrounding connection remains
 /// owned by the caller.
-pub(super) async fn inbound_exchange<S, Authorise, Authorisation, Observe>(
+pub(super) async fn inbound_exchange<S, Authorise, Authorisation, Guard, Observe>(
     stream: &mut S,
     peer_id: PeerId,
     incoming_tx: &mpsc::Sender<IncomingText>,
@@ -198,7 +198,7 @@ pub(super) async fn inbound_exchange<S, Authorise, Authorisation, Observe>(
 where
     S: DeliveryStream,
     Authorise: FnOnce() -> Authorisation,
-    Authorisation: Future<Output = bool>,
+    Authorisation: Future<Output = Option<(Grant, Guard)>>,
     Observe: FnMut(DeliveryStage),
 {
     let envelope = match with_deadline(
@@ -229,21 +229,36 @@ where
     };
     observe(DeliveryStage::TextFrameReceived { message_id });
 
-    let authorised = match with_deadline(
-        deadline,
-        async { Ok::<bool, std::convert::Infallible>(authorise().await) },
-        cancellation,
-    )
-    .await
+    // A full queue must not hold up withdrawal. Once capacity is available,
+    // keep the grant guard through publication, releasing it before network I/O.
+    let publish = async {
+        let permit = incoming_tx
+            .reserve()
+            .await
+            .map_err(|_| DeliveryError::ShutDown)?;
+        let Some((grant, _guard)) = authorise().await else {
+            return Ok(false);
+        };
+        permit.send(IncomingText {
+            peer_id,
+            grant,
+            message_id,
+            sent_at_unix_ms,
+            body,
+        });
+        Ok(true)
+    };
+    let published = match with_deadline(deadline, publish, cancellation)
+        .await
+        .and_then(|result| result)
     {
-        Ok(Ok(authorised)) => authorised,
-        Ok(Err(never)) => match never {},
+        Ok(published) => published,
         Err(error) => {
             stream.reset();
             return Err(error);
         }
     };
-    if !authorised {
+    if !published {
         let outcome = InboundOutcome::Rejected {
             message_id,
             code: RejectionCode::UnknownContact,
@@ -271,19 +286,6 @@ where
         return Ok(outcome);
     }
 
-    let incoming = IncomingText {
-        peer_id,
-        message_id,
-        sent_at_unix_ms,
-        body,
-    };
-    if let Err(error) = with_deadline(deadline, incoming_tx.send(incoming), cancellation)
-        .await
-        .and_then(|result| result.map_err(|_| DeliveryError::ShutDown))
-    {
-        stream.reset();
-        return Err(error);
-    }
     let accepted = WireEnvelope::new(ChatFrame::accepted(message_id, unix_ms_now()));
     if let Err(error) = with_deadline(
         deadline,
@@ -361,6 +363,7 @@ fn validate_receipt(
 
 #[cfg(test)]
 mod tests {
+    use crate::network::chat::tests::grant;
     use std::{
         sync::Arc,
         sync::atomic::{AtomicUsize, Ordering},
@@ -520,6 +523,7 @@ mod tests {
         let (incoming_tx, mut incoming_rx) = mpsc::channel(1);
         incoming_tx
             .send(IncomingText {
+                grant: grant(),
                 peer_id: PeerId::from_canonical("queued-first".to_owned()),
                 message_id: MessageId::new([0; 16]),
                 sent_at_unix_ms: 0,
@@ -542,7 +546,7 @@ mod tests {
             &incoming_tx,
             Instant::now() + Duration::from_secs(1),
             &cancellation,
-            || async { true },
+            || async { Some((grant(), ())) },
             |_| {},
         );
         tokio::pin!(exchange);
@@ -560,6 +564,7 @@ mod tests {
         assert_eq!(
             incoming,
             IncomingText {
+                grant: grant(),
                 peer_id,
                 message_id,
                 sent_at_unix_ms: 30,
@@ -574,6 +579,65 @@ mod tests {
                 ..
             } if received_id == message_id
         ));
+    }
+
+    #[tokio::test]
+    async fn blocked_publication_cannot_cross_a_regrant() {
+        use crate::network::chat::{ContactAllowlist, tests::permission};
+        let endpoint = iroh::SecretKey::generate().public();
+        let peer_id = PeerId::from_canonical(endpoint.to_string());
+        let contacts = ContactAllowlist::new([(peer_id.clone(), grant())]).unwrap();
+        let (incoming_tx, mut incoming_rx) = mpsc::channel(1);
+        let occupied = incoming_tx.reserve().await.unwrap();
+        let (mut stream, mut peer) = MemoryStream::pair(9);
+        let message_id = MessageId::new([4; 16]);
+        write_document(
+            &mut peer.sender,
+            &WireEnvelope::new(ChatFrame::text(message_id, 40, "blocked").unwrap()),
+        )
+        .await
+        .unwrap();
+        peer.sender.shutdown().await.unwrap();
+        let cancellation = DeliveryCancellation::new();
+        let decoded = std::cell::Cell::new(false);
+        let exchange = inbound_exchange(
+            &mut stream,
+            peer_id.clone(),
+            &incoming_tx,
+            Instant::now() + Duration::from_secs(1),
+            &cancellation,
+            || async {
+                contacts
+                    .authorise(endpoint, grant())
+                    .await
+                    .map(|guard| (grant(), guard))
+            },
+            |stage| {
+                if matches!(stage, DeliveryStage::TextFrameReceived { .. }) {
+                    decoded.set(true)
+                }
+            },
+        );
+        tokio::pin!(exchange);
+        std::future::poll_fn(|context| {
+            assert!(exchange.as_mut().poll(context).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        assert!(decoded.get());
+        contacts
+            .replace([(peer_id, permission(1, 2))])
+            .await
+            .unwrap();
+        drop(occupied);
+        assert_eq!(
+            exchange.await.unwrap(),
+            InboundOutcome::Rejected {
+                message_id,
+                code: RejectionCode::UnknownContact
+            }
+        );
+        assert!(incoming_rx.try_recv().is_err());
     }
 
     #[tokio::test]
@@ -599,7 +663,7 @@ mod tests {
             &incoming_tx,
             Instant::now() + Duration::from_secs(1),
             &cancellation,
-            || async { false },
+            || async { None::<(Grant, ())> },
             |_| {},
         )
         .await
@@ -652,7 +716,7 @@ mod tests {
             &incoming_tx,
             Instant::now() + Duration::from_secs(1),
             &cancellation,
-            || async { true },
+            || async { Some((grant(), ())) },
             |_| {},
         )
         .await;
@@ -740,7 +804,7 @@ mod tests {
             &incoming_tx,
             Instant::now() + Duration::from_secs(1),
             &cancellation,
-            std::future::pending,
+            std::future::pending::<Option<(Grant, ())>>,
             |_| {},
         );
         tokio::pin!(exchange);
@@ -772,6 +836,7 @@ mod tests {
         let (incoming_tx, _incoming_rx) = mpsc::channel(1);
         incoming_tx
             .send(IncomingText {
+                grant: grant(),
                 peer_id: PeerId::from_canonical("queue-holder".to_owned()),
                 message_id: MessageId::new([9; 16]),
                 sent_at_unix_ms: 0,
@@ -787,7 +852,7 @@ mod tests {
             &incoming_tx,
             Instant::now() + Duration::from_secs(1),
             &cancellation,
-            || async { true },
+            || async { Some((grant(), ())) },
             |_| {},
         );
         tokio::pin!(exchange);
@@ -829,7 +894,7 @@ mod tests {
             &incoming_tx,
             Instant::now() + Duration::from_secs(1),
             &cancellation,
-            || async { true },
+            || async { Some((grant(), ())) },
             |stage| {
                 if let DeliveryStage::TextFrameReceived { message_id } = stage {
                     observed_message_id = Some(message_id);

@@ -1,12 +1,30 @@
-//! Operating-system keychain storage for the Iroh device secret.
-//!
-//! The keychain backend keeps raw secret bytes out of the application data
-//! directory. It treats a missing keychain entry as a first-run state and
-//! rejects entries whose byte length cannot form an Iroh secret key.
+//! Separate OS credential entries for the transport and account secrets.
 
 use anyhow::{Context, Result};
 use keyring::v1::Entry;
 use zeroize::Zeroizing;
+
+const SERVICE: &str = "org.rathole.Rathole";
+
+pub(super) fn account_entry() -> Result<Entry> {
+    Entry::new(SERVICE, "nostr-account-secret")
+        .context("could not open Nostr account keychain entry")
+}
+
+pub(super) fn read_secret(entry: &Entry) -> Result<Option<Zeroizing<[u8; 32]>>> {
+    match entry.get_secret() {
+        Ok(value) => {
+            let value = Zeroizing::new(value);
+            let bytes = value
+                .as_slice()
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("invalid keychain secret length"))?;
+            Ok(Some(Zeroizing::new(bytes)))
+        }
+        Err(keyring::v1::Error::NoEntry) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
 
 /// Backend contract for loading and saving the local Iroh device secret.
 ///
@@ -29,7 +47,7 @@ impl KeyringDeviceKeyStore {
     /// Opens the stable Rathole keychain entry.
     pub fn new() -> Result<Self> {
         Ok(Self {
-            entry: Entry::new("org.rathole.Rathole", "iroh-device-secret")?,
+            entry: Entry::new(SERVICE, "iroh-device-secret")?,
         })
     }
 }
@@ -38,15 +56,8 @@ impl DeviceKeyStore for KeyringDeviceKeyStore {
     /// Loads and validates the keychain secret, treating a missing entry as
     /// first-run state.
     fn load(&self) -> Result<Option<Zeroizing<[u8; 32]>>> {
-        match self.entry.get_secret() {
-            Ok(value) => Ok(Some(Zeroizing::new(value.try_into().map_err(|_| {
-                anyhow::anyhow!("keychain item has an invalid Iroh device-secret length")
-            })?))),
-            Err(keyring::v1::Error::NoEntry) => Ok(None),
-            Err(error) => {
-                Err(error).context("could not read the Rathole device key from the OS keychain")
-            }
-        }
+        read_secret(&self.entry)
+            .context("could not read the Rathole device key from the OS keychain")
     }
 
     /// Writes the device secret to the operating-system keychain.

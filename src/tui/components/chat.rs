@@ -12,11 +12,14 @@ use ratatui::{
     widgets::{Block, Padding, Paragraph, Wrap},
 };
 
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+
 use crate::tui::{
     action::ChatMode,
     components::props::ChatProps,
     config::ChatConfig,
-    model::{DeliveryState, MessageSender, MessageView, short_peer_id},
+    model::{DeliveryState, MessageSender, MessageView},
     theme::{UiTheme, panel_block_with_theme},
 };
 
@@ -41,7 +44,7 @@ pub fn render_chat(
     config: &ChatConfig,
     theme: &UiTheme,
 ) {
-    let title = chat_title(&props);
+    let title = chat_title(&props, area.width);
     let block = panel_block_with_theme(theme, title, props.focused);
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -73,19 +76,26 @@ pub fn render_chat(
         frame,
         transcript,
         &props,
-        &short_peer_id(&contact.peer_id),
+        &contact.compact_label(),
         config,
         theme,
     );
     render_composer(frame, composer, &props, config, theme);
 }
 
-/// Builds the title line from the selected contact's compact peer ID.
-fn chat_title(props: &ChatProps<'_>) -> Line<'static> {
-    match props.contact {
-        Some(contact) => Line::from(format!(" {} ", short_peer_id(&contact.peer_id))),
-        None => Line::from(" Chat "),
-    }
+/// Approval warnings stay visible across typing and connection changes.
+fn chat_title(props: &ChatProps<'_>, width: u16) -> Line<'static> {
+    let Some(contact) = props.contact else {
+        return Line::from(" Chat ");
+    };
+    let prefix = if contact.approval_required {
+        " Approval needed · "
+    } else {
+        " "
+    };
+    let cells = usize::from(width).saturating_sub(Span::raw(prefix).width() + 3);
+    let label = contact.fitted_label(cells);
+    Line::from(format!("{prefix}{label} "))
 }
 
 /// Renders the newest messages that fit in the transcript rectangle.
@@ -128,7 +138,7 @@ fn render_transcript(
             MessageSender::Local => "You",
             MessageSender::Contact => contact_name,
         };
-        let height = message_height(message, author, width);
+        let height = message_height(message, author, width, theme);
         let gap = if used_height == 0 {
             0
         } else {
@@ -161,7 +171,7 @@ fn render_transcript(
             MessageSender::Local => "You",
             MessageSender::Contact => contact_name,
         };
-        let height = message_height(message, author, width).min(remaining);
+        let height = message_height(message, author, width, theme).min(remaining);
         if height == 0 {
             break;
         }
@@ -169,6 +179,19 @@ fn render_transcript(
         let message_area = Rect::new(surface_area.x, y, surface_area.width, height);
         render_rail(frame, rail_area, rail);
         frame.render_widget(message_card(message, author, rail, theme), message_area);
+        if message.delivery == Some(DeliveryState::UnknownContact) {
+            // Reserve the bottom padding for the refusal, even when a tall
+            // body clips the metadata and a sibling needs no approval.
+            let [_, reason] =
+                Layout::vertical([Constraint::Min(0), Constraint::Length(CARD_PAD_Y)])
+                    .areas(message_area);
+            frame.render_widget(
+                Paragraph::new(APPROVAL_REFUSAL)
+                    .centered()
+                    .style(Style::new().fg(theme.danger).bg(theme.message)),
+                reason,
+            );
+        }
         y = y.saturating_add(height);
 
         if index + 1 < visible.len() && y.saturating_add(config.message_gap) <= bottom {
@@ -194,7 +217,11 @@ fn render_composer(
     let insert = props.focused && props.mode == ChatMode::Insert;
     let rail = if insert { theme.blue } else { theme.muted };
     let draft = props.draft;
-    let content_width = content_width(surface_area.width);
+    let content_width = usize::from(
+        surface_area
+            .width
+            .saturating_sub(config.content_padding_x.saturating_mul(2)),
+    );
     let body = composer_body(props, draft, content_width, insert, config, theme);
     let block = Block::new()
         .style(Style::new().bg(theme.message))
@@ -209,7 +236,6 @@ fn render_composer(
     frame.render_widget(
         Paragraph::new(body)
             .style(Style::new().bg(theme.message))
-            .wrap(Wrap { trim: false })
             .block(block),
         surface_area,
     );
@@ -228,7 +254,7 @@ fn composer_body(
         let body = if draft.is_empty() {
             "Type a message…".to_owned()
         } else {
-            crop_draft_left(draft, width)
+            draft_suffix(draft, width).to_owned()
         };
         let style = if draft.is_empty() {
             Style::new().fg(theme.muted)
@@ -238,25 +264,35 @@ fn composer_body(
         return Line::from(Span::styled(body, style));
     }
 
-    let characters: Vec<char> = draft.chars().collect();
-    let cursor = props.cursor.min(characters.len());
-    let start = cursor.saturating_sub(width.saturating_sub(1));
-    let end = start.saturating_add(width).min(characters.len());
-    let before: String = characters[start..cursor].iter().collect();
-    let cursor_cell = characters
-        .get(cursor)
-        .map(char::to_string)
-        .unwrap_or_else(|| config.cursor_glyph.to_owned());
-    let after_start = cursor.saturating_add(1).min(end);
-    let after: String = characters[after_start..end].iter().collect();
+    // Editing uses scalar offsets. Highlight the entire cluster containing that offset.
+    let mut offset = props.cursor;
+    let (start, cluster) = draft
+        .grapheme_indices(true)
+        .find(|(_, glyph)| {
+            let count = glyph.chars().count();
+            if offset < count {
+                return true;
+            }
+            offset -= count;
+            false
+        })
+        .unwrap_or((draft.len(), ""));
+    let cursor_cell = if cluster.width() == 0 || cluster.width() > width {
+        config.cursor_glyph
+    } else {
+        cluster
+    };
+    let available = width.saturating_sub(cursor_cell.width());
+    let before = draft_suffix(&draft[..start], available);
+    let after = draft[start + cluster.len()..].to_owned();
     let cursor_style = if props.cursor_visible {
         Style::new().fg(theme.message).bg(theme.blue)
     } else {
         Style::new().fg(theme.text)
     };
     Line::from(vec![
-        Span::styled(before, Style::new().fg(theme.text)),
-        Span::styled(cursor_cell, cursor_style),
+        Span::styled(before.to_owned(), Style::new().fg(theme.text)),
+        Span::styled(cursor_cell.to_owned(), cursor_style),
         Span::styled(after, Style::new().fg(theme.text)),
     ])
 }
@@ -305,12 +341,15 @@ fn message_meta_spans(
     spans
 }
 
-/// Returns the display label for an outgoing delivery state.
+const APPROVAL_REFUSAL: &str = "This device has not approved you";
+
+/// Inline delivery metadata. Approval refusals have a dedicated row.
 fn delivery_label(message: &MessageView) -> Option<&'static str> {
     match message.delivery {
         Some(DeliveryState::Pending) => Some("Pending"),
         Some(DeliveryState::Delivered) => Some("Delivered"),
         Some(DeliveryState::Rejected) => Some("Rejected"),
+        Some(DeliveryState::UnknownContact) => None,
         Some(DeliveryState::Unconfirmed) => Some("Unconfirmed"),
         Some(DeliveryState::Failed) => Some("Failed"),
         None => None,
@@ -366,45 +405,21 @@ fn card_surface_rect(card_area: Rect) -> Option<Rect> {
     ))
 }
 
-fn content_width(surface_width: u16) -> usize {
-    surface_width
-        .saturating_sub(CARD_PAD_X.saturating_mul(2))
-        .max(1) as usize
+fn draft_suffix(draft: &str, mut cells: usize) -> &str {
+    for (index, glyph) in draft.grapheme_indices(true).rev() {
+        let Some(left) = cells.checked_sub(glyph.width()) else {
+            return &draft[index + glyph.len()..];
+        };
+        cells = left;
+    }
+    draft
 }
 
-fn crop_draft_left(draft: &str, width: usize) -> String {
-    if width == 0 {
-        return String::new();
-    }
-    let chars: Vec<char> = draft.chars().collect();
-    if chars.len() <= width {
-        return draft.to_owned();
-    }
-    chars[chars.len() - width..].iter().collect()
-}
-
-/// Estimates a wrapped card height for bottom-anchored transcript selection.
-fn message_height(message: &MessageView, author: &str, width: u16) -> u16 {
-    let width = content_width(width);
-    let header = match delivery_label(message) {
-        Some(label) => format!("{author} · {} · {label}", message.timestamp),
-        None => format!("{author} · {}", message.timestamp),
-    };
-    let lines = wrapped_line_count(&header, width) + wrapped_line_count(&message.body, width);
-    (lines.max(1) as u16).saturating_add(CARD_PAD_Y.saturating_mul(2))
-}
-
-/// Counts wrapped display rows without splitting Unicode scalar values.
-fn wrapped_line_count(text: &str, width: usize) -> usize {
-    if width == 0 {
-        return 0;
-    }
-    text.lines()
-        .map(|line| {
-            let chars = line.chars().count();
-            if chars == 0 { 1 } else { chars.div_ceil(width) }
-        })
-        .sum()
+/// Ratatui counts vertical padding but expects the inner wrapping width.
+fn message_height(message: &MessageView, author: &str, width: u16, theme: &UiTheme) -> u16 {
+    let inner = width.saturating_sub(CARD_PAD_X.saturating_mul(2)).max(1);
+    let rows = message_card(message, author, theme.text, theme).line_count(inner);
+    u16::try_from(rows).unwrap_or(u16::MAX)
 }
 
 #[cfg(test)]
@@ -413,19 +428,19 @@ mod tests {
 
     use super::*;
     use crate::{
-        network::identity::peer_id_from_secret,
+        tui::tests::contact,
         tui::{
             action::ChatMode,
             components::props::ChatProps,
             config::UiConfig,
-            model::{ContactView, DeliveryState, MessageSender, MessageView},
+            model::{DeliveryState, MessageSender, MessageView},
             theme::UiTheme,
         },
     };
 
     #[test]
     fn empty_chat_invites_live_messaging_without_claiming_persistence() {
-        let contact = ContactView::from_peer_id(peer_id_for_test(5));
+        let contact = contact(5);
         let text = render_chat_props(
             ChatProps {
                 focused: true,
@@ -442,7 +457,7 @@ mod tests {
         );
         assert!(text.contains("No messages yet"));
         assert!(!text.contains("Messaging is not implemented"));
-        assert!(text.contains(&short_peer_id(&contact.peer_id)));
+        assert!(text.contains(&contact.compact_label()));
         assert!(!text.contains("demo"));
     }
 
@@ -452,6 +467,10 @@ mod tests {
             (DeliveryState::Pending, "Pending"),
             (DeliveryState::Delivered, "Delivered"),
             (DeliveryState::Rejected, "Rejected"),
+            (
+                DeliveryState::UnknownContact,
+                "This device has not approved you",
+            ),
             (DeliveryState::Unconfirmed, "Unconfirmed"),
             (DeliveryState::Failed, "Failed"),
         ] {
@@ -482,8 +501,8 @@ mod tests {
 
     #[test]
     fn chat_renders_box_drawing_rails_with_matching_gaps_for_both_senders() {
-        let contact = ContactView::from_peer_id(peer_id_for_test(5));
-        let label = short_peer_id(&contact.peer_id);
+        let contact = contact(5);
+        let label = contact.compact_label();
         let messages = sample_messages();
         let buffer = render_chat_props_buffer(
             ChatProps {
@@ -507,8 +526,8 @@ mod tests {
 
     #[test]
     fn chat_pins_messages_to_the_bottom() {
-        let contact = ContactView::from_peer_id(peer_id_for_test(5));
-        let label = short_peer_id(&contact.peer_id);
+        let contact = contact(5);
+        let label = contact.compact_label();
         let messages = sample_messages();
         let buffer = render_chat_props_buffer(
             ChatProps {
@@ -533,8 +552,8 @@ mod tests {
 
     #[test]
     fn chat_uses_single_row_gap_between_messages() {
-        let contact = ContactView::from_peer_id(peer_id_for_test(5));
-        let label = short_peer_id(&contact.peer_id);
+        let contact = contact(5);
+        let label = contact.compact_label();
         let messages = sample_messages();
         let buffer = render_chat_props_buffer(
             ChatProps {
@@ -567,7 +586,7 @@ mod tests {
 
     #[test]
     fn chat_separates_composer_with_blank_row() {
-        let contact = ContactView::from_peer_id(peer_id_for_test(5));
+        let contact = contact(5);
         let messages = sample_messages();
         let buffer = render_chat_props_buffer(
             ChatProps {
@@ -602,8 +621,39 @@ mod tests {
     }
 
     #[test]
+    fn wrapped_wide_message_keeps_its_delivery_line() {
+        let mut item = message(MessageSender::Local, Some(DeliveryState::Delivered));
+        item.body = "界".repeat(50);
+        assert!(render_messages(&[item]).contains("You · 01:01 UTC"));
+    }
+
+    #[test]
+    fn draft_window_preserves_clusters_and_the_cursor_at_the_right_edge() {
+        assert_eq!(draft_suffix("abc界e\u{301}", 3), "界e\u{301}");
+        let contact = contact(5);
+        let draft = "界".repeat(70);
+        let buffer = render_chat_props_buffer(
+            ChatProps {
+                focused: true,
+                mode: ChatMode::Insert,
+                cursor_visible: true,
+                contact: Some(&contact),
+                messages: &[],
+                draft: &draft,
+                cursor: draft.chars().count(),
+                scroll_offset: 0,
+            },
+            70,
+            24,
+        );
+        assert!(buffer.content().iter().any(|cell| cell.symbol()
+            == UiConfig::default().chat.cursor_glyph
+            && cell.style().bg == Some(UiTheme::default().blue)));
+    }
+
+    #[test]
     fn composer_shows_a_highlighted_cursor_in_insert_mode() {
-        let contact = ContactView::from_peer_id(peer_id_for_test(5));
+        let contact = contact(5);
         let draft = "a";
         let buffer = render_chat_props_buffer(
             ChatProps {
@@ -634,7 +684,7 @@ mod tests {
 
     #[test]
     fn empty_insert_composer_renders_a_cursor_without_panicking() {
-        let contact = ContactView::from_peer_id(peer_id_for_test(5));
+        let contact = contact(5);
         let buffer = render_chat_props_buffer(
             ChatProps {
                 focused: true,
@@ -656,10 +706,6 @@ mod tests {
                 .iter()
                 .any(|cell| cell.style().bg == Some(theme.blue))
         );
-    }
-
-    fn peer_id_for_test(byte: u8) -> crate::domain::identity::PeerId {
-        peer_id_from_secret(&iroh::SecretKey::from_bytes(&[byte; 32]))
     }
 
     fn message(sender: MessageSender, delivery: Option<DeliveryState>) -> MessageView {
@@ -692,7 +738,7 @@ mod tests {
     }
 
     fn render_messages(messages: &[MessageView]) -> String {
-        let contact = ContactView::from_peer_id(peer_id_for_test(5));
+        let contact = contact(5);
         render_chat_props(
             ChatProps {
                 focused: true,

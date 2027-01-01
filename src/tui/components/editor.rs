@@ -24,6 +24,12 @@ impl TextEditor {
         self.cursor
     }
 
+    pub fn with_cursor(&self) -> String {
+        let mut text = self.text.clone();
+        text.insert(self.byte_at_cursor(), '▏');
+        text
+    }
+
     /// Inserts one Unicode scalar at the cursor and advances it.
     pub(crate) fn insert(&mut self, ch: char) {
         let byte = self.byte_at_cursor();

@@ -8,8 +8,13 @@ mod chat;
 mod details;
 pub(crate) mod editor;
 mod footer;
+pub(crate) mod form;
+pub(crate) mod friend;
 pub(crate) mod overlay;
+pub(crate) mod profile;
 pub(crate) mod props;
+mod relay_policy;
+pub(crate) mod settings;
 mod sidebar;
 pub(crate) mod state;
 

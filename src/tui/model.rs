@@ -7,28 +7,28 @@
 
 use std::{collections::BTreeMap, time::Instant};
 
+pub(super) mod labels;
+
 use crate::domain::{
+    account_profile::{ProfileRole, ProfileView},
     connection::{ContactConnectionState, ContactRecovery, SelectedPath},
-    contact::Contact,
-    identity::PeerId,
-    relay::RelaySource,
+    contact::{Alias, ContactId, Grant, contact_label},
+    friend::{Address, RefreshResult, RefreshStatus},
+    identity::AccountId,
+    nostr::NostrPolicy,
+    relay::{RelaySource, SettingsRevision},
 };
 use crate::network::chat::IrohPathMode;
 use crate::protocol::MessageId;
 
-/// Identity of a contact row; the same value addresses messages and transcripts.
-pub type ContactId = PeerId;
 /// Positional identity of a relay row in the current configuration list.
 pub type RelayId = usize;
 
-/// Runtime contact row shown in the sidebar and details panel.
-///
-/// Path, address, `connected_since`, and recovery values are session diagnostics
-/// only. They are never restored from contact storage.
+/// Public diagnostics for a single active permission, never a send target.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ContactView {
-    pub peer_id: PeerId,
-    pub unread_count: usize,
+pub struct DeviceView {
+    pub grant: Grant,
+    pub(crate) role: Option<ProfileRole>,
     pub connection_state: ContactConnectionState,
     /// Observed selected transport path for the current connected session.
     pub selected_path: SelectedPath,
@@ -38,22 +38,115 @@ pub struct ContactView {
     pub recovery: ContactRecovery,
 }
 
+impl DeviceView {
+    /// The local grant number stays stable across display reordering.
+    pub fn label(&self) -> String {
+        let role = match self.role {
+            Some(ProfileRole::Primary) => "Primary",
+            Some(ProfileRole::Linked) => "Linked",
+            None => "Independent",
+        };
+        format!("{role} #{}", self.grant.id.get())
+    }
+}
+
+/// The application supplies a committed projection. The TUI owns unread counts.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ContactView {
+    id: ContactId,
+    label: String,
+    key_suffix: Option<String>,
+    pub alias: Option<Alias>,
+    pub public_name: Option<Alias>,
+    pub(crate) refresh: Option<RefreshStatus>,
+    pub address: Option<Address>,
+    pub account_id: Option<AccountId>,
+    pub devices: Vec<DeviceView>,
+    pub approval_required: bool,
+    pub unread_count: usize,
+}
+
 impl ContactView {
-    /// Creates a disconnected row with no unread messages and idle recovery.
-    pub fn from_peer_id(peer_id: PeerId) -> Self {
+    pub(crate) fn new(
+        id: ContactId,
+        alias: Option<Alias>,
+        account_id: Option<AccountId>,
+        devices: Vec<DeviceView>,
+        approval_required: bool,
+    ) -> Self {
+        assert!(
+            devices.iter().all(|device| device.grant.contact == id
+                && device.role.is_some() == account_id.is_some())
+        );
         Self {
-            peer_id,
+            id,
+            label: contact_label(id, alias.as_ref(), account_id),
+            key_suffix: None,
+            alias,
+            public_name: None,
+            refresh: None,
+            address: None,
+            account_id,
+            devices,
+            approval_required,
             unread_count: 0,
-            connection_state: ContactConnectionState::NotConnected,
-            selected_path: SelectedPath::unknown(),
-            connected_since: None,
-            recovery: ContactRecovery::idle(),
         }
     }
 
-    /// Returns the identity used to key drafts, transcripts, and sends.
+    pub(crate) fn with_profile(
+        mut self,
+        public_name: Option<Alias>,
+        address: Option<Address>,
+    ) -> Self {
+        assert!(self.account_id.is_some() || (public_name.is_none() && address.is_none()));
+        self.public_name = public_name;
+        self.address = address;
+        self
+    }
+
     pub fn id(&self) -> ContactId {
-        self.peer_id.clone()
+        self.id
+    }
+
+    pub fn connection_state(&self) -> ContactConnectionState {
+        use ContactConnectionState::*;
+        let mut state = NotConnected;
+        for device in &self.devices {
+            match device.connection_state {
+                Connected => return Connected,
+                Connecting => state = Connecting,
+                NotConnected => {}
+            }
+        }
+        state
+    }
+
+    pub fn label(&self) -> &str {
+        match (&self.alias, &self.public_name, &self.address) {
+            (None, Some(name), _) => name.as_str(),
+            (None, None, Some(Address::Verified(name))) => name,
+            _ => &self.label,
+        }
+    }
+
+    pub fn address_status(&self) -> String {
+        match &self.address {
+            Some(Address::Verified(name)) => format!("Verified · {name}"),
+            Some(Address::Unavailable(name)) => format!("Verification unavailable · {name}"),
+            None => "No address linked".into(),
+        }
+    }
+
+    pub(crate) fn name_check_status(&self) -> Option<&'static str> {
+        let cached = self.public_name.is_some();
+        Some(match (self.refresh?.result, cached) {
+            (RefreshResult::Success, true) => "Profile confirmed",
+            (RefreshResult::Success, false) => "Profile confirmed without a name",
+            (RefreshResult::Empty, true) => "No profile found · cached name stale",
+            (RefreshResult::Empty, false) => "No profile found",
+            (RefreshResult::Failure, true) => "Check failed · cached name stale",
+            (RefreshResult::Failure, false) => "Check failed",
+        })
     }
 }
 
@@ -65,12 +158,32 @@ impl ContactView {
 pub struct RelayView {
     /// Position in the configuration list, used for sidebar selection.
     pub id: RelayId,
-    /// Relay URL in the textual form Iroh accepts.
-    pub url: String,
+    /// Origin only. Routed paths never enter the displayed configuration.
+    pub origin: String,
     /// Whether the relay came from the shipped set or from the local user.
     pub source: RelaySource,
-    /// Whether the transport may use this relay.
+    /// Eligibility as this device's home relay, independent of peers' choices.
     pub enabled: bool,
+}
+
+/// A launch override stays in effect even if the user picks the saved mode again.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TransportMode {
+    Saved(IrohPathMode),
+    Temporary {
+        active: IrohPathMode,
+        saved: IrohPathMode,
+    },
+    /// Only the live endpoint is known. A restart is required to trust the file again.
+    Blocked(IrohPathMode),
+}
+
+impl TransportMode {
+    pub(crate) fn active(self) -> IrohPathMode {
+        match self {
+            Self::Saved(mode) | Self::Temporary { active: mode, .. } | Self::Blocked(mode) => mode,
+        }
+    }
 }
 
 /// Origin of one transcript row.
@@ -95,6 +208,7 @@ pub enum DeliveryState {
     Delivered,
     /// Remote runtime rejected the message with a protocol code.
     Rejected,
+    UnknownContact,
     /// No valid receipt. The peer may have received this message.
     Unconfirmed,
     /// The exchange could not start.
@@ -107,6 +221,7 @@ impl DeliveryState {
             Self::Pending => "pending",
             Self::Delivered => "delivered",
             Self::Rejected => "rejected",
+            Self::UnknownContact => "unknown_contact",
             Self::Unconfirmed => "unconfirmed",
             Self::Failed => "failed",
         }
@@ -134,18 +249,20 @@ pub struct MessageView {
 /// and never restored from storage.
 #[derive(Clone, Debug)]
 pub struct TuiData {
-    /// Local peer identity displayed and shared by the user.
-    pub own_peer_id: PeerId,
+    /// Public Nostr identity, separate from the endpoint used for chat.
+    pub profile: ProfileView,
     /// Contact rows in local configuration order.
     pub contacts: Vec<ContactView>,
     /// Relay rows in local configuration order.
     pub relays: Vec<RelayView>,
+    pub(crate) nostr: NostrPolicy,
+    pub(crate) settings_revision: SettingsRevision,
     /// Transport mode currently applied to the live endpoint.
     ///
     /// Displayed and used to build the transport menu. It is deliberately not a
     /// local expectation: the application layer only reports a mode once the
     /// endpoint has actually been rebuilt with it.
-    pub transport_mode: IrohPathMode,
+    pub transport_mode: TransportMode,
     pub chats: BTreeMap<ContactId, Vec<MessageView>>,
 }
 
@@ -156,69 +273,22 @@ impl TuiData {
     /// comes from the configuration the endpoint was actually bound with. Every
     /// session diagnostic starts empty because none of it is persisted.
     pub fn from_configuration(
-        own_peer_id: PeerId,
-        contacts: Vec<Contact>,
+        profile: ProfileView,
+        contacts: Vec<ContactView>,
         relays: Vec<RelayView>,
-        transport_mode: IrohPathMode,
+        transport_mode: TransportMode,
+        nostr: NostrPolicy,
     ) -> Self {
-        let mut data = Self::from_contacts(own_peer_id, contacts);
-        data.relays = relays;
-        data.transport_mode = transport_mode;
-        data
-    }
-
-    /// Builds a view with contacts only, used by previews and unit fixtures.
-    ///
-    /// The transport mode defaults to [`IrohPathMode::Auto`] and no relay rows are
-    /// present, matching an application state before configuration is applied.
-    pub fn from_contacts(own_peer_id: PeerId, contacts: Vec<Contact>) -> Self {
         Self {
-            own_peer_id,
-            contacts: contacts
-                .into_iter()
-                .map(|contact| {
-                    let mut view = ContactView::from_peer_id(contact.peer_id().clone());
-                    view.connection_state = ContactConnectionState::Connecting;
-                    view
-                })
-                .collect(),
-            relays: Vec::new(),
-            transport_mode: IrohPathMode::Auto,
+            profile,
+            contacts,
+            relays,
+            nostr,
+            settings_revision: SettingsRevision::default(),
+            transport_mode,
             chats: BTreeMap::new(),
         }
     }
-}
-
-/// Compact display form for sidebar and chat titles.
-pub fn short_peer_id(peer_id: &PeerId) -> String {
-    let value = peer_id.as_str();
-    let chars: Vec<char> = value.chars().collect();
-    if chars.len() < 16 {
-        return value.to_owned();
-    }
-    let first: String = chars.iter().take(8).collect();
-    let last: String = chars[chars.len() - 6..].iter().collect();
-    format!("{first}…{last}")
-}
-
-/// Middle-ellipsis truncation that keeps the value within `max_chars`.
-pub fn fit_peer_id(value: &str, max_chars: usize) -> String {
-    let chars: Vec<char> = value.chars().collect();
-    if chars.len() <= max_chars {
-        return value.to_owned();
-    }
-    if max_chars == 0 {
-        return String::new();
-    }
-    if max_chars == 1 {
-        return "…".to_owned();
-    }
-    let available = max_chars - 1;
-    let head = available.div_ceil(2);
-    let tail = available / 2;
-    let first: String = chars.iter().take(head).collect();
-    let last: String = chars[chars.len() - tail..].iter().collect();
-    format!("{first}…{last}")
 }
 
 /// Formats a Unix-millisecond timestamp as a UTC `HH:MM:SS` label.
@@ -232,30 +302,6 @@ pub fn utc_time_label(unix_ms: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::network::identity::peer_id_from_secret;
-
-    #[test]
-    fn short_peer_id_keeps_short_values_and_truncates_long_ones() {
-        let short = PeerId::from_canonical("abcdefghijklmno".into());
-        assert_eq!(short_peer_id(&short), "abcdefghijklmno");
-
-        let long = peer_id_from_secret(&iroh::SecretKey::from_bytes(&[9; 32]));
-        let compact = short_peer_id(&long);
-        assert!(compact.contains('…'));
-        assert_eq!(compact.chars().count(), 8 + 1 + 6);
-    }
-
-    #[test]
-    fn fit_peer_id_uses_available_width() {
-        let value = "890456a6bd1534a61bc194d54987895b3547f91d3293abca294ce944f06cec88";
-        assert_eq!(fit_peer_id(value, value.chars().count()), value);
-
-        let fitted = fit_peer_id(value, 31);
-        assert_eq!(fitted.chars().count(), 31);
-        assert!(fitted.contains('…'));
-        assert!(fitted.starts_with("890456a6bd153"));
-        assert!(fitted.ends_with("f06cec88"));
-    }
 
     #[test]
     fn utc_time_label_uses_utc_clock_fields_without_a_timezone_dependency() {
@@ -263,21 +309,18 @@ mod tests {
     }
 
     #[test]
-    fn from_contacts_marks_startup_contacts_as_connecting() {
-        let own = peer_id_from_secret(&iroh::SecretKey::from_bytes(&[40; 32]));
-        let peer = peer_id_from_secret(&iroh::SecretKey::from_bytes(&[41; 32]));
-        let data = TuiData::from_contacts(own.clone(), vec![Contact::new(peer.clone())]);
+    fn from_configuration_preserves_the_grouped_projection() {
+        let contact = crate::tui::tests::contact(41);
+        let account = crate::tui::tests::account_id();
+        let data = TuiData::from_configuration(
+            crate::tui::tests::profile(),
+            vec![contact.clone()],
+            Vec::new(),
+            TransportMode::Saved(IrohPathMode::Auto),
+            crate::domain::nostr::NostrPolicy::shipped(),
+        );
 
-        assert_eq!(data.own_peer_id, own);
-        assert_eq!(data.contacts.len(), 1);
-        assert_eq!(data.contacts[0].peer_id, peer);
-        assert_eq!(
-            data.contacts[0].connection_state,
-            ContactConnectionState::Connecting
-        );
-        assert_eq!(
-            ContactView::from_peer_id(peer).connection_state,
-            ContactConnectionState::NotConnected
-        );
+        assert_eq!(data.profile.account, account);
+        assert_eq!(data.contacts, vec![contact]);
     }
 }

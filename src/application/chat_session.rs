@@ -6,6 +6,16 @@
 //! while forwarding incoming messages and connection observations back to the
 //! TUI as commands.
 
+pub(super) mod contacts;
+mod friend;
+mod profile;
+mod refresh;
+mod settings;
+use super::contacts::WriteFailure as PersistError;
+use crate::storage::sqlite::Edit as ContactEdit;
+use contacts::{ContactRepository, Contacts};
+use settings::Edit;
+
 use std::time::Instant;
 
 use anyhow::Result;
@@ -17,19 +27,24 @@ use tokio::{
 
 use crate::{
     domain::{
-        connection::{ContactConnectionState, ContactRecovery},
-        contact::Contact,
+        contact::{ContactId, Grant},
         identity::PeerId,
-        relay::{RelayServer, RelaySource},
+        relay::SettingsRevision,
     },
     logging::{self, LogFields},
     network::chat::{
         ChatClient, ChatStartError, ChatTransport, ChatTransportConfig, DeliveryError,
         DeliveryReceipt, IncomingText, IrohPathMode, PeerConnectionEvent, relay_urls_from_servers,
     },
-    storage::{ContactRepository, RelayRepository},
-    tui::{ContactView, DeliveryState, RelayView, UiCommand, UiEffect},
+    storage::settings::SettingsStore,
+    tui::{DeliveryState, UiCommand, UiEffect},
 };
+
+/// Retain the grant owner until both the write and any cleanup are reported.
+enum Removal {
+    Contact(ContactId),
+    Device(Grant),
+}
 
 /// Background owner of the application's chat transport and UI bridge.
 ///
@@ -56,13 +71,10 @@ pub(crate) struct ChatSessionStartup<R> {
     /// transport mode keeps the same [`PeerId`] and leaves stored contacts valid.
     pub(crate) secret_key: SecretKey,
     /// Locally stored contacts.
-    pub(crate) contacts: Vec<Contact>,
-    /// Local relay configuration, including disabled entries.
-    pub(crate) relays: Vec<RelayServer>,
-    /// Contact persistence.
+    pub(crate) contacts: Contacts,
     pub(crate) repository: R,
-    /// Relay configuration persistence.
-    pub(crate) relay_repository: Box<dyn RelayRepository + Send + Sync>,
+    pub(crate) settings: SettingsStore,
+    pub(crate) temporary_mode: bool,
     /// Transport configuration applied on start.
     pub(crate) transport: ChatTransportConfig,
 }
@@ -81,14 +93,30 @@ impl ChatSession {
     where
         R: ContactRepository + Send + Sync + 'static,
     {
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let runtime = startup.bind(effect_rx, command_tx, shutdown_rx).await?;
+        let join = tokio::spawn(runtime.run());
+        logging::log_event("session", "chat_session_started", LogFields::default());
+        Ok(Self { shutdown_tx, join })
+    }
+}
+
+impl<R: ContactRepository> ChatSessionStartup<R> {
+    async fn bind(
+        self,
+        effect_rx: mpsc::Receiver<UiEffect>,
+        command_tx: std::sync::mpsc::Sender<UiCommand>,
+        shutdown_rx: oneshot::Receiver<()>,
+    ) -> Result<SessionRuntime<R>> {
         let ChatSessionStartup {
             secret_key,
             contacts,
-            relays,
             repository,
-            relay_repository,
+            settings,
+            temporary_mode,
             transport: config,
-        } = startup;
+        } = self;
+        let relays = settings.settings().relays();
         logging::log_event(
             "session",
             "chat_session_start_requested",
@@ -97,17 +125,14 @@ impl ChatSession {
                 .detail("path_mode", config.path_mode.as_str())
                 .detail("relay_count", relays.len().to_string()),
         );
-        let peer_ids = contacts
-            .iter()
-            .map(|contact| contact.peer_id().clone())
-            .collect::<Vec<_>>();
-        let relay_urls = relay_urls_from_servers(&relays).map_err(|error| {
+        let peer_ids = contacts.peers();
+        let relay_urls = relay_urls_from_servers(relays).map_err(|error| {
             logging::log_warn(
                 "session",
                 "chat_relay_configuration_rejected",
                 LogFields::default().error(&error),
             );
-            anyhow::Error::msg(error.to_string())
+            anyhow::Error::new(error)
         })?;
         let (transport, client, incoming_rx, connection_events_rx) =
             match ChatTransport::start_with_config(secret_key.clone(), peer_ids, config, relay_urls)
@@ -120,12 +145,16 @@ impl ChatSession {
                         "chat_transport_start_failed",
                         LogFields::default().error(&error),
                     );
-                    return Err(anyhow::Error::msg(error));
+                    return Err(anyhow::Error::new(error));
                 }
             };
         logging::log_event("session", "chat_transport_started", LogFields::default());
-        let (shutdown_tx, shutdown_rx) = oneshot::channel();
-        let runtime = SessionRuntime {
+        Ok(SessionRuntime {
+            settings_revision: SettingsRevision::default(),
+            friend: friend::FriendSession::default(),
+            profile: profile::ProfileSession::new(repository.has_publication()?),
+            refresh: refresh::RefreshSession::new(repository.has_daily_checks()?),
+            completions: tokio::task::JoinSet::new(),
             secret_key,
             transport,
             client,
@@ -134,17 +163,19 @@ impl ChatSession {
             effect_rx,
             command_tx,
             contacts,
-            relays,
             repository,
-            relay_repository,
+            settings,
+            temporary_mode,
+            blocked: None,
+            #[cfg(test)]
+            fail_bind: false,
             transport_config: config,
             shutdown_rx,
-        };
-        let join = tokio::spawn(runtime.run());
-        logging::log_event("session", "chat_session_started", LogFields::default());
-        Ok(Self { shutdown_tx, join })
+        })
     }
+}
 
+impl ChatSession {
     pub(crate) async fn shutdown(self) -> Result<()> {
         logging::log_event(
             "session",
@@ -154,8 +185,10 @@ impl ChatSession {
         let _ = self.shutdown_tx.send(());
         let result = match self.join.await {
             Ok(result) => result,
-            Err(error) if error.is_cancelled() => Ok(()),
-            Err(error) => Err(anyhow::Error::msg(error.to_string())),
+            Err(error) if error.is_cancelled() => Err(anyhow::anyhow!(
+                "Chat session cancelled before shutdown completed"
+            )),
+            Err(_) => Err(anyhow::anyhow!("Chat session task failed during shutdown")),
         };
         logging::log_event(
             "session",
@@ -180,6 +213,11 @@ enum AppliedTransport {
 /// in-memory contact and relay snapshots used for persistence decisions, and it
 /// is the single place where a transport rebuild is applied or refused.
 struct SessionRuntime<R> {
+    settings_revision: SettingsRevision,
+    friend: friend::FriendSession,
+    profile: profile::ProfileSession,
+    refresh: refresh::RefreshSession,
+    completions: tokio::task::JoinSet<Settlement>,
     /// Device secret, retained so a transport rebuild keeps the same peer id.
     secret_key: SecretKey,
     /// Live endpoint owner, replaced only by a successful rebuild.
@@ -195,17 +233,34 @@ struct SessionRuntime<R> {
     /// Synchronous command channel consumed by the TUI loop.
     command_tx: std::sync::mpsc::Sender<UiCommand>,
     /// Current persisted contact snapshot used for stale-event guards.
-    contacts: Vec<Contact>,
-    /// Local relay configuration, including disabled entries.
-    relays: Vec<RelayServer>,
-    /// Contact persistence.
+    contacts: Contacts,
     repository: R,
-    /// Relay configuration persistence.
-    relay_repository: Box<dyn RelayRepository + Send + Sync>,
+    settings: SettingsStore,
+    temporary_mode: bool,
+    /// Repeated attempts must show why settings may differ from the live endpoint.
+    blocked: Option<String>,
+    #[cfg(test)]
+    fail_bind: bool,
     /// Transport configuration currently applied to the live endpoint.
     transport_config: ChatTransportConfig,
     /// One-shot shutdown receiver for the runtime loop.
     shutdown_rx: oneshot::Receiver<()>,
+}
+
+struct Settlement {
+    peer: PeerId,
+    grant: Grant,
+    message_id: crate::protocol::MessageId,
+    delivery: DeliveryState,
+    started: Instant,
+}
+
+enum Control {
+    Shutdown,
+    Effect(UiEffect),
+    Profile(profile::Event),
+    Refresh(refresh::Event),
+    Search((crate::domain::friend::FriendId, Result<friend::Reply>)),
 }
 
 impl<R: ContactRepository> SessionRuntime<R> {
@@ -215,21 +270,71 @@ impl<R: ContactRepository> SessionRuntime<R> {
     /// returned, so the application never leaves the endpoint owner detached.
     async fn run(mut self) -> Result<()> {
         logging::log_event("session", "session_runtime_started", LogFields::default());
-        loop {
+        let outcome = loop {
             tokio::select! {
-                _ = &mut self.shutdown_rx => break,
+                // A queued cancellation wins over a simultaneously ready
+                // search or Profile result without prioritising UI over chat.
+                control = async {
+                    tokio::select! {
+                        biased;
+                        _ = &mut self.shutdown_rx => Control::Shutdown,
+                        Some(effect) = self.effect_rx.recv() => Control::Effect(effect),
+                        event = self.friend.next() => Control::Search(event),
+                        event = self.profile.next() => Control::Profile(event),
+                        event = self.refresh.next() => Control::Refresh(event),
+                    }
+                } => {
+                    let result = match control {
+                        Control::Shutdown => break match self.blocked.take() {
+                            Some(reason) => Err(anyhow::Error::msg(reason)),
+                            None => Ok(()),
+                        },
+                        Control::Effect(effect) => {
+                            let operation = match &effect {
+                                UiEffect::Friend(_) => "Update friend permissions",
+                                UiEffect::Profile(_) => "Update Profile",
+                                UiEffect::RemoveContact(_) => "Remove contact",
+                                UiEffect::RemoveDevice(_) => "Remove device",
+                                UiEffect::RetryContact(_) => "Reconnect",
+                                UiEffect::SendText { .. } => "Send message",
+                                UiEffect::SetTransportMode { .. } | UiEffect::EditIroh { .. } | UiEffect::EditNostr { .. } => "Update settings",
+                            };
+                            self.handle_effect(effect).await.map_err(|error| settings::fatal(operation, error))
+                        },
+                        Control::Search(event) => self.complete_friend(event).map_err(super::failure("Complete search", "contact verification failed")),
+                        Control::Profile(event) => self.handle_profile_event(event).map_err(super::failure("Update Profile", "could not verify publication state")),
+                        Control::Refresh(event) => self.handle_refresh(event).map_err(super::failure("Refresh names","could not verify profile state")),
+                    };
+                    if let Err(error) = result { break Err(error); }
+                    if let Err(error) = self.schedule_refresh() {
+                        break Err(super::failure("Schedule names","could not verify profile state")(error));
+                    }
+                }
                 Some(incoming) = self.incoming_rx.recv() => self.publish_incoming(incoming),
+                Some(result) = self.completions.join_next() => match result {
+                    Ok(outcome) => self.settle(outcome),
+                    Err(_) => break Err(anyhow::anyhow!("Message delivery task stopped. Delivery is unconfirmed")),
+                },
                 Some(event) = self.connection_events_rx.recv() => {
                     self.handle_connection_event(event);
                 }
-                Some(effect) = self.effect_rx.recv() => {
-                    self.handle_effect(effect).await;
-                }
-                else => break,
             }
-        }
+        };
         logging::log_event("session", "session_runtime_stopping", LogFields::default());
-        let result = self.transport.shutdown().await.map_err(anyhow::Error::msg);
+        drop(self.friend);
+        drop(self.refresh);
+        self.profile.shutdown().await;
+        let result = match (outcome, self.transport.shutdown().await) {
+            (outcome, Ok(())) => outcome,
+            (Ok(()), Err(error)) => Err(anyhow::anyhow!(
+                "Stop chat: {}",
+                super::interactive::transport(&error)
+            )),
+            (Err(error), Err(cleanup)) => Err(error.context(format!(
+                "Transport shutdown also failed: {}",
+                super::interactive::transport(&cleanup)
+            ))),
+        };
         logging::log_event(
             "session",
             "session_runtime_stopped",
@@ -249,160 +354,123 @@ impl<R: ContactRepository> SessionRuntime<R> {
                 .sent_at(incoming.sent_at_unix_ms),
         );
         self.emit(UiCommand::IncomingMessage {
-            peer_id: incoming.peer_id,
+            contact_id: incoming.grant.contact,
             message_id: incoming.message_id,
             sent_at_unix_ms: incoming.sent_at_unix_ms,
             body: incoming.body,
         });
     }
 
-    /// Forwards connection changes only for contacts still present locally.
-    ///
-    /// This guard stops a late event from resurrecting a removed contact in the
-    /// TUI after the allowlist and repository were already updated.
-    fn handle_connection_event(&self, event: PeerConnectionEvent) {
-        if !self
-            .contacts
-            .iter()
-            .any(|contact| contact.peer_id() == &event.peer_id)
-        {
-            logging::log_event(
-                "session",
-                "peer_connection_event_ignored",
-                LogFields::default()
-                    .peer(&event.peer_id)
-                    .status(event.state.as_str())
-                    .reason("unknown_or_removed_contact"),
-            );
-            return;
+    fn handle_connection_event(&mut self, event: PeerConnectionEvent) {
+        if self.contacts.observe(event) {
+            self.publish_contacts();
         }
-        self.emit(UiCommand::PeerConnectionStateChanged {
-            peer_id: event.peer_id,
-            state: event.state,
-            selected_path: event.selected_path,
-            connected_since: event.connected_since,
-            recovery: ContactRecovery {
-                dial_failures: event.dial_failures,
-                next_dial_at: event.next_dial_at,
-                last_dial_error: event.last_dial_error,
-            },
-        });
     }
 
-    async fn handle_effect(&mut self, effect: UiEffect) {
+    fn publish_contacts(&self) {
+        self.emit(UiCommand::ContactsReplaced(self.contacts.views()));
+    }
+
+    async fn handle_effect(&mut self, effect: UiEffect) -> Result<()> {
         log_ui_effect(&effect);
+        if matches!(
+            effect,
+            UiEffect::Friend(_)
+                | UiEffect::RemoveContact(_)
+                | UiEffect::RemoveDevice(_)
+                | UiEffect::EditNostr { .. }
+        ) {
+            self.refresh.yield_to_foreground();
+        }
         match effect {
-            UiEffect::PersistContact(peer_id) => {
-                self.persist_contact(peer_id).await;
-            }
-            UiEffect::RemoveContact(peer_id) => {
-                self.remove_contact(peer_id).await;
-            }
-            UiEffect::RetryContact(peer_id) => {
-                self.retry_contact(peer_id).await;
-            }
-            UiEffect::SetTransportMode(mode) => {
-                self.set_transport_mode(mode).await;
-            }
-            UiEffect::SetRelayEnabled { url, enabled } => {
-                let mut candidate = self.relays.clone();
-                if let Some(relay) = candidate.iter_mut().find(|relay| relay.url == url) {
-                    relay.enabled = enabled;
-                }
-                self.apply_relay_change(candidate).await;
-            }
-            UiEffect::AddRelay { url } => {
-                let mut candidate = self.relays.clone();
-                match normalise_relay_url(&url) {
-                    Ok(url) if candidate.iter().any(|relay| relay.url == url) => {
-                        self.emit(UiCommand::ShowStatus(
-                            "Relay is already configured".to_owned(),
-                        ));
-                    }
-                    Ok(url) => {
-                        candidate.push(RelayServer::new(url, RelaySource::User));
-                        self.apply_relay_change(candidate).await;
-                    }
-                    Err(error) => {
-                        self.emit(UiCommand::ShowStatus(format!("Invalid relay URL: {error}")));
-                    }
+            UiEffect::Friend(intent) => self.handle_friend(intent).await?,
+            UiEffect::RemoveContact(id) => {
+                match self.contacts.check_removal(&self.client, id).await {
+                    Ok(()) => self.remove(Removal::Contact(id)).await?,
+                    Err(reason) => self.emit(UiCommand::ContactStatus(id, reason.into())),
                 }
             }
-            UiEffect::RemoveRelay { url } => {
-                let mut candidate = self.relays.clone();
-                // Only user relays may be removed, mirroring the menu rule: the
-                // shipped set is restored from the binary, not deleted.
-                candidate.retain(|relay| !(relay.url == url && relay.source == RelaySource::User));
-                self.apply_relay_change(candidate).await;
+            UiEffect::RemoveDevice(grant) => {
+                if self.contacts.verified_device(grant) {
+                    self.remove(Removal::Device(grant)).await?;
+                } else {
+                    self.emit(UiCommand::ContactStatus(
+                        grant.contact,
+                        "Device permission changed".into(),
+                    ));
+                }
             }
-            UiEffect::CopyText(text) => {
-                let command = match arboard::Clipboard::new()
-                    .and_then(|mut clipboard| clipboard.set_text(text))
-                {
-                    Ok(()) => UiCommand::ShowStatus("Peer ID copied".to_owned()),
-                    Err(error) => UiCommand::ShowStatus(format!("Could not copy peer ID: {error}")),
-                };
-                self.emit(command);
+            UiEffect::RetryContact(grant) => self.retry_contact(grant).await,
+            UiEffect::SetTransportMode { revision, mode } => {
+                self.edit_settings(revision, Edit::Mode(mode)).await?
             }
-            UiEffect::SendText { peer_id, body } => {
-                self.send_text(peer_id, body).await;
+            UiEffect::EditIroh { revision, edit } => {
+                self.edit_settings(revision, Edit::Iroh(edit)).await?
+            }
+            UiEffect::EditNostr { revision, edit } => {
+                self.edit_settings(revision, Edit::Nostr(edit)).await?
+            }
+            UiEffect::Profile(intent) => self.handle_profile(intent)?,
+            UiEffect::SendText { contact_id, body } => {
+                self.send_text(contact_id, body).await;
             }
         }
+        Ok(())
     }
 
     fn emit(&self, command: UiCommand) {
         emit_command(&self.command_tx, command);
     }
 
-    async fn send_text(&self, peer_id: PeerId, body: String) {
-        let queued_body = body.clone();
+    async fn send_text(&mut self, contact_id: ContactId, body: String) {
+        let Some((peer, grant)) = self.contacts.destination(&self.client, contact_id).await else {
+            let error = if self.contacts.contains(contact_id) {
+                DeliveryError::PeerNotConnected
+            } else {
+                DeliveryError::NotAContact
+            };
+            self.emit(UiCommand::SendRejected {
+                contact_id,
+                message: send_error_message(&error).into(),
+            });
+            return;
+        };
         let request_started = Instant::now();
-        logging::log_event(
-            "session",
-            "message_send_requested",
-            LogFields::default().peer(&peer_id).body_bytes(body.len()),
-        );
-        match self.client.send_text(peer_id.clone(), body).await {
+        match self
+            .client
+            .send_text(peer.clone(), grant, body.clone())
+            .await
+        {
             Ok(handle) => {
                 let message_id = handle.message_id;
                 let sent_at_unix_ms = handle.sent_at_unix_ms;
+                assert_eq!(handle.grant, grant);
+                assert_eq!(handle.peer_id, peer);
                 logging::log_event(
                     "session",
                     "message_queue_admitted",
                     LogFields::default()
-                        .peer(&peer_id)
+                        .peer(&peer)
                         .message(&message_id)
-                        .body_bytes(queued_body.len())
+                        .body_bytes(body.len())
                         .sent_at(sent_at_unix_ms)
                         .duration(elapsed_ms(request_started)),
                 );
                 self.emit(UiCommand::OutgoingQueued {
-                    peer_id: peer_id.clone(),
+                    contact_id,
                     message_id,
                     sent_at_unix_ms,
-                    body: queued_body,
+                    body,
                 });
-                let command_tx = self.command_tx.clone();
-                let delivery_started = request_started;
-                tokio::spawn(async move {
-                    let delivery = map_delivery(handle.wait().await);
-                    logging::log_event(
-                        "session",
-                        "message_delivery_settled",
-                        LogFields::default()
-                            .peer(&peer_id)
-                            .message(&message_id)
-                            .status(delivery.as_str())
-                            .duration(elapsed_ms(delivery_started)),
-                    );
-                    emit_command(
-                        &command_tx,
-                        UiCommand::OutgoingSettled {
-                            peer_id,
-                            message_id,
-                            delivery,
-                        },
-                    );
+                self.completions.spawn(async move {
+                    let delivery = map_delivery(message_id, handle.wait().await);
+                    Settlement {
+                        peer,
+                        grant,
+                        message_id,
+                        delivery,
+                        started: request_started,
+                    }
                 });
             }
             Err(error) => {
@@ -410,212 +478,44 @@ impl<R: ContactRepository> SessionRuntime<R> {
                     "session",
                     "message_send_rejected",
                     LogFields::default()
-                        .peer(&peer_id)
+                        .peer(&peer)
                         .error(&error)
                         .duration(elapsed_ms(request_started)),
                 );
                 self.emit(UiCommand::SendRejected {
-                    peer_id,
-                    message: send_error_message(&error).to_owned(),
+                    contact_id,
+                    message: send_error_message(&error).into(),
                 });
             }
         }
     }
 
-    async fn persist_contact(&mut self, peer_id: PeerId) {
+    fn settle(&mut self, outcome: Settlement) {
+        let Settlement {
+            peer,
+            grant,
+            message_id,
+            delivery,
+            started,
+        } = outcome;
         logging::log_event(
             "session",
-            "contact_add_requested",
-            LogFields::default().peer(&peer_id),
+            "message_delivery_settled",
+            LogFields::default()
+                .peer(&peer)
+                .message(&message_id)
+                .status(delivery.as_str())
+                .duration(elapsed_ms(started)),
         );
-        let Some(candidate) = add_contact_candidate(&self.contacts, &peer_id) else {
-            self.emit(UiCommand::ContactAlreadyExists(peer_id));
-            return;
-        };
-        match replace_contacts(
-            &self.transport,
-            &self.repository,
-            &mut self.contacts,
-            candidate,
-        )
-        .await
-        {
-            Ok(applied) => {
-                logging::log_event(
-                    "session",
-                    "contact_added",
-                    LogFields::default().peer(&peer_id),
-                );
-                let mut contact = ContactView::from_peer_id(peer_id);
-                contact.connection_state = ContactConnectionState::Connecting;
-                self.emit(UiCommand::ContactAdded(contact));
-                self.report_contact_cleanup(applied);
-            }
-            Err(PersistError::Repository(error)) => {
-                logging::log_warn(
-                    "session",
-                    "contact_add_persist_failed",
-                    LogFields::default().peer(&peer_id).error(&error),
-                );
-                self.emit(UiCommand::ShowStatus(format!(
-                    "Could not save contact: {error}"
-                )));
-            }
-            Err(PersistError::Transport(error)) => {
-                logging::log_warn(
-                    "session",
-                    "contact_add_transport_update_failed",
-                    LogFields::default().peer(&peer_id).error(&error),
-                );
-                self.emit(UiCommand::ShowStatus(format!(
-                    "Contact saved. Live chat update failed: {error}"
-                )));
-            }
+        if self.contacts.peer(grant) == Some(&peer) {
+            self.contacts.settle(&peer, grant, delivery);
+            self.publish_contacts();
         }
-    }
-
-    /// Applies a new transport mode, rebuilding the endpoint when it changes.
-    ///
-    /// The mode is stored before the rebuild so the new endpoint is bound with
-    /// it, and restored when the rebuild fails, because a failed bind leaves the
-    /// previous endpoint running and therefore still using the previous mode.
-    ///
-    /// A mode that needs relays is refused up front when the configuration enables
-    /// none, so the user learns what to fix instead of reading a bind failure.
-    async fn set_transport_mode(&mut self, mode: IrohPathMode) {
-        if self.transport_config.path_mode == mode {
-            self.emit(UiCommand::ShowStatus(format!(
-                "Transport is already {}",
-                mode.display_label()
-            )));
-            return;
-        }
-        if let Some(message) = self.missing_relay_message(mode) {
-            self.emit(UiCommand::ShowStatus(message));
-            return;
-        }
-        let previous = self.transport_config.path_mode;
-        self.transport_config.path_mode = mode;
-        match self.rebuild_transport().await {
-            Ok(applied) => {
-                logging::log_event(
-                    "session",
-                    "transport_mode_applied",
-                    LogFields::default().detail("path_mode", mode.as_str()),
-                );
-                self.emit(UiCommand::TransportModeChanged(mode));
-                self.report_applied_transport(applied);
-            }
-            Err(error) => {
-                self.transport_config.path_mode = previous;
-                logging::log_warn(
-                    "session",
-                    "transport_mode_apply_failed",
-                    LogFields::default()
-                        .detail("path_mode", mode.as_str())
-                        .error(&error),
-                );
-                self.emit(UiCommand::ShowStatus(format!(
-                    "Could not change transport: {error}"
-                )));
-            }
-        }
-    }
-
-    /// Returns why `mode` cannot be applied for lack of enabled relays.
-    ///
-    /// `None` means the mode is applicable: either it does not use relays at all,
-    /// or at least one configured relay is enabled. Shared by the explicit mode
-    /// switch so the user gets one consistent explanation instead of a bind error.
-    fn missing_relay_message(&self, mode: IrohPathMode) -> Option<String> {
-        if !mode.uses_relay() || self.relays.iter().any(|relay| relay.enabled) {
-            return None;
-        }
-        Some(format!(
-            "Cannot use {} with every relay disabled; enable a relay first",
-            mode.display_label()
-        ))
-    }
-
-    /// Persists a relay configuration change and rebuilds the endpoint.
-    ///
-    /// The in-memory list is only replaced once the write succeeds, so a failed
-    /// save leaves configuration and runtime unchanged. When the rebuild fails the
-    /// list is rolled back as well: the failed bind never replaced the live
-    /// endpoint, so the previous configuration is still the one in effect.
-    ///
-    /// This is the single chokepoint for relay changes. A change that would leave
-    /// a relay-using mode without any enabled relay is refused here, before it is
-    /// persisted, so configuration, the live endpoint, and the display can never
-    /// disagree about whether a relay is available.
-    async fn apply_relay_change(&mut self, candidate: Vec<RelayServer>) {
-        if candidate == self.relays {
-            return;
-        }
-        let enabled_count = candidate.iter().filter(|relay| relay.enabled).count();
-        if enabled_count == 0 && self.transport_config.path_mode.uses_relay() {
-            logging::log_warn(
-                "session",
-                "relay_configuration_refused",
-                LogFields::default()
-                    .reason("last_enabled_relay")
-                    .detail("path_mode", self.transport_config.path_mode.as_str()),
-            );
-            self.emit(UiCommand::ShowStatus(format!(
-                "Cannot disable the last relay while the transport is {}",
-                self.transport_config.path_mode.display_label()
-            )));
-            return;
-        }
-        if let Err(error) = self.relay_repository.replace(&candidate) {
-            logging::log_warn(
-                "session",
-                "relay_configuration_persist_failed",
-                LogFields::default().error(&error),
-            );
-            self.emit(UiCommand::ShowStatus(format!(
-                "Could not save relay configuration: {error}"
-            )));
-            return;
-        }
-        let previous = std::mem::replace(&mut self.relays, candidate);
-        match self.rebuild_transport().await {
-            Ok(applied) => {
-                logging::log_event(
-                    "session",
-                    "relay_configuration_applied",
-                    LogFields::default()
-                        .detail("relay_count", self.relays.len().to_string())
-                        .detail(
-                            "enabled_count",
-                            self.relays.iter().filter(|r| r.enabled).count().to_string(),
-                        ),
-                );
-                self.publish_relays();
-                if matches!(applied, AppliedTransport::PreviousShutdownFailed(_)) {
-                    self.report_applied_transport(applied);
-                }
-            }
-            Err(error) => {
-                self.relays = previous;
-                let mut message = format!("Could not apply relay configuration: {error}");
-                if let Err(restore) = self.relay_repository.replace(&self.relays) {
-                    message = format!("Could not restore saved relays: {restore}. {message}");
-                    logging::log_warn(
-                        "session",
-                        "relay_configuration_rollback_persist_failed",
-                        LogFields::default().error(&restore),
-                    );
-                }
-                logging::log_warn(
-                    "session",
-                    "relay_configuration_apply_failed",
-                    LogFields::default().error(&error),
-                );
-                self.publish_relays();
-                self.emit(UiCommand::ShowStatus(message));
-            }
-        }
+        self.emit(UiCommand::OutgoingSettled {
+            contact_id: grant.contact,
+            message_id,
+            delivery,
+        });
     }
 
     /// Binds a new endpoint for the current transport configuration.
@@ -631,28 +531,35 @@ impl<R: ContactRepository> SessionRuntime<R> {
     /// the swap itself because the previous endpoint is closed immediately after,
     /// and the previous endpoint is unusable for new work the moment it is
     /// replaced.
-    async fn rebuild_transport(&mut self) -> Result<AppliedTransport, ChatStartError> {
-        let peer_ids = self
-            .contacts
-            .iter()
-            .map(|contact| contact.peer_id().clone())
-            .collect::<Vec<_>>();
-        let relay_urls = relay_urls_from_servers(&self.relays)?;
+    async fn rebuild_transport(
+        &mut self,
+        mode: IrohPathMode,
+    ) -> Result<AppliedTransport, ChatStartError> {
+        let config = ChatTransportConfig {
+            path_mode: mode,
+            ..self.transport_config
+        };
+        #[cfg(test)]
+        if self.fail_bind {
+            let peer = self.secret_key.public().to_string();
+            return Err(ChatStartError::Bind(format!(
+                "injected bind failure: {peer} ({})",
+                &peer[..8]
+            )));
+        }
+        let peer_ids = self.contacts.peers();
+        let relay_urls = relay_urls_from_servers(self.settings.settings().relays())?;
         logging::log_event(
             "session",
             "transport_rebuild_requested",
             LogFields::default()
-                .detail("path_mode", self.transport_config.path_mode.as_str())
+                .detail("path_mode", mode.as_str())
                 .detail("relay_count", relay_urls.len().to_string()),
         );
         let (transport, client, incoming_rx, connection_events_rx) =
-            ChatTransport::start_with_config(
-                self.secret_key.clone(),
-                peer_ids,
-                self.transport_config,
-                relay_urls,
-            )
-            .await?;
+            ChatTransport::start_with_config(self.secret_key.clone(), peer_ids, config, relay_urls)
+                .await?;
+        self.transport_config = config;
         let previous = std::mem::replace(&mut self.transport, transport);
         self.client = client;
         // The sender may already hold a receipt for each buffered message.
@@ -663,6 +570,10 @@ impl<R: ContactRepository> SessionRuntime<R> {
         }
         self.incoming_rx = incoming_rx;
         self.connection_events_rx = connection_events_rx;
+        self.contacts.reset_connections();
+        if self.contacts.len() > 0 {
+            self.publish_contacts();
+        }
         let applied = if let Err(error) = previous.shutdown().await {
             logging::log_warn(
                 "session",
@@ -681,127 +592,97 @@ impl<R: ContactRepository> SessionRuntime<R> {
         Ok(applied)
     }
 
-    fn report_applied_transport(&self, applied: AppliedTransport) {
-        let mode = self.transport_config.path_mode.display_label();
-        let message = match applied {
-            AppliedTransport::Clean => format!("Transport: {mode}"),
-            AppliedTransport::PreviousShutdownFailed(error) => {
-                format!("{mode} active. Previous transport: {error}")
-            }
-        };
-        self.emit(UiCommand::ShowStatus(message));
-    }
-
-    /// Publishes the current relay configuration to the TUI.
-    fn publish_relays(&self) {
-        self.emit(UiCommand::RelaysReplaced(
-            self.relays
-                .iter()
-                .enumerate()
-                .map(|(id, relay)| RelayView {
-                    id,
-                    url: relay.url.clone(),
-                    source: relay.source,
-                    enabled: relay.enabled,
-                })
-                .collect(),
-        ));
-    }
-
     /// Requests recovery even if a primary still exists. Connection events
     /// report the outcome separately from acceptance of the request.
-    async fn retry_contact(&self, peer_id: PeerId) {
-        logging::log_event(
-            "session",
-            "contact_reconnect_requested",
-            LogFields::default().peer(&peer_id),
-        );
-        match self.client.request_dial(&peer_id).await {
-            Ok(()) => self.emit(UiCommand::ShowStatus("Reconnect requested".to_owned())),
+    async fn retry_contact(&self, grant: Grant) {
+        let Some(peer_id) = self.contacts.peer(grant) else {
+            self.emit(UiCommand::ContactStatus(
+                grant.contact,
+                "Device permission changed".into(),
+            ));
+            return;
+        };
+        match self.client.request_dial(peer_id, grant).await {
+            Ok(()) => self.emit(UiCommand::ContactStatus(
+                grant.contact,
+                "Reconnect requested".to_owned(),
+            )),
             Err(error) => {
                 logging::log_warn(
                     "session",
                     "contact_reconnect_rejected",
-                    LogFields::default().peer(&peer_id).error(&error),
+                    LogFields::default().peer(peer_id).error(&error),
                 );
                 let message = match error {
                     DeliveryError::NotAContact => "Contact is not available",
                     DeliveryError::PeerNotConnected => "Contact session is not ready",
                     _ => "Could not start a reconnect",
                 };
-                self.emit(UiCommand::ShowStatus(message.to_owned()));
+                self.emit(UiCommand::ContactStatus(grant.contact, message.to_owned()));
             }
         }
     }
 
-    async fn remove_contact(&mut self, peer_id: PeerId) {
-        logging::log_event(
-            "session",
-            "contact_remove_requested",
-            LogFields::default().peer(&peer_id),
-        );
-        let Some(candidate) = remove_contact_candidate(&self.contacts, &peer_id) else {
-            self.emit(UiCommand::ShowStatus(
-                "Contact was already removed".to_owned(),
-            ));
-            return;
+    async fn remove(&mut self, removal: Removal) -> Result<()> {
+        let (contact, edit, target) = match removal {
+            Removal::Device(grant) => (grant.contact, ContactEdit::Remove(grant.id), "device"),
+            Removal::Contact(id) => (id, ContactEdit::RemoveContact(id), "contact"),
         };
-        if self.client.connection_state(&peer_id).await == Some(ContactConnectionState::Connecting)
-        {
-            self.emit(UiCommand::ShowStatus(
-                "Contact cannot be removed while connection check is in progress".to_owned(),
-            ));
-            return;
-        }
         match replace_contacts(
             &self.transport,
-            &self.repository,
+            &mut self.repository,
             &mut self.contacts,
-            candidate,
+            |repository| repository.apply(edit),
         )
         .await
         {
             Ok(applied) => {
-                logging::log_event(
-                    "session",
-                    "contact_removed",
-                    LogFields::default().peer(&peer_id),
-                );
-                self.emit(UiCommand::ContactRemoved(peer_id));
-                self.report_contact_cleanup(applied);
+                self.invalidate_friend("Contacts changed. Search again");
+                self.publish_contacts();
+                let warnings = applied.warnings(|error| {
+                    format!(
+                        "Verified saved change after write error: {}",
+                        contact_write_error(error)
+                    )
+                });
+                if !warnings.is_empty() {
+                    self.emit(UiCommand::ContactStatus(
+                        contact,
+                        format!("Contacts updated. {}", warnings.join(" ")),
+                    ));
+                }
             }
-            Err(PersistError::Repository(error)) => {
+            Err(PersistError::Unchanged(error)) => {
                 logging::log_warn(
                     "session",
-                    "contact_remove_persist_failed",
-                    LogFields::default().peer(&peer_id).error(&error),
+                    "contact_edit_failed",
+                    LogFields::default().error(&error),
                 );
-                self.emit(UiCommand::ShowStatus(format!(
-                    "Could not remove contact: {error}"
-                )));
+                self.emit(UiCommand::ContactStatus(
+                    contact,
+                    format!("Could not remove {target}: {}", contact_write_error(&error)),
+                ));
             }
-            Err(PersistError::Transport(error)) => {
-                logging::log_warn(
-                    "session",
-                    "contact_remove_transport_update_failed",
-                    LogFields::default().peer(&peer_id).error(&error),
-                );
-                self.emit(UiCommand::ShowStatus(format!(
-                    "Contact removed from storage. Live chat update failed: {error}"
-                )));
-            }
+            Err(PersistError::Stop(error)) => return Err(error),
         }
+        Ok(())
     }
+}
 
-    fn report_contact_cleanup(&self, applied: AppliedTransport) {
-        if let AppliedTransport::PreviousShutdownFailed(error) = applied {
-            logging::log_warn(
-                "session",
-                "contact_cleanup_failed",
-                LogFields::default().error(&error),
-            );
-            self.emit(UiCommand::ShowStatus(format!("Contacts updated. {error}")));
+impl ContactUpdate {
+    fn warnings(self, describe_write: impl FnOnce(&anyhow::Error) -> String) -> Vec<String> {
+        let mut warnings = Vec::new();
+        if let Some(error) = self.write_warning {
+            logging::log_warn("session", "contact_write_reconciled", LogFields::default());
+            warnings.push(describe_write(&error));
         }
+        if let AppliedTransport::PreviousShutdownFailed(_) = self.transport {
+            logging::log_warn("session", "contact_cleanup_failed", LogFields::default());
+            warnings.push(
+                "Previous session cleanup failed. Updated permissions remain in force".into(),
+            );
+        }
+        warnings
     }
 }
 
@@ -812,22 +693,16 @@ fn emit_command(command_tx: &std::sync::mpsc::Sender<UiCommand>, command: UiComm
     }
 }
 
-/// Validates and canonicalises a relay URL entered by the local user.
-///
-/// Parsing through Iroh's relay URL type guarantees the stored value is one the
-/// transport can actually use, and returning its display form keeps a single
-/// canonical spelling in configuration so duplicate detection by URL works.
-fn normalise_relay_url(input: &str) -> Result<String, String> {
-    let trimmed = input.trim();
-    if trimmed.is_empty() {
-        return Err("relay URL must not be empty".to_owned());
-    }
-    crate::network::chat::parse_public_relay_url(trimmed).map(|url| url.to_string())
-}
-
-fn map_delivery(result: Result<DeliveryReceipt, DeliveryError>) -> DeliveryState {
+fn map_delivery(
+    expected: crate::protocol::MessageId,
+    result: Result<DeliveryReceipt, DeliveryError>,
+) -> DeliveryState {
     match result {
+        Ok(receipt) if receipt.message_id != expected => DeliveryState::Unconfirmed,
         Ok(_) => DeliveryState::Delivered,
+        Err(DeliveryError::Rejected(crate::protocol::RejectionCode::UnknownContact)) => {
+            DeliveryState::UnknownContact
+        }
         Err(DeliveryError::Rejected(_)) => DeliveryState::Rejected,
         // After admission these errors can all interrupt an exchange after
         // publication at the peer. Neither timeout nor teardown carries a
@@ -866,35 +741,20 @@ fn send_error_message(error: &DeliveryError) -> &'static str {
 
 fn log_ui_effect(effect: &UiEffect) {
     let (event, fields) = match effect {
-        UiEffect::PersistContact(peer_id) => (
-            "ui_effect_persist_contact",
-            LogFields::default().peer(peer_id),
-        ),
-        UiEffect::RemoveContact(peer_id) => (
-            "ui_effect_remove_contact",
-            LogFields::default().peer(peer_id),
-        ),
-        UiEffect::RetryContact(peer_id) => (
-            "ui_effect_retry_contact",
-            LogFields::default().peer(peer_id),
-        ),
-        UiEffect::SetTransportMode(mode) => (
+        UiEffect::Friend(_) => ("ui_effect_friend", LogFields::default()),
+        UiEffect::Profile(_) => ("ui_effect_profile", LogFields::default()),
+        UiEffect::RemoveContact(_) => ("ui_effect_remove_contact", LogFields::default()),
+        UiEffect::RemoveDevice(_) => ("ui_effect_remove_device", LogFields::default()),
+        UiEffect::RetryContact(_) => ("ui_effect_retry_contact", LogFields::default()),
+        UiEffect::SetTransportMode { mode, .. } => (
             "ui_effect_set_transport_mode",
             LogFields::default().detail("path_mode", mode.as_str()),
         ),
-        UiEffect::SetRelayEnabled { enabled, .. } => (
-            "ui_effect_set_relay_enabled",
-            LogFields::default().detail("enabled", enabled.to_string()),
-        ),
-        UiEffect::AddRelay { .. } => ("ui_effect_add_relay", LogFields::default()),
-        UiEffect::RemoveRelay { .. } => ("ui_effect_remove_relay", LogFields::default()),
-        UiEffect::CopyText(text) => (
-            "ui_effect_copy_text",
-            LogFields::default().detail("text_bytes", text.len().to_string()),
-        ),
-        UiEffect::SendText { peer_id, body } => (
+        UiEffect::EditIroh { .. } => ("ui_effect_edit_iroh", LogFields::default()),
+        UiEffect::EditNostr { .. } => ("ui_effect_edit_nostr", LogFields::default()),
+        UiEffect::SendText { body, .. } => (
             "ui_effect_send_text",
-            LogFields::default().peer(peer_id).body_bytes(body.len()),
+            LogFields::default().body_bytes(body.len()),
         ),
     };
     logging::log_event("session", event, fields);
@@ -902,89 +762,67 @@ fn log_ui_effect(effect: &UiEffect) {
 
 fn log_ui_command(command: &UiCommand) {
     let (event, fields) = match command {
-        UiCommand::ContactAdded(contact) => (
-            "ui_command_contact_added",
-            LogFields::default().peer(&contact.peer_id),
-        ),
-        UiCommand::ContactAlreadyExists(peer_id) => (
-            "ui_command_contact_already_exists",
-            LogFields::default().peer(peer_id),
-        ),
-        UiCommand::ContactRemoved(peer_id) => (
-            "ui_command_contact_removed",
-            LogFields::default().peer(peer_id),
+        UiCommand::Friend(_) => ("ui_command_friend", LogFields::default()),
+        UiCommand::Profile(_) => ("ui_command_profile", LogFields::default()),
+        UiCommand::ContactsReplaced(rows) => (
+            "ui_command_contacts_replaced",
+            LogFields::default().contacts(rows.len()),
         ),
         UiCommand::OutgoingQueued {
-            peer_id,
             message_id,
-            sent_at_unix_ms,
             body,
+            sent_at_unix_ms,
+            ..
         } => (
             "ui_command_outgoing_queued",
             LogFields::default()
-                .peer(peer_id)
                 .message(message_id)
                 .body_bytes(body.len())
                 .sent_at(*sent_at_unix_ms),
         ),
         UiCommand::OutgoingSettled {
-            peer_id,
             message_id,
             delivery,
+            ..
         } => (
             "ui_command_outgoing_settled",
             LogFields::default()
-                .peer(peer_id)
                 .message(message_id)
                 .status(delivery.as_str()),
         ),
-        UiCommand::SendRejected { peer_id, message } => (
+        UiCommand::SendRejected { message, .. } => (
             "ui_command_send_rejected",
-            LogFields::default()
-                .peer(peer_id)
-                .detail("message_bytes", message.len().to_string()),
+            LogFields::default().detail("message_bytes", message.len().to_string()),
         ),
         UiCommand::IncomingMessage {
-            peer_id,
             message_id,
-            sent_at_unix_ms,
             body,
+            sent_at_unix_ms,
+            ..
         } => (
             "ui_command_incoming_message",
             LogFields::default()
-                .peer(peer_id)
                 .message(message_id)
                 .body_bytes(body.len())
                 .sent_at(*sent_at_unix_ms),
         ),
-        UiCommand::ShowStatus(message) => (
+        UiCommand::SettingsBlocked(message) => (
+            "ui_command_settings_blocked",
+            LogFields::default().detail("message_bytes", message.len().to_string()),
+        ),
+        UiCommand::SettingsError(message) => (
+            "ui_command_settings_error",
+            LogFields::default().detail("message_bytes", message.len().to_string()),
+        ),
+        UiCommand::ShowStatus(message) | UiCommand::ContactStatus(_, message) => (
             "ui_command_show_status",
             LogFields::default().detail("message_bytes", message.len().to_string()),
         ),
-        UiCommand::RelaysReplaced(relays) => (
-            "ui_command_relays_replaced",
+        UiCommand::SettingsApplied { relays, .. } => (
+            "ui_command_settings_applied",
             LogFields::default().detail("relay_count", relays.len().to_string()),
         ),
-        UiCommand::TransportModeChanged(mode) => (
-            "ui_command_transport_mode_changed",
-            LogFields::default().detail("path_mode", mode.as_str()),
-        ),
-        UiCommand::ClearChat(contact_id) => (
-            "ui_command_clear_chat",
-            LogFields::default().peer(contact_id),
-        ),
-        UiCommand::PeerConnectionStateChanged {
-            peer_id,
-            state,
-            selected_path,
-            ..
-        } => (
-            "ui_command_peer_connection_state_changed",
-            LogFields::default()
-                .peer(peer_id)
-                .status(state.as_str())
-                .detail("path_kind", selected_path.kind.as_str()),
-        ),
+        UiCommand::ClearChat(_) => ("ui_command_clear_chat", LogFields::default()),
     };
     logging::log_event("session", event, fields);
 }
@@ -997,52 +835,62 @@ fn elapsed_ms(started_at: Instant) -> u64 {
         .unwrap_or(u64::MAX)
 }
 
-fn add_contact_candidate(contacts: &[Contact], peer_id: &PeerId) -> Option<Vec<Contact>> {
-    if contacts.iter().any(|contact| contact.peer_id() == peer_id) {
-        return None;
-    }
-    let mut candidate = contacts.to_vec();
-    candidate.push(Contact::new(peer_id.clone()));
-    Some(candidate)
+fn contact_write_error(error: &anyhow::Error) -> String {
+    super::interactive::cause(error, "storage write failed")
 }
 
-fn remove_contact_candidate(contacts: &[Contact], peer_id: &PeerId) -> Option<Vec<Contact>> {
-    let candidate = contacts
-        .iter()
-        .filter(|contact| contact.peer_id() != peer_id)
-        .cloned()
-        .collect::<Vec<_>>();
-    (candidate.len() != contacts.len()).then_some(candidate)
-}
-
-enum PersistError {
-    Repository(anyhow::Error),
-    Transport(ChatStartError),
+struct ContactUpdate {
+    transport: AppliedTransport,
+    write_warning: Option<anyhow::Error>,
 }
 
 async fn replace_contacts<R: ContactRepository>(
     transport: &ChatTransport,
-    repository: &R,
-    contacts: &mut Vec<Contact>,
-    candidate: Vec<Contact>,
-) -> Result<AppliedTransport, PersistError> {
-    repository
-        .replace(&candidate)
-        .map_err(PersistError::Repository)?;
-    let applied = match transport
-        .replace_contacts(candidate.iter().map(|contact| contact.peer_id().clone()))
+    repository: &mut R,
+    contacts: &mut Contacts,
+    edit: impl FnOnce(&mut R) -> Result<(Contacts, Option<anyhow::Error>), PersistError>,
+) -> Result<ContactUpdate, PersistError> {
+    let (result, cleanup) = transport
+        .edit_contacts(|| {
+            let result = edit(repository);
+            let peers = match &result {
+                Ok((committed, _)) => committed.peers(),
+                Err(PersistError::Unchanged(_)) => contacts.peers(),
+                Err(PersistError::Stop(_)) => Vec::new(),
+            };
+            (result, peers)
+        })
         .await
-    {
+        .map_err(|error| PersistError::Stop(error.into()))?;
+    let (candidate, write_warning) = match (result, &cleanup) {
+        (Err(PersistError::Stop(error)), Err(cleanup)) => {
+            return Err(PersistError::Stop(
+                error.context(format!("Chat isolation cleanup failed: {cleanup}")),
+            ));
+        }
+        (result, _) => result?,
+    };
+    let applied = match cleanup {
         Ok(()) => AppliedTransport::Clean,
         Err(error @ ChatStartError::Shutdown(_)) => AppliedTransport::PreviousShutdownFailed(error),
-        Err(error) => return Err(PersistError::Transport(error)),
+        Err(error) => {
+            return Err(PersistError::Stop(anyhow::Error::new(error).context(
+                "Chat stopped. Contacts saved but live permissions could not be updated",
+            )));
+        }
     };
-    *contacts = candidate;
-    Ok(applied)
+    contacts.replace(candidate);
+    Ok(ContactUpdate {
+        transport: applied,
+        write_warning,
+    })
 }
 
 #[cfg(test)]
 mod tests {
+    mod configuration;
+    mod routing;
+    use configuration::visible_settings;
     use std::sync::Mutex;
     use std::time::Duration;
 
@@ -1050,54 +898,109 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::*;
-    use crate::network::identity::peer_id_from_secret;
+    use crate::{
+        application::contacts::ContactBook,
+        domain::{
+            connection::ContactConnectionState,
+            contact::{Contact, GrantId},
+            relay::{IrohEdit, RelayServer, RelaySource},
+        },
+        network::identity::peer_id_from_secret,
+        storage::{ProfileLock, StorageProfile, settings::SettingsPaths},
+    };
+
+    fn initial_mode(mode: IrohPathMode) -> UiEffect {
+        UiEffect::SetTransportMode {
+            revision: SettingsRevision::default(),
+            mode,
+        }
+    }
+
+    fn initial_iroh(edit: IrohEdit) -> UiEffect {
+        UiEffect::EditIroh {
+            revision: SettingsRevision::default(),
+            edit,
+        }
+    }
+
+    pub(super) fn grant() -> Grant {
+        Grant {
+            contact: ContactId::new(1).unwrap(),
+            id: GrantId::new(1).unwrap(),
+        }
+    }
+
+    fn independent(contacts: &[Contact]) -> Contacts {
+        match contacts {
+            [] => Contacts::default(),
+            [only] => contacts::tests::device(only.peer_id().clone(), grant()),
+            _ => panic!("single-device fixture"),
+        }
+    }
 
     #[derive(Default)]
     struct MemoryContactRepository {
         contacts: Mutex<Vec<Contact>>,
         fail_replace: Mutex<bool>,
+        fail_commit_report: bool,
+        fail_reload: bool,
     }
 
     impl ContactRepository for MemoryContactRepository {
-        fn load(&self) -> Result<Vec<Contact>> {
-            Ok(self.contacts.lock().expect("contacts lock").clone())
+        fn book(&mut self) -> &mut ContactBook {
+            panic!("use a disposable profile for account operations")
         }
-
-        fn replace(&self, contacts: &[Contact]) -> Result<()> {
+        fn has_publication(&self) -> Result<bool> {
+            Ok(false)
+        }
+        fn has_daily_checks(&self) -> Result<bool> {
+            Ok(false)
+        }
+        fn apply(
+            &mut self,
+            edit: ContactEdit,
+        ) -> Result<(Contacts, Option<anyhow::Error>), PersistError> {
             if *self.fail_replace.lock().expect("fail flag lock") {
-                anyhow::bail!("simulated replace failure");
+                return Err(PersistError::Unchanged(
+                    anyhow::anyhow!("simulated replace failure\x1b[2J\n")
+                        .context("could not save contact decisions"),
+                ));
             }
-            *self.contacts.lock().expect("contacts lock") = contacts.to_vec();
-            Ok(())
+            let mut contacts = self.contacts.lock().unwrap();
+            match edit {
+                ContactEdit::RemoveContact(_) => contacts.clear(),
+                _ => panic!("unexpected memory fixture edit"),
+            }
+            if self.fail_reload {
+                return Err(PersistError::Stop(anyhow::anyhow!(
+                    "simulated verification failure"
+                )));
+            }
+            Ok((
+                independent(&contacts),
+                self.fail_commit_report
+                    .then(|| anyhow::anyhow!("simulated commit failure")),
+            ))
         }
     }
 
-    /// In-memory relay configuration store for session tests.
-    #[derive(Default)]
-    struct MemoryRelayRepository {
-        relays: Mutex<Vec<RelayServer>>,
+    fn settings_in(directory: &std::path::Path) -> SettingsStore {
+        SettingsPaths::new(StorageProfile::DevFile, directory)
+            .unwrap()
+            .adopt(ProfileLock::acquire(directory).unwrap().into())
+            .unwrap()
     }
 
-    impl RelayRepository for MemoryRelayRepository {
-        fn load(&self) -> Result<Vec<RelayServer>> {
-            Ok(self.relays.lock().expect("relays lock").clone())
-        }
-
-        fn replace(&self, relays: &[RelayServer]) -> Result<()> {
-            *self.relays.lock().expect("relays lock") = relays.to_vec();
-            Ok(())
-        }
+    fn test_settings() -> SettingsStore {
+        let directory = tempfile::tempdir().unwrap();
+        let mut settings = settings_in(directory.path());
+        settings.keep_directory(directory);
+        settings
     }
 
-    /// Builds a startup value for tests that do not care about relay config.
-    /// Builds a startup value for tests that do not care about relay config.
-    ///
-    /// The relay set mirrors what production loads: the shipped relays, all
-    /// enabled. A test that needs a different set builds its own startup so the
-    /// difference is visible at the site that depends on it.
     fn startup_for_test<R>(
         secret: SecretKey,
-        contacts: Vec<Contact>,
+        contacts: Contacts,
         repository: R,
     ) -> ChatSessionStartup<R>
     where
@@ -1106,9 +1009,9 @@ mod tests {
         ChatSessionStartup {
             secret_key: secret,
             contacts,
-            relays: crate::domain::relay::built_in_relays(),
             repository,
-            relay_repository: Box::<MemoryRelayRepository>::default(),
+            settings: test_settings(),
+            temporary_mode: false,
             transport: ChatTransportConfig {
                 dial_timeout: Duration::from_millis(100),
                 ..Default::default()
@@ -1126,19 +1029,18 @@ mod tests {
     where
         R: ContactRepository + Send + Sync + 'static,
     {
-        ChatSessionStartup {
-            relays,
-            transport: ChatTransportConfig {
-                path_mode,
-                dial_timeout: Duration::from_millis(100),
-                ..Default::default()
-            },
-            ..startup_for_test(secret, Vec::new(), repository)
-        }
+        let mut startup = startup_for_test(secret, Contacts::default(), repository);
+        let policy = startup
+            .settings
+            .settings()
+            .with_policy(path_mode, relays)
+            .unwrap();
+        startup.settings.save(policy).unwrap();
+        startup.transport.path_mode = path_mode;
+        startup
     }
 
     struct SessionFixture {
-        bob_id: PeerId,
         effects: mpsc::Sender<UiEffect>,
         commands: std::sync::mpsc::Receiver<UiCommand>,
         session: ChatSession,
@@ -1149,7 +1051,11 @@ mod tests {
         let (_effect_tx, effect_rx) = mpsc::channel(8);
         let (command_tx, _command_rx) = std::sync::mpsc::channel();
         ChatSession::start(
-            startup_for_test(secret, Vec::new(), MemoryContactRepository::default()),
+            startup_for_test(
+                secret,
+                Contacts::default(),
+                MemoryContactRepository::default(),
+            ),
             effect_rx,
             command_tx,
         )
@@ -1168,14 +1074,13 @@ mod tests {
         let (effects, effect_rx) = mpsc::channel(8);
         let (command_tx, commands) = std::sync::mpsc::channel();
         let session = ChatSession::start(
-            startup_for_test(secret, contacts, repository),
+            startup_for_test(secret, independent(&contacts), repository),
             effect_rx,
             command_tx,
         )
         .await
         .unwrap();
         SessionFixture {
-            bob_id: peer,
             effects,
             commands,
             session,
@@ -1193,8 +1098,14 @@ mod tests {
     }
 
     async fn connected_sessions() -> ConnectedPair {
-        let alice_secret = SecretKey::from_bytes(&[66; 32]);
-        let bob_secret = SecretKey::from_bytes(&[67; 32]);
+        connect_pair(SecretKey::generate(), SecretKey::generate(), grant()).await
+    }
+
+    async fn connect_pair(
+        alice_secret: SecretKey,
+        bob_secret: SecretKey,
+        bob_grant: Grant,
+    ) -> ConnectedPair {
         let alice_id = peer_id_from_secret(&alice_secret);
         let bob_id = peer_id_from_secret(&bob_secret);
 
@@ -1224,17 +1135,17 @@ mod tests {
             .unwrap();
         connect_routes(&alice_transport, &bob_transport).await;
         bob_transport
-            .replace_contacts([alice_id.clone()])
+            .replace_contacts([(alice_id.clone(), grant())])
             .await
             .unwrap();
         alice_transport
-            .replace_contacts([bob_id.clone()])
+            .replace_contacts([(bob_id.clone(), bob_grant)])
             .await
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
-        while alice_client.connection_state(&bob_id).await
+        while alice_client.connection_state(&bob_id, bob_grant).await
             != Some(ContactConnectionState::Connected)
-            || bob_client.connection_state(&alice_id).await
+            || bob_client.connection_state(&alice_id, grant()).await
                 != Some(ContactConnectionState::Connected)
         {
             assert!(
@@ -1252,6 +1163,10 @@ mod tests {
             ..Default::default()
         };
         let runtime = SessionRuntime {
+            settings_revision: SettingsRevision::default(),
+            friend: friend::FriendSession::default(),
+            profile: profile::ProfileSession::new(false),
+            refresh: refresh::RefreshSession::new(false),
             secret_key: alice_secret,
             transport: alice_transport,
             client: alice_client,
@@ -1259,10 +1174,13 @@ mod tests {
             connection_events_rx: alice_connection_events,
             effect_rx,
             command_tx,
-            contacts: vec![Contact::new(bob_id.clone())],
-            relays: Vec::new(),
+            contacts: contacts::tests::device(bob_id, bob_grant),
+            completions: Default::default(),
             repository,
-            relay_repository: Box::<MemoryRelayRepository>::default(),
+            settings: test_settings(),
+            temporary_mode: false,
+            blocked: None,
+            fail_bind: false,
             transport_config: ChatTransportConfig {
                 dial_timeout: Duration::from_secs(5),
                 ..Default::default()
@@ -1280,7 +1198,7 @@ mod tests {
         }
     }
 
-    async fn connect_routes(alice: &ChatTransport, bob: &ChatTransport) {
+    pub(super) async fn connect_routes(alice: &ChatTransport, bob: &ChatTransport) {
         let alice_addr = direct_loopback_addr(alice).await;
         let bob_addr = direct_loopback_addr(bob).await;
         alice
@@ -1311,7 +1229,7 @@ mod tests {
         }
     }
 
-    async fn recv_command(commands: &std::sync::mpsc::Receiver<UiCommand>) -> UiCommand {
+    pub(super) async fn recv_command(commands: &std::sync::mpsc::Receiver<UiCommand>) -> UiCommand {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
             match commands.try_recv() {
@@ -1335,7 +1253,7 @@ mod tests {
     ) -> UiCommand {
         loop {
             let command = recv_command(commands).await;
-            if !matches!(command, UiCommand::PeerConnectionStateChanged { .. }) {
+            if !matches!(command, UiCommand::ContactsReplaced(_)) {
                 return command;
             }
         }
@@ -1347,27 +1265,6 @@ mod tests {
         session.shutdown().await.unwrap();
     }
 
-    /// Relay URLs must be validated in the TUI and canonicalised in the session.
-    #[test]
-    fn relay_url_normalisation_accepts_valid_and_rejects_invalid_input() {
-        assert_eq!(
-            normalise_relay_url("  https://relay.example.test.  ").unwrap(),
-            "https://relay.example.test./"
-        );
-        assert!(normalise_relay_url("").is_err());
-        assert!(normalise_relay_url("   ").is_err());
-        assert!(normalise_relay_url("not a url").is_err());
-        for unsafe_url in [
-            "https://name:private@relay.example.test/prefix",
-            "https://relay.example.test/?token=private",
-            "https://relay.example.test/#private",
-            "file:///private",
-        ] {
-            let error = normalise_relay_url(unsafe_url).unwrap_err();
-            assert!(!error.contains("private"));
-        }
-    }
-
     /// Changing the transport mode must rebuild the endpoint and report the
     /// mode the new endpoint was actually bound with.
     #[tokio::test]
@@ -1376,30 +1273,17 @@ mod tests {
 
         fixture
             .effects
-            .send(UiEffect::SetTransportMode(IrohPathMode::RelayOnly))
+            .send(initial_mode(IrohPathMode::RelayOnly))
             .await
             .unwrap();
 
-        let mut applied = false;
-        let mut status = false;
-        for _ in 0..8 {
-            match recv_non_connection_command(&fixture.commands).await {
-                UiCommand::TransportModeChanged(mode) => {
-                    assert_eq!(mode, IrohPathMode::RelayOnly);
-                    applied = true;
-                }
-                UiCommand::ShowStatus(message) => {
-                    assert!(message.contains("Relay only"), "{message}");
-                    status = true;
-                }
-                _ => {}
+        assert!(matches!(
+            recv_non_connection_command(&fixture.commands).await,
+            UiCommand::SettingsApplied {
+                transport_mode: crate::tui::TransportMode::Saved(IrohPathMode::RelayOnly),
+                ..
             }
-            if applied && status {
-                break;
-            }
-        }
-        assert!(applied, "the applied transport mode must be reported");
-        assert!(status, "the user must see which mode is active");
+        ));
 
         fixture.session.shutdown().await.unwrap();
     }
@@ -1410,10 +1294,14 @@ mod tests {
         let fixture = session_with_contact().await;
         fixture
             .effects
-            .send(UiEffect::SetTransportMode(IrohPathMode::Auto))
+            .send(initial_mode(IrohPathMode::Auto))
             .await
             .unwrap();
 
+        assert!(matches!(
+            recv_non_connection_command(&fixture.commands).await,
+            UiCommand::SettingsApplied { .. }
+        ));
         let command = recv_non_connection_command(&fixture.commands).await;
         match command {
             UiCommand::ShowStatus(message) => assert!(message.contains("already"), "{message}"),
@@ -1427,28 +1315,22 @@ mod tests {
     #[tokio::test]
     async fn adding_a_relay_publishes_the_updated_configuration() {
         let fixture = session_with_contact().await;
-        let added = "https://relay.example.test./".to_owned();
+        let added = "https://relay.example.test.".to_owned();
         fixture
             .effects
-            .send(UiEffect::AddRelay {
-                url: "https://relay.example.test.".to_owned(),
-            })
+            .send(initial_iroh(IrohEdit::Add(added.clone())))
             .await
             .unwrap();
 
-        let mut published = None;
-        for _ in 0..8 {
-            if let UiCommand::RelaysReplaced(relays) =
-                recv_non_connection_command(&fixture.commands).await
-            {
-                published = Some(relays);
-                break;
-            }
-        }
-        let relays = published.expect("relay rows must be republished");
+        let UiCommand::SettingsApplied {
+            revision, relays, ..
+        } = recv_non_connection_command(&fixture.commands).await
+        else {
+            panic!("relay rows must be republished")
+        };
         let row = relays
             .iter()
-            .find(|relay| relay.url == added)
+            .find(|relay| relay.origin == added)
             .expect("the added relay must be published");
         assert!(row.enabled);
         assert_eq!(row.source, RelaySource::User);
@@ -1456,15 +1338,18 @@ mod tests {
         // Disabling one of several enabled relays must publish it as disabled.
         fixture
             .effects
-            .send(UiEffect::SetRelayEnabled {
-                url: added.clone(),
-                enabled: false,
+            .send(UiEffect::EditIroh {
+                revision,
+                edit: IrohEdit::Enable {
+                    index: row.id,
+                    enabled: false,
+                },
             })
             .await
             .unwrap();
         let mut disabled = None;
         for _ in 0..8 {
-            if let UiCommand::RelaysReplaced(relays) =
+            if let UiCommand::SettingsApplied { relays, .. } =
                 recv_non_connection_command(&fixture.commands).await
             {
                 disabled = Some(relays);
@@ -1474,7 +1359,7 @@ mod tests {
         let relays = disabled.expect("relay rows must be republished");
         let row = relays
             .iter()
-            .find(|relay| relay.url == added)
+            .find(|relay| relay.origin == added)
             .expect("the relay must stay listed while disabled");
         assert!(!row.enabled);
 
@@ -1503,17 +1388,15 @@ mod tests {
         .unwrap();
 
         effects
-            .send(UiEffect::RemoveRelay {
-                url: user_relay.url.clone(),
-            })
+            .send(initial_iroh(IrohEdit::Remove { index: 1 }))
             .await
             .unwrap();
 
         let command = recv_command(&commands).await;
         match command {
-            UiCommand::RelaysReplaced(relays) => {
+            UiCommand::SettingsApplied { relays, .. } => {
                 assert_eq!(relays.len(), 1);
-                assert_eq!(relays[0].url, built_in.url);
+                assert_eq!(relays[0].origin, built_in.origin());
                 assert_eq!(relays[0].source, RelaySource::BuiltIn);
             }
             other => panic!("expected republished relay rows, got {other:?}"),
@@ -1524,7 +1407,7 @@ mod tests {
 
     /// The shipped set must survive a removal request.
     #[tokio::test]
-    async fn removing_a_built_in_relay_is_ignored() {
+    async fn removing_a_built_in_relay_is_rejected() {
         let secret = SecretKey::from_bytes(&[76; 32]);
         let built_in = RelayServer::new("https://built-in.example.test.", RelaySource::BuiltIn);
         let other = RelayServer::new("https://other.example.test.", RelaySource::User);
@@ -1544,13 +1427,13 @@ mod tests {
         .unwrap();
 
         effects
-            .send(UiEffect::RemoveRelay {
-                url: built_in.url.clone(),
-            })
+            .send(initial_iroh(IrohEdit::Remove { index: 0 }))
             .await
             .unwrap();
 
-        // Only user relays are removable, so nothing changes and nothing is published.
+        assert!(
+            matches!(recv_command(&commands).await, UiCommand::SettingsError(message) if message.contains("built-in"))
+        );
         assert!(
             tokio::time::timeout(Duration::from_millis(200), recv_command(&commands))
                 .await
@@ -1582,16 +1465,16 @@ mod tests {
         .unwrap();
 
         effects
-            .send(UiEffect::SetRelayEnabled {
-                url: relay.url.clone(),
+            .send(initial_iroh(IrohEdit::Enable {
+                index: 0,
                 enabled: false,
-            })
+            }))
             .await
             .unwrap();
 
         let command = recv_command(&commands).await;
         match command {
-            UiCommand::ShowStatus(message) => {
+            UiCommand::SettingsError(message) => {
                 assert!(message.contains("last relay"), "{message}");
             }
             other => panic!("expected a refusal status, got {other:?}"),
@@ -1621,16 +1504,16 @@ mod tests {
         .unwrap();
 
         effects
-            .send(UiEffect::SetRelayEnabled {
-                url: relay.url.clone(),
+            .send(initial_iroh(IrohEdit::Enable {
+                index: 0,
                 enabled: false,
-            })
+            }))
             .await
             .unwrap();
 
         let command = recv_command(&commands).await;
         match command {
-            UiCommand::RelaysReplaced(relays) => {
+            UiCommand::SettingsApplied { relays, .. } => {
                 assert_eq!(relays.len(), 1);
                 assert!(!relays[0].enabled);
             }
@@ -1664,13 +1547,13 @@ mod tests {
         .unwrap();
 
         effects
-            .send(UiEffect::SetTransportMode(IrohPathMode::Auto))
+            .send(initial_mode(IrohPathMode::Auto))
             .await
             .unwrap();
 
         let command = recv_command(&commands).await;
         match command {
-            UiCommand::ShowStatus(message) => {
+            UiCommand::SettingsError(message) => {
                 assert!(message.contains("enable a relay first"), "{message}");
             }
             other => panic!("expected a refusal status, got {other:?}"),
@@ -1683,20 +1566,27 @@ mod tests {
     #[tokio::test]
     async fn invalid_relay_url_is_reported_without_changing_configuration() {
         let fixture = session_with_contact().await;
-        fixture
-            .effects
-            .send(UiEffect::AddRelay {
-                url: "not a relay".to_owned(),
-            })
-            .await
-            .unwrap();
-
-        let command = recv_non_connection_command(&fixture.commands).await;
-        match command {
-            UiCommand::ShowStatus(message) => {
-                assert!(message.contains("Invalid relay URL"), "{message}");
-            }
-            other => panic!("expected an invalid-URL status, got {other:?}"),
+        for url in [
+            "not a relay",
+            "https://name:private@relay.example.test/prefix",
+            "https://relay.example.test/?token=private",
+            "https://relay.example.test/#private",
+            "file:///private",
+            "https://relay.example.test/\n",
+            "https://use1-1.relay.n0.iroh.link./",
+        ] {
+            fixture
+                .effects
+                .send(initial_iroh(IrohEdit::Add(url.into())))
+                .await
+                .unwrap();
+            let UiCommand::SettingsError(message) =
+                recv_non_connection_command(&fixture.commands).await
+            else {
+                panic!("expected URL rejection")
+            };
+            assert!(message.contains("relays["), "{message}");
+            assert!(!message.contains("private"));
         }
 
         fixture.session.shutdown().await.unwrap();
@@ -1704,6 +1594,26 @@ mod tests {
 
     #[test]
     fn missing_or_invalid_receipts_do_not_prove_non_delivery() {
+        let id = crate::protocol::MessageId::new([1; 16]);
+        assert_eq!(
+            map_delivery(
+                id,
+                Ok(DeliveryReceipt {
+                    message_id: crate::protocol::MessageId::new([2; 16]),
+                    received_at_unix_ms: 1
+                })
+            ),
+            DeliveryState::Unconfirmed
+        );
+        assert_eq!(
+            map_delivery(
+                id,
+                Err(DeliveryError::Rejected(
+                    crate::protocol::RejectionCode::InvalidMessage
+                ))
+            ),
+            DeliveryState::Rejected
+        );
         for error in [
             DeliveryError::TimedOut,
             DeliveryError::Transport("stream reset".into()),
@@ -1713,19 +1623,22 @@ mod tests {
             DeliveryError::NotAContact,
         ] {
             assert_eq!(
-                map_delivery(Err(error.clone())),
+                map_delivery(id, Err(error.clone())),
                 DeliveryState::Unconfirmed,
                 "{error}"
             );
         }
         assert_eq!(
-            map_delivery(Err(DeliveryError::Rejected(
-                crate::protocol::RejectionCode::UnknownContact
-            ))),
-            DeliveryState::Rejected
+            map_delivery(
+                id,
+                Err(DeliveryError::Rejected(
+                    crate::protocol::RejectionCode::UnknownContact
+                ))
+            ),
+            DeliveryState::UnknownContact
         );
         assert_eq!(
-            map_delivery(Err(DeliveryError::PeerNotConnected)),
+            map_delivery(id, Err(DeliveryError::PeerNotConnected)),
             DeliveryState::Failed
         );
     }
@@ -1733,7 +1646,6 @@ mod tests {
     #[tokio::test]
     async fn accepted_send_emits_pending_then_delivered_for_the_same_message() {
         let fixture = connected_sessions().await;
-        let bob_id = fixture.alice.contacts[0].peer_id().clone();
         let session = ChatSession {
             shutdown_tx: fixture.shutdown_tx,
             join: tokio::spawn(fixture.alice.run()),
@@ -1741,7 +1653,7 @@ mod tests {
         fixture
             .effects
             .send(UiEffect::SendText {
-                peer_id: bob_id,
+                contact_id: grant().contact,
                 body: "hello".into(),
             })
             .await
@@ -1767,19 +1679,43 @@ mod tests {
 
     #[tokio::test]
     async fn cleanup_warning_names_both_the_applied_mode_and_the_failure() {
-        let pair = connected_sessions().await;
+        let mut pair = connected_sessions().await;
+        let old = pair.alice.transport.endpoint().clone();
         pair.alice
-            .report_applied_transport(AppliedTransport::PreviousShutdownFailed(
-                ChatStartError::Shutdown("watcher failed".into()),
-            ));
-        let UiCommand::ShowStatus(message) = pair.commands.try_recv().unwrap() else {
+            .transport
+            .abort_session_for_test(pair.bob.endpoint().id())
+            .await;
+        pair.alice
+            .handle_effect(initial_mode(IrohPathMode::DirectOnly))
+            .await
+            .unwrap();
+        assert!(old.is_closed());
+        assert!(matches!(
+            pair.commands.try_recv(),
+            Ok(UiCommand::ContactsReplaced(_))
+        ));
+        let UiCommand::SettingsApplied {
+            transport_mode: crate::tui::TransportMode::Saved(IrohPathMode::DirectOnly),
+            warning: Some(message),
+            ..
+        } = pair.commands.try_recv().unwrap()
+        else {
             panic!("expected a transport warning");
         };
         assert!(
-            message.contains(pair.alice.transport_config.path_mode.display_label()),
+            message.contains(IrohPathMode::DirectOnly.display_label()),
             "{message}"
         );
-        assert!(message.contains("watcher failed"), "{message}");
+        assert!(message.contains("cleanup failed"), "{message}");
+        assert_eq!(
+            pair.alice.transport_config.path_mode,
+            IrohPathMode::DirectOnly
+        );
+        assert!(pair.alice.blocked.is_none());
+        assert_eq!(
+            visible_settings(&pair.alice.settings).mode(),
+            IrohPathMode::DirectOnly
+        );
         pair.alice.transport.shutdown().await.unwrap();
         pair.bob.shutdown().await.unwrap();
     }
@@ -1787,23 +1723,35 @@ mod tests {
     #[tokio::test]
     async fn mode_switch_preserves_acknowledged_incoming_text_waiting_for_the_ui() {
         let mut pair = connected_sessions().await;
+        let peer = pair.alice.contacts.peer(grant()).unwrap().clone();
+        pair.alice
+            .contacts
+            .settle(&peer, grant(), DeliveryState::UnknownContact);
+        let mut expected = pair.alice.contacts.clone();
+        expected.reset_connections();
         let alice_id = peer_id_from_secret(&pair.alice.secret_key);
         let receipt = pair
             .bob_client
-            .send_text(alice_id, "before swap")
+            .send_text(alice_id, grant(), "before swap")
             .await
             .unwrap()
             .wait()
             .await
             .unwrap();
         pair.alice
-            .set_transport_mode(IrohPathMode::DirectOnly)
-            .await;
+            .handle_effect(initial_mode(IrohPathMode::DirectOnly))
+            .await
+            .unwrap();
         let commands = pair.commands.try_iter().collect::<Vec<_>>();
         assert!(commands.iter().any(|command| matches!(
             command,
-            UiCommand::TransportModeChanged(IrohPathMode::DirectOnly)
+            UiCommand::SettingsApplied {
+                transport_mode: crate::tui::TransportMode::Saved(IrohPathMode::DirectOnly),
+                ..
+            }
         )));
+        assert!(commands.iter().any(|command|matches!(command,UiCommand::ContactsReplaced(rows) if rows[0].devices[0].connection_state==ContactConnectionState::Connecting)));
+        assert!(!commands.iter().any(|command|matches!(command,UiCommand::ContactsReplaced(rows) if rows[0].devices[0].connection_state.is_connected())));
         let messages = commands
             .iter()
             .filter_map(|command| match command {
@@ -1814,6 +1762,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(messages, [(receipt.message_id, "before swap")]);
+        assert_eq!(pair.alice.contacts, expected);
         pair.alice.transport.shutdown().await.unwrap();
         pair.bob.shutdown().await.unwrap();
     }
@@ -1824,28 +1773,29 @@ mod tests {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         loop {
             match recv_command(&fixture.commands).await {
-                UiCommand::PeerConnectionStateChanged {
-                    state: ContactConnectionState::NotConnected,
-                    ..
-                } => break,
-                UiCommand::PeerConnectionStateChanged { .. } => {}
+                UiCommand::ContactsReplaced(rows)
+                    if rows[0].connection_state() == ContactConnectionState::NotConnected =>
+                {
+                    break;
+                }
+                UiCommand::ContactsReplaced(_) => {}
                 other => panic!("unexpected command while waiting for dial settle: {other:?}"),
             }
             assert!(tokio::time::Instant::now() < deadline);
         }
         fixture
             .effects
-            .send(UiEffect::RemoveContact(fixture.bob_id.clone()))
+            .send(UiEffect::RemoveContact(grant().contact))
             .await
             .unwrap();
         assert!(matches!(
-            recv_non_connection_command(&fixture.commands).await,
-            UiCommand::ContactRemoved(_)
+            recv_command(&fixture.commands).await,
+            UiCommand::ContactsReplaced(rows) if rows.is_empty()
         ));
         fixture
             .effects
             .send(UiEffect::SendText {
-                peer_id: fixture.bob_id.clone(),
+                contact_id: grant().contact,
                 body: "hello".into(),
             })
             .await
@@ -1853,159 +1803,340 @@ mod tests {
         assert_eq!(
             recv_non_connection_command(&fixture.commands).await,
             UiCommand::SendRejected {
-                peer_id: fixture.bob_id.clone(),
+                contact_id: grant().contact,
                 message: "Contact is not available".to_owned(),
             }
         );
         assert!(matches!(
             fixture.commands.try_recv(),
-            Err(std::sync::mpsc::TryRecvError::Empty)
-                | Ok(UiCommand::PeerConnectionStateChanged { .. })
+            Err(std::sync::mpsc::TryRecvError::Empty) | Ok(UiCommand::ContactsReplaced(_))
         ));
         fixture.session.shutdown().await.unwrap();
     }
 
-    #[test]
-    fn contact_candidates_do_not_mutate_the_in_memory_list_before_persisting() {
-        let alice = peer_id_from_secret(&SecretKey::from_bytes(&[74; 32]));
-        let bob = peer_id_from_secret(&SecretKey::from_bytes(&[75; 32]));
-        let carol = peer_id_from_secret(&SecretKey::from_bytes(&[76; 32]));
-        let contacts = vec![Contact::new(alice.clone()), Contact::new(bob.clone())];
-
-        let add_candidate = add_contact_candidate(&contacts, &carol).expect("add candidate");
+    #[tokio::test]
+    async fn independent_removal_rechecks_the_live_grant_after_confirmation() {
+        let mut pair = connected_sessions().await;
+        let peer = pair.alice.contacts.peer(grant()).unwrap().clone();
+        while let Ok(event) = pair.alice.connection_events_rx.try_recv() {
+            pair.alice.contacts.observe(event);
+        }
         assert_eq!(
-            contacts,
-            vec![Contact::new(alice.clone()), Contact::new(bob.clone())]
+            pair.alice.contacts.views()[0].connection_state(),
+            ContactConnectionState::Connected
         );
+        pair.alice.transport.replace_contacts([]).await.unwrap();
+        pair.bob.shutdown().await.unwrap();
+        pair.alice
+            .transport
+            .replace_contacts(pair.alice.contacts.peers())
+            .await
+            .unwrap();
         assert_eq!(
-            add_candidate,
-            vec![
-                Contact::new(alice.clone()),
-                Contact::new(bob.clone()),
-                Contact::new(carol.clone()),
-            ]
+            pair.alice.client.connection_state(&peer, grant()).await,
+            Some(ContactConnectionState::Connecting)
         );
-        assert!(add_contact_candidate(&contacts, &alice).is_none());
-
-        let remove_candidate =
-            remove_contact_candidate(&contacts, &alice).expect("remove candidate");
-        assert_eq!(
-            contacts,
-            vec![Contact::new(alice.clone()), Contact::new(bob.clone())]
+        pair.alice
+            .handle_effect(UiEffect::RemoveContact(grant().contact))
+            .await
+            .unwrap();
+        assert!(
+            matches!(pair.commands.try_recv(),Ok(UiCommand::ContactStatus(id, message)) if id == grant().contact && message.contains("while connecting"))
         );
-        assert_eq!(remove_candidate, vec![Contact::new(bob.clone())]);
-        assert!(remove_contact_candidate(&contacts, &carol).is_none());
+        assert_eq!(pair.alice.repository.contacts.lock().unwrap().len(), 1);
+        assert_eq!(pair.alice.contacts.owner(&peer), Some(grant()));
+        pair.alice.transport.shutdown().await.unwrap();
     }
 
     #[tokio::test]
-    async fn removed_contact_stays_revoked_after_session_cleanup_failure() {
+    async fn uncertain_contact_edits_follow_verified_permissions() {
         let mut pair = connected_sessions().await;
-        let peer = pair.alice.contacts[0].peer_id().clone();
+        let peer = pair.alice.contacts.peer(grant()).unwrap().clone();
+        *pair.alice.repository.fail_replace.lock().unwrap() = true;
+        let before = pair.alice.contacts.clone();
+        pair.alice.remove(Removal::Device(grant())).await.unwrap();
+        assert!(
+            matches!(pair.commands.try_recv(),Ok(UiCommand::ContactStatus(id, message))
+            if id == grant().contact && message == "Could not remove device: storage write failed")
+        );
+        assert_eq!(pair.alice.contacts, before);
         pair.alice
-            .transport
-            .abort_session_for_test(pair.bob.endpoint().id())
-            .await;
-        pair.alice.remove_contact(peer.clone()).await;
-        assert!(pair.alice.repository.load().unwrap().is_empty());
-        assert!(pair.alice.contacts.is_empty());
+            .handle_effect(UiEffect::RemoveContact(grant().contact))
+            .await
+            .unwrap();
+        assert_eq!(pair.alice.contacts, before);
+        assert!(
+            matches!(pair.commands.try_recv(),Ok(UiCommand::ContactStatus(id, message))
+                if id == grant().contact && message.contains("Could not remove contact: storage write failed") && !message.contains("simulated")
+                    && !message.chars().any(char::is_control))
+        );
+        assert_eq!(
+            pair.alice.client.connection_state(&peer, grant()).await,
+            Some(ContactConnectionState::Connected)
+        );
+        *pair.alice.repository.fail_replace.lock().unwrap() = false;
+        pair.alice.repository.fail_commit_report = true;
+        pair.alice
+            .handle_effect(UiEffect::RemoveContact(grant().contact))
+            .await
+            .unwrap();
         assert_eq!(
             pair.commands.try_recv().unwrap(),
-            UiCommand::ContactRemoved(peer.clone())
+            UiCommand::ContactsReplaced(vec![])
         );
         assert!(
-            matches!(pair.commands.try_recv(), Ok(UiCommand::ShowStatus(message)) if message.contains("cleanup failed"))
+            matches!(pair.commands.try_recv(),Ok(UiCommand::ContactStatus(id, message)) if id == grant().contact && message.contains("Verified saved change after write error") && !message.contains("simulated"))
         );
-        pair.alice.rebuild_transport().await.unwrap();
-        assert_eq!(pair.alice.client.connection_state(&peer).await, None);
+        assert!(pair.alice.repository.contacts.lock().unwrap().is_empty());
+        assert_eq!(pair.alice.contacts.len(), 0);
+        assert_eq!(
+            pair.alice.client.connection_state(&peer, grant()).await,
+            None
+        );
         pair.alice.transport.shutdown().await.unwrap();
         pair.bob.shutdown().await.unwrap();
     }
 
     #[tokio::test]
-    async fn persist_contact_writes_before_returning_added() {
-        let secret = SecretKey::from_bytes(&[68; 32]);
-        let peer = peer_id_from_secret(&SecretKey::from_bytes(&[69; 32]));
-        let repository = MemoryContactRepository::default();
-        let (effects, effect_rx) = mpsc::channel(8);
-        let (command_tx, commands) = std::sync::mpsc::channel();
-        let session = ChatSession::start(
-            startup_for_test(secret, Vec::new(), repository),
-            effect_rx,
-            command_tx,
-        )
-        .await
-        .unwrap();
-        effects
-            .send(UiEffect::PersistContact(peer.clone()))
+    async fn unverifiable_removal_stops_the_live_session() {
+        let mut pair = connected_sessions().await;
+        pair.alice.repository.fail_commit_report = true;
+        pair.alice.repository.fail_reload = true;
+        pair.effects
+            .send(UiEffect::RemoveContact(grant().contact))
             .await
             .unwrap();
-        assert_eq!(
-            recv_non_connection_command(&commands).await,
-            UiCommand::ContactAdded({
-                let mut contact = ContactView::from_peer_id(peer);
-                contact.connection_state = ContactConnectionState::Connecting;
-                contact
-            })
+        let error = tokio::time::timeout(Duration::from_secs(5), pair.alice.run())
+            .await
+            .expect("session did not stop")
+            .unwrap_err();
+        let report = format!("{error:#}");
+        assert!(
+            report.contains("Remove contact: profile verification failed")
+                && !report.contains("simulated"),
+            "{report}"
         );
-        session.shutdown().await.unwrap();
+        assert!(pair.effects.is_closed());
+        pair.bob.shutdown().await.unwrap();
     }
 
     #[tokio::test]
-    async fn failed_persist_does_not_claim_contact_was_added() {
-        let secret = SecretKey::from_bytes(&[70; 32]);
-        let repository = MemoryContactRepository {
-            fail_replace: Mutex::new(true),
-            ..Default::default()
-        };
-        let (effects, effect_rx) = mpsc::channel(8);
-        let (command_tx, commands) = std::sync::mpsc::channel();
-        let session = ChatSession::start(
-            startup_for_test(secret, Vec::new(), repository),
-            effect_rx,
-            command_tx,
+    async fn whole_contact_cleanup_failure_retires_connected_and_dialing_grants() {
+        use crate::{invitation::test_roster, storage::account};
+        let directory = tempfile::tempdir().unwrap();
+        let lock = ProfileLock::acquire(directory.path()).unwrap();
+        let (identity, mut db) = account::bootstrap(StorageProfile::DevFile, &lock).unwrap();
+        let alice = crate::network::identity::restore_secret(identity.device.as_ref()).unwrap();
+        let bob = SecretKey::generate();
+        let second = SecretKey::generate();
+        let unrelated = peer_id_from_secret(&SecretKey::generate());
+        let primary = peer_id_from_secret(&bob);
+        let secondary = peer_id_from_secret(&second);
+        let now = nostr::types::Timestamp::now().as_secs();
+        let author = nostr::key::Keys::generate();
+        db.accept(
+            test_roster(&author, &[&bob, &second], &[], now - 1),
+            |_, _| Ok(()),
         )
+        .unwrap();
+        let initial = db.load().unwrap();
+        let snapshot = db
+            .apply(&initial, ContactEdit::Add(unrelated.clone()))
+            .unwrap();
+        let retained = snapshot.owner(&unrelated).unwrap();
+        let id = snapshot.owner(&primary).unwrap().contact;
+        let principal = snapshot.owner(&primary).unwrap();
+        let other = snapshot.owner(&secondary).unwrap();
+        let mut contacts = Contacts::from_snapshot(&snapshot);
+        let mut book = ContactBook::new(StorageProfile::DevFile, lock.into(), snapshot);
+        let pair = connect_pair(alice, bob.clone(), principal).await;
+        let transport = &pair.alice.transport;
+        transport.replace_contacts(contacts.peers()).await.unwrap();
+        assert_eq!(
+            pair.alice
+                .client
+                .connection_state(&primary, principal)
+                .await,
+            Some(ContactConnectionState::Connected)
+        );
+        assert!(matches!(
+            pair.alice.client.connection_state(&secondary, other).await,
+            Some(ContactConnectionState::Connecting | ContactConnectionState::NotConnected)
+        ));
+        transport
+            .abort_session_for_test(pair.bob.endpoint().id())
+            .await;
+        let applied = replace_contacts(transport, &mut book, &mut contacts, |book| {
+            book.apply(ContactEdit::RemoveContact(id))
+        })
         .await
         .unwrap();
-        effects
-            .send(UiEffect::PersistContact(peer_id_from_secret(
-                &SecretKey::from_bytes(&[71; 32]),
-            )))
-            .await
-            .unwrap();
-        match recv_command(&commands).await {
-            UiCommand::ShowStatus(message) => {
-                assert!(message.contains("Could not save contact"));
-            }
-            other => panic!("expected status, got {other:?}"),
+        assert!(matches!(
+            applied.transport,
+            AppliedTransport::PreviousShutdownFailed(_)
+        ));
+        for (peer, binding) in [(&primary, principal), (&secondary, other)] {
+            assert_eq!(
+                pair.alice.client.connection_state(peer, binding).await,
+                None
+            );
+            assert!(matches!(
+                pair.alice
+                    .client
+                    .send_text(peer.clone(), binding, "denied")
+                    .await,
+                Err(DeliveryError::NotAContact)
+            ));
         }
-        session.shutdown().await.unwrap();
+        assert_eq!(contacts.peers(), vec![(unrelated.clone(), retained)]);
+        pair.alice.transport.shutdown().await.unwrap();
+        pair.bob.shutdown().await.unwrap();
+        drop(book);
+        drop(db);
+        let lock = ProfileLock::acquire(directory.path()).unwrap();
+        let mut db = account::reopen(&lock).unwrap();
+        let reopened = db.load().unwrap();
+        assert_eq!(reopened.owner(&unrelated), Some(retained));
+        assert_eq!(Contacts::from_snapshot(&reopened), contacts);
+        assert!(reopened.contact(id).is_some());
+        db.accept(
+            test_roster(&author, &[&bob, &second], &[], now),
+            |_, restored| {
+                assert_eq!(restored, &[primary.clone(), secondary.clone()]);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(db.load().unwrap().owner(&secondary).unwrap().contact, id);
     }
 
     #[tokio::test]
-    async fn duplicate_persist_returns_already_exists_without_rewriting() {
-        let secret = SecretKey::from_bytes(&[72; 32]);
-        let peer = peer_id_from_secret(&SecretKey::from_bytes(&[73; 32]));
-        let repository = MemoryContactRepository {
-            contacts: Mutex::new(vec![Contact::new(peer.clone())]),
-            ..Default::default()
+    async fn signed_grant_can_be_removed_during_dial_and_stays_removed_on_reload() {
+        use crate::{invitation::test_roster, storage::account};
+        let directory = tempfile::tempdir().unwrap();
+        let lock = ProfileLock::acquire(directory.path()).unwrap();
+        let (identity, mut database) = account::bootstrap(StorageProfile::DevFile, &lock).unwrap();
+        let secret = crate::network::identity::restore_secret(identity.device.as_ref()).unwrap();
+        let primary = SecretKey::generate();
+        let primary_id = peer_id_from_secret(&primary);
+        let device = SecretKey::generate();
+        let peer = peer_id_from_secret(&device);
+        database
+            .accept(
+                test_roster(
+                    &nostr::key::Keys::generate(),
+                    &[&primary, &device],
+                    &[],
+                    nostr::types::Timestamp::now().as_secs(),
+                ),
+                |_, _| Ok(()),
+            )
+            .unwrap();
+        let snapshot = database.load().unwrap();
+        let retired = snapshot.owner(&peer).unwrap();
+        let retained = snapshot.owner(&primary_id).unwrap();
+        let mut startup = startup_for_test(
+            secret,
+            Contacts::from_snapshot(&snapshot),
+            ContactBook::new(StorageProfile::DevFile, lock.into(), snapshot),
+        );
+        startup.transport.dial_timeout = Duration::from_secs(5);
+        let (effects, rx) = mpsc::channel(8);
+        let (tx, commands) = std::sync::mpsc::channel();
+        let session = ChatSession::start(startup, rx, tx).await.unwrap();
+        let UiCommand::ContactsReplaced(rows) = recv_command(&commands).await else {
+            panic!("missing status")
         };
-        let (effects, effect_rx) = mpsc::channel(8);
-        let (command_tx, commands) = std::sync::mpsc::channel();
-        let session = ChatSession::start(
-            startup_for_test(secret, vec![Contact::new(peer.clone())], repository),
-            effect_rx,
-            command_tx,
-        )
-        .await
-        .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].devices.len(), 2);
+        effects.send(UiEffect::RemoveDevice(retired)).await.unwrap();
+        loop {
+            let UiCommand::ContactsReplaced(rows) = recv_command(&commands).await else {
+                panic!("missing committed devices")
+            };
+            if rows[0].devices.len() == 1 {
+                assert_eq!(rows[0].devices[0].grant, retained);
+                break;
+            }
+        }
+        for effect in [
+            UiEffect::RemoveDevice(retired),
+            UiEffect::RetryContact(retired),
+        ] {
+            effects.send(effect).await.unwrap();
+            assert!(
+                matches!(recv_non_connection_command(&commands).await,UiCommand::ContactStatus(id, message) if id == retired.contact && message.contains("permission changed"))
+            );
+        }
         effects
-            .send(UiEffect::PersistContact(peer.clone()))
+            .send(UiEffect::SendText {
+                contact_id: retired.contact,
+                body: "denied".into(),
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(recv_non_connection_command(&commands).await,UiCommand::SendRejected{contact_id,..} if contact_id==retired.contact)
+        );
+        let remaining = database.load().unwrap();
+        assert!(remaining.grants().map(|(peer, _)| peer).eq([&primary_id]));
+        // Simulate a durable withdrawal that the runtime has not observed.
+        // A stale edit cannot claim another transaction's decision.
+        database
+            .apply(
+                &remaining,
+                ContactEdit::Remove(remaining.owner(&primary_id).unwrap().id),
+            )
+            .unwrap();
+        drop(database);
+        effects
+            .send(UiEffect::RemoveContact(retired.contact))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), effects.closed())
+            .await
+            .unwrap();
+        let failure = session.shutdown().await.unwrap_err();
+        assert!(failure.to_string().contains("Unexpected permissions"));
+        let lock = ProfileLock::acquire(directory.path()).unwrap();
+        let reloaded = account::reopen(&lock).unwrap().load().unwrap();
+        assert!(reloaded.grants().next().is_none());
+        assert_eq!(
+            reloaded.approvals[0].event(),
+            remaining.approvals[0].event()
+        );
+    }
+
+    #[tokio::test]
+    async fn removed_contact_stays_revoked_after_session_cleanup_failure() {
+        let mut pair = connected_sessions().await;
+        let peer = pair.alice.contacts.peer(grant()).unwrap().clone();
+        pair.alice
+            .transport
+            .abort_session_for_test(pair.bob.endpoint().id())
+            .await;
+        pair.alice
+            .handle_effect(UiEffect::RemoveContact(grant().contact))
+            .await
+            .unwrap();
+        assert!(pair.alice.repository.contacts.lock().unwrap().is_empty());
+        assert_eq!(pair.alice.contacts.len(), 0);
+        assert_eq!(
+            pair.commands.try_recv().unwrap(),
+            UiCommand::ContactsReplaced(vec![])
+        );
+        assert!(
+            matches!(pair.commands.try_recv(), Ok(UiCommand::ContactStatus(id, message)) if id == grant().contact && message.contains("cleanup failed"))
+        );
+        pair.alice
+            .rebuild_transport(IrohPathMode::Auto)
             .await
             .unwrap();
         assert_eq!(
-            recv_non_connection_command(&commands).await,
-            UiCommand::ContactAlreadyExists(peer)
+            pair.alice.client.connection_state(&peer, grant()).await,
+            None
         );
-        session.shutdown().await.unwrap();
+        pair.alice.transport.shutdown().await.unwrap();
+        pair.bob.shutdown().await.unwrap();
     }
 }

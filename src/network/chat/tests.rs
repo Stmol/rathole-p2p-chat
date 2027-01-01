@@ -14,6 +14,7 @@ use super::{
     OUTGOING_QUEUE_CAPACITY, PeerConnectionEvent,
 };
 use crate::domain::connection::{ContactConnectionState, SelectedPathKind};
+use crate::domain::contact::{ContactId, Grant, GrantId};
 use crate::domain::identity::PeerId;
 use crate::network::identity::peer_id_from_secret;
 use crate::protocol::{
@@ -21,6 +22,17 @@ use crate::protocol::{
     WireEnvelope,
 };
 use iroh::EndpointId;
+
+pub(super) fn permission(contact: i64, id: i64) -> Grant {
+    Grant {
+        contact: ContactId::new(contact).unwrap(),
+        id: GrantId::new(id).unwrap(),
+    }
+}
+
+pub(super) fn grant() -> Grant {
+    permission(1, 1)
+}
 
 struct TestPeer {
     peer_id: PeerId,
@@ -49,10 +61,14 @@ async fn local_peer_with_config(
 ) -> TestPeer {
     let peer_id = peer_id_from_secret(&secret);
     let endpoint_id = secret.public();
-    let (transport, client, incoming, connection_events) =
-        ChatTransport::start_with_config(secret, contacts, config, Vec::new())
-            .await
-            .unwrap();
+    let (transport, client, incoming, connection_events) = ChatTransport::start_with_config(
+        secret,
+        contacts.into_iter().map(|peer| (peer, grant())),
+        config,
+        Vec::new(),
+    )
+    .await
+    .unwrap();
     TestPeer {
         peer_id,
         endpoint_id,
@@ -66,7 +82,7 @@ async fn local_peer_with_config(
 async fn wait_for_peer_state(peer: &TestPeer, remote: &PeerId, expected: ContactConnectionState) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
-        if peer.client.connection_state(remote).await == Some(expected) {
+        if peer.client.connection_state(remote, grant()).await == Some(expected) {
             return;
         }
         assert!(
@@ -145,7 +161,7 @@ async fn allow_inbound_only(listener: &TestPeer, dialer: &TestPeer) {
         .transport
         .inner()
         .contacts
-        .replace_peer_ids([dialer.peer_id.clone()])
+        .replace([(dialer.peer_id.clone(), grant())])
         .await
         .unwrap();
 }
@@ -284,11 +300,11 @@ async fn local_pair() -> (TestPeer, TestPeer) {
     connect_test_routes(&alice, &bob).await;
     alice
         .transport
-        .replace_contacts([bob_id.clone()])
+        .replace_contacts([(bob_id.clone(), grant())])
         .await
         .unwrap();
     bob.transport
-        .replace_contacts([alice_id.clone()])
+        .replace_contacts([(alice_id.clone(), grant())])
         .await
         .unwrap();
     wait_for_peer_state(&alice, &bob_id, ContactConnectionState::Connected).await;
@@ -348,7 +364,7 @@ async fn connected_session_emits_selected_path_diagnostics_and_preserves_duratio
 
     // Query API remains state-only.
     assert_eq!(
-        alice.client.connection_state(&bob.peer_id).await,
+        alice.client.connection_state(&bob.peer_id, grant()).await,
         Some(ContactConnectionState::Connected)
     );
 
@@ -362,12 +378,12 @@ async fn connected_session_admits_first_message_without_path_kind_gate() {
 
     // Connected is sufficient for admission; send_text does not wait for DirectIp.
     assert_eq!(
-        alice.client.connection_state(&bob.peer_id).await,
+        alice.client.connection_state(&bob.peer_id, grant()).await,
         Some(ContactConnectionState::Connected)
     );
     let handle = alice
         .client
-        .send_text(bob.peer_id.clone(), "first without path gate")
+        .send_text(bob.peer_id.clone(), grant(), "first without path gate")
         .await
         .expect("connected session should admit send without waiting for DirectIp");
     let incoming = tokio::time::timeout(Duration::from_secs(5), bob.incoming.recv())
@@ -395,7 +411,11 @@ async fn active_delivery_keeps_single_outcome_through_path_refreshes() {
     let recv = tokio::spawn(async move { bob.incoming.recv().await });
     let handle = alice
         .client
-        .send_text(bob.peer_id.clone(), "in flight during path refresh")
+        .send_text(
+            bob.peer_id.clone(),
+            grant(),
+            "in flight during path refresh",
+        )
         .await
         .unwrap();
 
@@ -415,7 +435,7 @@ async fn active_delivery_keeps_single_outcome_through_path_refreshes() {
     let receipt = handle.wait().await.unwrap();
     assert_eq!(receipt.message_id, incoming.message_id);
     assert_eq!(
-        alice.client.connection_state(&bob.peer_id).await,
+        alice.client.connection_state(&bob.peer_id, grant()).await,
         Some(ContactConnectionState::Connected)
     );
 
@@ -452,7 +472,7 @@ async fn authorised_contacts_exchange_unicode_text_and_an_ack() {
 
     let handle = alice
         .client
-        .send_text(bob.peer_id.clone(), "Привет, 👋\nRathole")
+        .send_text(bob.peer_id.clone(), grant(), "Привет, 👋\nRathole")
         .await
         .unwrap();
     let incoming = tokio::time::timeout(Duration::from_secs(5), bob.incoming.recv())
@@ -461,6 +481,9 @@ async fn authorised_contacts_exchange_unicode_text_and_an_ack() {
         .unwrap();
 
     assert_eq!(incoming.peer_id, alice.peer_id);
+    assert_eq!(incoming.grant, grant());
+    assert_eq!(handle.peer_id, bob.peer_id);
+    assert_eq!(handle.grant, grant());
     assert_eq!(incoming.body, "Привет, 👋\nRathole");
     assert_eq!(incoming.message_id, handle.message_id);
     assert_eq!(handle.wait().await.unwrap().message_id, incoming.message_id);
@@ -480,7 +503,7 @@ async fn subsequent_delivery_after_idle_keeps_the_connection_alive() {
     let (alice, mut bob) = local_pair().await;
     let first = alice
         .client
-        .send_text(bob.peer_id.clone(), "before idle")
+        .send_text(bob.peer_id.clone(), grant(), "before idle")
         .await
         .unwrap();
     let first_message_id = first.message_id;
@@ -488,7 +511,7 @@ async fn subsequent_delivery_after_idle_keeps_the_connection_alive() {
     let first_receipt = first.wait().await.unwrap();
     assert_eq!(first_receipt.message_id, first_message_id);
     assert_eq!(
-        alice.client.connection_state(&bob.peer_id).await,
+        alice.client.connection_state(&bob.peer_id, grant()).await,
         Some(ContactConnectionState::Connected),
         "a matching Accepted receipt must leave the primary connection reusable"
     );
@@ -497,7 +520,7 @@ async fn subsequent_delivery_after_idle_keeps_the_connection_alive() {
 
     let second = alice
         .client
-        .send_text(bob.peer_id.clone(), "after idle")
+        .send_text(bob.peer_id.clone(), grant(), "after idle")
         .await
         .unwrap();
     let second_message_id = second.message_id;
@@ -514,16 +537,7 @@ async fn receipt_survives_slow_remote_read() {
     let receiver_secret = SecretKey::from_bytes(&[104; 32]);
     let sender_id = peer_id_from_secret(&sender_secret);
     let mut receiver = local_peer(receiver_secret, [sender_id.clone()]).await;
-    let sender = Endpoint::builder(presets::N0)
-        .secret_key(sender_secret)
-        .alpns(vec![CHAT_ALPN.to_vec()])
-        .relay_mode(iroh::RelayMode::Disabled)
-        .clear_ip_transports()
-        .bind_addr("127.0.0.1:0")
-        .unwrap()
-        .bind()
-        .await
-        .unwrap();
+    let sender = raw_endpoint(sender_secret).await;
     let connection = sender
         .connect(direct_loopback_addr(&receiver.transport).await, CHAT_ALPN)
         .await
@@ -561,12 +575,12 @@ async fn one_peer_session_preserves_queue_order_across_two_message_streams() {
     let (alice, mut bob) = local_pair().await;
     let first = alice
         .client
-        .send_text(bob.peer_id.clone(), "first")
+        .send_text(bob.peer_id.clone(), grant(), "first")
         .await
         .unwrap();
     let second = alice
         .client
-        .send_text(bob.peer_id.clone(), "second")
+        .send_text(bob.peer_id.clone(), grant(), "second")
         .await
         .unwrap();
 
@@ -585,17 +599,11 @@ async fn unauthorised_sender_gets_unknown_contact_without_delivery() {
     // Update only the live allowlist: `replace_contacts` intentionally tears
     // down removed sessions, while this test must exercise the exchange-time
     // authorisation callback on an otherwise healthy accepted connection.
-    alice
-        .transport
-        .inner()
-        .contacts
-        .replace_peer_ids([])
-        .await
-        .unwrap();
+    alice.transport.inner().contacts.replace([]).await.unwrap();
 
     let result = bob
         .client
-        .send_text(alice.peer_id.clone(), "not authorised by Alice")
+        .send_text(alice.peer_id.clone(), grant(), "not authorised by Alice")
         .await
         .unwrap()
         .wait()
@@ -610,7 +618,7 @@ async fn unauthorised_sender_gets_unknown_contact_without_delivery() {
             .is_err()
     );
     assert_eq!(
-        bob.client.connection_state(&alice.peer_id).await,
+        bob.client.connection_state(&alice.peer_id, grant()).await,
         Some(ContactConnectionState::Connected),
         "a rejected stream must not close its healthy peer connection"
     );
@@ -619,12 +627,12 @@ async fn unauthorised_sender_gets_unknown_contact_without_delivery() {
         .transport
         .inner()
         .contacts
-        .replace_peer_ids([bob.peer_id.clone()])
+        .replace([(bob.peer_id.clone(), grant())])
         .await
         .unwrap();
     let accepted = bob
         .client
-        .send_text(alice.peer_id.clone(), "connection remains usable")
+        .send_text(alice.peer_id.clone(), grant(), "connection remains usable")
         .await
         .unwrap();
     let incoming = tokio::time::timeout(Duration::from_secs(2), alice.incoming.recv())
@@ -647,7 +655,7 @@ async fn oversized_body_fails_before_transport_work() {
     assert!(matches!(
         alice
             .client
-            .send_text(bob.peer_id, "x".repeat(MAX_TEXT_BYTES + 1))
+            .send_text(bob.peer_id, grant(), "x".repeat(MAX_TEXT_BYTES + 1))
             .await,
         Err(DeliveryError::Validation(ValidationError::TextTooLarge))
     ));
@@ -660,12 +668,12 @@ async fn simultaneous_bidirectional_sends_are_delivered_without_global_order_cla
     let (mut alice, mut bob) = local_pair().await;
     let alice_handle = alice
         .client
-        .send_text(bob.peer_id.clone(), "from Alice")
+        .send_text(bob.peer_id.clone(), grant(), "from Alice")
         .await
         .unwrap();
     let bob_handle = bob
         .client
-        .send_text(alice.peer_id.clone(), "from Bob")
+        .send_text(alice.peer_id.clone(), grant(), "from Bob")
         .await
         .unwrap();
 
@@ -683,14 +691,14 @@ async fn reply_can_start_before_the_first_delivery_handle_settles() {
     let (mut alice, mut bob) = local_pair().await;
     let first = alice
         .client
-        .send_text(bob.peer_id.clone(), "from Alice")
+        .send_text(bob.peer_id.clone(), grant(), "from Alice")
         .await
         .unwrap();
 
     assert_eq!(bob.incoming.recv().await.unwrap().body, "from Alice");
     let reply = bob
         .client
-        .send_text(alice.peer_id.clone(), "from Bob")
+        .send_text(alice.peer_id.clone(), grant(), "from Bob")
         .await
         .unwrap();
     assert_eq!(alice.incoming.recv().await.unwrap().body, "from Bob");
@@ -707,7 +715,7 @@ async fn sequential_reply_works_after_alice_establishes_connection() {
 
     let first = alice
         .client
-        .send_text(bob.peer_id.clone(), "from Alice")
+        .send_text(bob.peer_id.clone(), grant(), "from Alice")
         .await
         .unwrap();
 
@@ -716,7 +724,7 @@ async fn sequential_reply_works_after_alice_establishes_connection() {
 
     let reply = bob
         .client
-        .send_text(alice.peer_id.clone(), "from Bob")
+        .send_text(alice.peer_id.clone(), grant(), "from Bob")
         .await
         .unwrap();
 
@@ -738,7 +746,7 @@ async fn sequential_reply_works_after_bob_establishes_connection() {
 
     let first = bob
         .client
-        .send_text(alice.peer_id.clone(), "from Bob")
+        .send_text(alice.peer_id.clone(), grant(), "from Bob")
         .await
         .unwrap();
 
@@ -747,7 +755,7 @@ async fn sequential_reply_works_after_bob_establishes_connection() {
 
     let reply = alice
         .client
-        .send_text(bob.peer_id.clone(), "from Alice")
+        .send_text(bob.peer_id.clone(), grant(), "from Alice")
         .await
         .unwrap();
 
@@ -771,7 +779,7 @@ async fn incoming_backpressure_holds_the_sixty_fifth_accepted() {
     for index in 0..64 {
         let handle = alice
             .client
-            .send_text(bob.peer_id.clone(), format!("queued-{index}"))
+            .send_text(bob.peer_id.clone(), grant(), format!("queued-{index}"))
             .await
             .unwrap();
         completed.push(handle);
@@ -785,7 +793,7 @@ async fn incoming_backpressure_holds_the_sixty_fifth_accepted() {
 
     let blocked = alice
         .client
-        .send_text(bob.peer_id.clone(), "blocked-65")
+        .send_text(bob.peer_id.clone(), grant(), "blocked-65")
         .await
         .unwrap();
     let wait_task = tokio::spawn(async move { blocked.wait().await });
@@ -804,11 +812,63 @@ async fn incoming_backpressure_holds_the_sixty_fifth_accepted() {
 }
 
 #[tokio::test]
+async fn a_failed_cleanup_cannot_restore_an_old_grant_or_retire_its_replacement() {
+    let (mut alice, bob) = local_pair().await;
+    let connected = wait_for_connection_event(
+        &mut alice.connection_events,
+        &bob.peer_id,
+        ContactConnectionState::Connected,
+    )
+    .await;
+    assert_eq!(connected.grant, grant());
+    let attempts = alice.transport.dial_attempt_count();
+    alice
+        .transport
+        .replace_contacts([(bob.peer_id.clone(), grant())])
+        .await
+        .unwrap();
+    assert_eq!(
+        alice.client.connection_state(&bob.peer_id, grant()).await,
+        Some(ContactConnectionState::Connected)
+    );
+    assert_eq!(alice.transport.dial_attempt_count(), attempts);
+
+    alice
+        .transport
+        .abort_session_for_test(bob.endpoint_id)
+        .await;
+    let replacement = permission(1, 2);
+    assert!(matches!(
+        alice
+            .transport
+            .replace_contacts([(bob.peer_id.clone(), replacement)])
+            .await,
+        Err(super::ChatStartError::Shutdown(_))
+    ));
+    assert!(matches!(
+        alice
+            .client
+            .send_text(bob.peer_id.clone(), grant(), "stale")
+            .await,
+        Err(DeliveryError::NotAContact)
+    ));
+    assert!(
+        alice
+            .client
+            .connection_state(&bob.peer_id, replacement)
+            .await
+            .is_some()
+    );
+    alice.transport.shutdown().await.unwrap();
+    bob.transport.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn removing_contact_after_delivery_blocks_the_next_send() {
     let (alice, mut bob) = local_pair().await;
     let handle = alice
         .client
-        .send_text(bob.peer_id.clone(), "once")
+        .send_text(bob.peer_id.clone(), grant(), "once")
         .await
         .unwrap();
     assert_eq!(bob.incoming.recv().await.unwrap().body, "once");
@@ -816,7 +876,10 @@ async fn removing_contact_after_delivery_blocks_the_next_send() {
 
     alice.transport.replace_contacts([]).await.unwrap();
     assert!(matches!(
-        alice.client.send_text(bob.peer_id.clone(), "twice").await,
+        alice
+            .client
+            .send_text(bob.peer_id.clone(), grant(), "twice")
+            .await,
         Err(DeliveryError::NotAContact)
     ));
 
@@ -831,16 +894,7 @@ async fn oversized_declared_length_produces_no_incoming_message() {
     let alice_id = peer_id_from_secret(&alice_secret);
     let mut bob = local_peer(bob_secret, [alice_id]).await;
 
-    let alice = Endpoint::builder(presets::N0)
-        .secret_key(alice_secret)
-        .alpns(vec![CHAT_ALPN.to_vec()])
-        .relay_mode(iroh::RelayMode::Disabled)
-        .clear_ip_transports()
-        .bind_addr("127.0.0.1:0")
-        .unwrap()
-        .bind()
-        .await
-        .unwrap();
+    let alice = raw_endpoint(alice_secret).await;
 
     let bob_addr = direct_loopback_addr(&bob.transport).await;
     let connection = alice.connect(bob_addr, CHAT_ALPN).await.unwrap();
@@ -868,16 +922,7 @@ async fn malformed_and_trailing_inbound_streams_reset_without_receipts() {
     let bob_secret = SecretKey::from_bytes(&[74; 32]);
     let alice_id = peer_id_from_secret(&alice_secret);
     let mut bob = local_peer(bob_secret, [alice_id]).await;
-    let alice = Endpoint::builder(presets::N0)
-        .secret_key(alice_secret)
-        .alpns(vec![CHAT_ALPN.to_vec()])
-        .relay_mode(iroh::RelayMode::Disabled)
-        .clear_ip_transports()
-        .bind_addr("127.0.0.1:0")
-        .unwrap()
-        .bind()
-        .await
-        .unwrap();
+    let alice = raw_endpoint(alice_secret).await;
     let connection = alice
         .connect(direct_loopback_addr(&bob.transport).await, CHAT_ALPN)
         .await
@@ -938,14 +983,10 @@ async fn malformed_and_trailing_inbound_streams_reset_without_receipts() {
     bob.transport.shutdown().await.unwrap();
 }
 
-#[tokio::test]
-async fn wrong_receipt_frame_resets_only_the_stream_and_keeps_the_session() {
-    let bob_secret = SecretKey::from_bytes(&[82; 32]);
-    let alice_secret = SecretKey::from_bytes(&[81; 32]);
-    let bob_peer_id = peer_id_from_secret(&bob_secret);
-
-    let bob = Endpoint::builder(presets::N0)
-        .secret_key(bob_secret)
+/// A loopback peer whose application receipts are controlled by the test.
+async fn raw_endpoint(secret: SecretKey) -> Endpoint {
+    Endpoint::builder(presets::N0)
+        .secret_key(secret)
         .alpns(vec![CHAT_ALPN.to_vec()])
         .relay_mode(iroh::RelayMode::Disabled)
         .clear_ip_transports()
@@ -953,7 +994,92 @@ async fn wrong_receipt_frame_resets_only_the_stream_and_keeps_the_session() {
         .unwrap()
         .bind()
         .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn lost_receipt_does_not_replay_on_the_recovered_connection() {
+    let secret = SecretKey::generate();
+    let peer = peer_id_from_secret(&secret);
+    let listener = raw_endpoint(secret).await;
+    let mut alice = local_peer(SecretKey::generate(), []).await;
+    set_test_route(
+        alice.transport.inner(),
+        listener.id(),
+        direct_loopback_endpoint_addr(&listener).await,
+    )
+    .await;
+    alice
+        .transport
+        .replace_contacts([(peer.clone(), grant())])
+        .await
         .unwrap();
+    let scenario = async {
+        let connection = listener.accept().await.unwrap().await.unwrap();
+        wait_for_connection_event(
+            &mut alice.connection_events,
+            &peer,
+            ContactConnectionState::Connected,
+        )
+        .await;
+        let handle = alice
+            .client
+            .send_text(peer.clone(), grant(), "once")
+            .await
+            .unwrap();
+        let (_send, mut recv) = connection.accept_bi().await.unwrap();
+        let frame = read_document(&mut recv).await.unwrap().frame;
+        assert!(matches!(frame, ChatFrame::Text{message_id,..} if message_id==handle.message_id));
+        connection.close(0u32.into(), b"lost receipt");
+        assert!(matches!(
+            handle.wait().await,
+            Err(DeliveryError::Transport(_) | DeliveryError::TimedOut)
+        ));
+        let recovered = listener.accept().await.unwrap().await.unwrap();
+        wait_for_connection_event(
+            &mut alice.connection_events,
+            &peer,
+            ContactConnectionState::NotConnected,
+        )
+        .await;
+        wait_for_connection_event(
+            &mut alice.connection_events,
+            &peer,
+            ContactConnectionState::Connected,
+        )
+        .await;
+        let next = alice
+            .client
+            .send_text(peer, grant(), "manual")
+            .await
+            .unwrap();
+        let (mut send, mut recv) = recovered.accept_bi().await.unwrap();
+        let frame = read_document(&mut recv).await.unwrap().frame;
+        assert!(matches!(frame, ChatFrame::Text{message_id,..} if message_id==next.message_id));
+        write_document(
+            &mut send,
+            &WireEnvelope::new(ChatFrame::accepted(next.message_id, 1)),
+        )
+        .await
+        .unwrap();
+        send.finish().unwrap();
+        next.wait().await.unwrap();
+        assert_eq!(alice.transport.delivery_connection_ids().len(), 2);
+    };
+    tokio::time::timeout(Duration::from_secs(5), scenario)
+        .await
+        .unwrap();
+    alice.transport.shutdown().await.unwrap();
+    listener.close().await;
+}
+
+#[tokio::test]
+async fn wrong_receipt_frame_resets_only_the_stream_and_keeps_the_session() {
+    let bob_secret = SecretKey::from_bytes(&[82; 32]);
+    let alice_secret = SecretKey::from_bytes(&[81; 32]);
+    let bob_peer_id = peer_id_from_secret(&bob_secret);
+
+    let bob = raw_endpoint(bob_secret).await;
     let bob_endpoint_id = bob.id();
 
     let accept = {
@@ -989,14 +1115,14 @@ async fn wrong_receipt_frame_resets_only_the_stream_and_keeps_the_session() {
     set_test_route(alice.transport.inner(), bob_endpoint_id, bob_addr).await;
     alice
         .transport
-        .replace_contacts([bob_peer_id.clone()])
+        .replace_contacts([(bob_peer_id.clone(), grant())])
         .await
         .unwrap();
     wait_for_peer_state(&alice, &bob_peer_id, ContactConnectionState::Connected).await;
 
     let result = alice
         .client
-        .send_text(bob_peer_id.clone(), "hello")
+        .send_text(bob_peer_id.clone(), grant(), "hello")
         .await
         .unwrap()
         .wait()
@@ -1007,7 +1133,7 @@ async fn wrong_receipt_frame_resets_only_the_stream_and_keeps_the_session() {
     );
     let second = alice
         .client
-        .send_text(bob_peer_id, "again")
+        .send_text(bob_peer_id, grant(), "again")
         .await
         .unwrap()
         .wait()
@@ -1027,16 +1153,7 @@ async fn removing_contact_cancels_queued_outbound_deliveries() {
     let bob_endpoint_id = bob_secret.public();
 
     let alice = local_peer(alice_secret, []).await;
-    let bob = Endpoint::builder(presets::N0)
-        .secret_key(bob_secret)
-        .alpns(vec![CHAT_ALPN.to_vec()])
-        .relay_mode(iroh::RelayMode::Disabled)
-        .clear_ip_transports()
-        .bind_addr("127.0.0.1:0")
-        .unwrap()
-        .bind()
-        .await
-        .unwrap();
+    let bob = raw_endpoint(bob_secret).await;
     set_test_route(
         alice.transport.inner(),
         bob_endpoint_id,
@@ -1062,14 +1179,14 @@ async fn removing_contact_cancels_queued_outbound_deliveries() {
 
     alice
         .transport
-        .replace_contacts([bob_peer_id.clone()])
+        .replace_contacts([(bob_peer_id.clone(), grant())])
         .await
         .unwrap();
     wait_for_peer_state(&alice, &bob_peer_id, ContactConnectionState::Connected).await;
 
     let blocked = alice
         .client
-        .send_text(bob_peer_id.clone(), "blocked-first")
+        .send_text(bob_peer_id.clone(), grant(), "blocked-first")
         .await
         .unwrap();
     tokio::time::timeout(Duration::from_secs(5), first_delivery_seen_rx)
@@ -1082,7 +1199,7 @@ async fn removing_contact_cancels_queued_outbound_deliveries() {
         queued.push(
             alice
                 .client
-                .send_text(bob_peer_id.clone(), format!("queued-{index}"))
+                .send_text(bob_peer_id.clone(), grant(), format!("queued-{index}"))
                 .await
                 .unwrap(),
         );
@@ -1103,7 +1220,7 @@ async fn removing_contact_cancels_queued_outbound_deliveries() {
     assert!(matches!(
         alice
             .client
-            .send_text(bob_peer_id.clone(), "blocked-next")
+            .send_text(bob_peer_id.clone(), grant(), "blocked-next")
             .await,
         Err(DeliveryError::NotAContact)
     ));
@@ -1123,16 +1240,7 @@ async fn outbound_queue_full_returns_immediately() {
     let bob_endpoint_id = bob_secret.public();
 
     let alice = local_peer(alice_secret, []).await;
-    let bob = Endpoint::builder(presets::N0)
-        .secret_key(bob_secret)
-        .alpns(vec![CHAT_ALPN.to_vec()])
-        .relay_mode(iroh::RelayMode::Disabled)
-        .clear_ip_transports()
-        .bind_addr("127.0.0.1:0")
-        .unwrap()
-        .bind()
-        .await
-        .unwrap();
+    let bob = raw_endpoint(bob_secret).await;
     set_test_route(
         alice.transport.inner(),
         bob_endpoint_id,
@@ -1157,14 +1265,14 @@ async fn outbound_queue_full_returns_immediately() {
 
     alice
         .transport
-        .replace_contacts([bob_peer_id.clone()])
+        .replace_contacts([(bob_peer_id.clone(), grant())])
         .await
         .unwrap();
     wait_for_peer_state(&alice, &bob_peer_id, ContactConnectionState::Connected).await;
 
     alice
         .client
-        .send_text(bob_peer_id.clone(), "active")
+        .send_text(bob_peer_id.clone(), grant(), "active")
         .await
         .unwrap();
     tokio::time::timeout(Duration::from_secs(5), first_delivery_seen_rx)
@@ -1175,7 +1283,7 @@ async fn outbound_queue_full_returns_immediately() {
     for index in 0..OUTGOING_QUEUE_CAPACITY {
         alice
             .client
-            .send_text(bob_peer_id.clone(), format!("fill-out-{index}"))
+            .send_text(bob_peer_id.clone(), grant(), format!("fill-out-{index}"))
             .await
             .unwrap();
     }
@@ -1183,7 +1291,7 @@ async fn outbound_queue_full_returns_immediately() {
     assert!(matches!(
         alice
             .client
-            .send_text(bob_peer_id.clone(), "overflow")
+            .send_text(bob_peer_id.clone(), grant(), "overflow")
             .await,
         Err(DeliveryError::QueueFull)
     ));
@@ -1230,7 +1338,7 @@ async fn failed_dial_is_retried_until_the_peer_becomes_reachable() {
 
     dialer
         .transport
-        .replace_contacts([listener_id.clone()])
+        .replace_contacts([(listener_id.clone(), grant())])
         .await
         .unwrap();
     wait_for_peer_state(&dialer, &listener_id, ContactConnectionState::NotConnected).await;
@@ -1267,7 +1375,7 @@ async fn failed_dial_publishes_retry_diagnostics() {
     .await;
     dialer
         .transport
-        .replace_contacts([listener_id.clone()])
+        .replace_contacts([(listener_id.clone(), grant())])
         .await
         .unwrap();
 
@@ -1308,7 +1416,7 @@ async fn lost_connection_triggers_redial() {
     connect_test_routes(&dialer, &listener).await;
     dialer
         .transport
-        .replace_contacts([listener_id.clone()])
+        .replace_contacts([(listener_id.clone(), grant())])
         .await
         .unwrap();
     wait_for_peer_state(&dialer, &listener_id, ContactConnectionState::Connected).await;
@@ -1350,11 +1458,11 @@ async fn a_non_preferred_connection_is_retained_and_then_released() {
     bob.transport.set_force_standby_retention(true);
     alice
         .transport
-        .replace_contacts([bob_id.clone()])
+        .replace_contacts([(bob_id.clone(), grant())])
         .await
         .unwrap();
     bob.transport
-        .replace_contacts([alice_id.clone()])
+        .replace_contacts([(alice_id.clone(), grant())])
         .await
         .unwrap();
 
@@ -1406,11 +1514,11 @@ async fn a_stable_selection_never_promotes_a_candidate() {
     bob.transport.set_force_standby_retention(true);
     alice
         .transport
-        .replace_contacts([bob_id.clone()])
+        .replace_contacts([(bob_id.clone(), grant())])
         .await
         .unwrap();
     bob.transport
-        .replace_contacts([alice_id.clone()])
+        .replace_contacts([(alice_id.clone(), grant())])
         .await
         .unwrap();
     wait_for_standby_hold(&alice.transport).await;
@@ -1452,11 +1560,11 @@ async fn closed_primary_promotes_a_live_candidate_and_keeps_delivering() {
     bob.transport.set_force_standby_retention(true);
     alice
         .transport
-        .replace_contacts([bob_id.clone()])
+        .replace_contacts([(bob_id.clone(), grant())])
         .await
         .unwrap();
     bob.transport
-        .replace_contacts([alice_id.clone()])
+        .replace_contacts([(alice_id.clone(), grant())])
         .await
         .unwrap();
     wait_for_standby_hold(&alice.transport).await;
@@ -1470,12 +1578,12 @@ async fn closed_primary_promotes_a_live_candidate_and_keeps_delivering() {
     // The logical session is unchanged: still Connected, on the promoted
     // connection.
     assert_eq!(
-        alice.client.connection_state(&bob_id).await,
+        alice.client.connection_state(&bob_id, grant()).await,
         Some(ContactConnectionState::Connected)
     );
     let handle = alice
         .client
-        .send_text(bob_id.clone(), "after promotion")
+        .send_text(bob_id.clone(), grant(), "after promotion")
         .await
         .unwrap();
     let incoming = tokio::time::timeout(Duration::from_secs(5), bob.incoming.recv())
@@ -1509,7 +1617,7 @@ async fn explicit_reconnect_retires_a_live_primary_and_dials_again() {
     connect_test_routes(&dialer, &listener).await;
     dialer
         .transport
-        .replace_contacts([listener_id.clone()])
+        .replace_contacts([(listener_id.clone(), grant())])
         .await
         .unwrap();
     wait_for_peer_state(&dialer, &listener_id, ContactConnectionState::Connected).await;
@@ -1520,7 +1628,7 @@ async fn explicit_reconnect_retires_a_live_primary_and_dials_again() {
     dialer.transport.set_force_path_stall(true);
     let pending = dialer
         .client
-        .send_text(listener_id.clone(), "before reconnect")
+        .send_text(listener_id.clone(), grant(), "before reconnect")
         .await
         .unwrap();
     tokio::time::timeout(Duration::from_secs(1), async {
@@ -1530,7 +1638,11 @@ async fn explicit_reconnect_retires_a_live_primary_and_dials_again() {
     })
     .await
     .expect("first delivery started");
-    dialer.client.request_dial(&listener_id).await.unwrap();
+    dialer
+        .client
+        .request_dial(&listener_id, grant())
+        .await
+        .unwrap();
     wait_for_dial_attempts(&dialer, attempts_while_connected + 1).await;
     wait_for_peer_state(&dialer, &listener_id, ContactConnectionState::Connected).await;
     assert!(matches!(
@@ -1545,7 +1657,7 @@ async fn explicit_reconnect_retires_a_live_primary_and_dials_again() {
 
     let handle = dialer
         .client
-        .send_text(listener_id.clone(), "after explicit reconnect")
+        .send_text(listener_id.clone(), grant(), "after explicit reconnect")
         .await
         .unwrap();
     let incoming = tokio::time::timeout(Duration::from_secs(5), listener.incoming.recv())
@@ -1581,13 +1693,13 @@ async fn delayed_dial_and_peer_redial_agree_after_inbound_grace() {
     connect_test_routes(&alice, &bob).await;
     let routes = bob.transport.inner().test_routes.lock().await;
     bob.transport
-        .replace_contacts([alice.peer_id.clone()])
+        .replace_contacts([(alice.peer_id.clone(), grant())])
         .await
         .unwrap();
     wait_for_dial_attempts(&bob, 1).await;
     alice
         .transport
-        .replace_contacts([bob.peer_id.clone()])
+        .replace_contacts([(bob.peer_id.clone(), grant())])
         .await
         .unwrap();
     wait_for_connection_event(
@@ -1618,7 +1730,7 @@ async fn delayed_dial_and_peer_redial_agree_after_inbound_grace() {
     }
     let delivery = bob
         .client
-        .send_text(alice.peer_id.clone(), "after grace")
+        .send_text(alice.peer_id.clone(), grant(), "after grace")
         .await
         .unwrap();
     delivery.wait().await.unwrap();
@@ -1678,7 +1790,7 @@ async fn closing_primary_during_an_exchange_preserves_the_other_dial() {
     let (mut alice, mut bob, preferred) = overlapping_dials().await;
     let first = bob
         .client
-        .send_text(alice.peer_id.clone(), "before close")
+        .send_text(alice.peer_id.clone(), grant(), "before close")
         .await
         .unwrap();
     let (_send, mut recv) = tokio::time::timeout(Duration::from_secs(2), preferred.accept_bi())
@@ -1697,7 +1809,7 @@ async fn closing_primary_during_an_exchange_preserves_the_other_dial() {
     wait_for_standby_release(&bob.transport).await;
     let next = bob
         .client
-        .send_text(alice.peer_id.clone(), "after close")
+        .send_text(alice.peer_id.clone(), grant(), "after close")
         .await
         .unwrap();
     let next_id = next.message_id;
@@ -1726,7 +1838,7 @@ async fn later_inbound_dial_supersedes_a_preferred_outbound_without_disconnectin
     connect_test_routes(&alice, &bob).await;
     alice
         .transport
-        .replace_contacts([bob.peer_id.clone()])
+        .replace_contacts([(bob.peer_id.clone(), grant())])
         .await
         .unwrap();
     let initial = wait_for_connection_event(
@@ -1768,7 +1880,7 @@ async fn automatic_start_preserves_an_inbound_first_connection() {
     alice
         .transport
         .inner()
-        .ensure_outbound_session(bob.endpoint_id)
+        .ensure_outbound_session(bob.endpoint_id, grant())
         .await;
     assert_delivery_on(&alice, &bob, &inbound).await;
     assert_eq!(alice.transport.dial_attempt_count(), 0);
@@ -1783,7 +1895,11 @@ async fn assert_delivery_on(
 ) {
     let delivery = sender
         .client
-        .send_text(receiver.peer_id.clone(), "after connection selection")
+        .send_text(
+            receiver.peer_id.clone(),
+            grant(),
+            "after connection selection",
+        )
         .await
         .unwrap();
     let (mut send, mut recv) = tokio::time::timeout(Duration::from_secs(1), connection.accept_bi())
@@ -1890,7 +2006,7 @@ async fn a_stalled_path_fails_the_delivery_and_reconnects() {
     connect_test_routes(&dialer, &listener).await;
     dialer
         .transport
-        .replace_contacts([listener_id.clone()])
+        .replace_contacts([(listener_id.clone(), grant())])
         .await
         .unwrap();
     wait_for_peer_state(&dialer, &listener_id, ContactConnectionState::Connected).await;
@@ -1898,7 +2014,7 @@ async fn a_stalled_path_fails_the_delivery_and_reconnects() {
     dialer.transport.set_force_path_stall(true);
     let stalled = dialer
         .client
-        .send_text(listener_id.clone(), "into a black hole")
+        .send_text(listener_id.clone(), grant(), "into a black hole")
         .await
         .unwrap();
     // The second message is admitted while the first is in flight, so it waits in
@@ -1906,7 +2022,7 @@ async fn a_stalled_path_fails_the_delivery_and_reconnects() {
     // connection rather than failed for the momentary absence of a primary.
     let queued = dialer
         .client
-        .send_text(listener_id.clone(), "queued across the retirement")
+        .send_text(listener_id.clone(), grant(), "queued across the retirement")
         .await
         .unwrap();
     let result = stalled.wait().await;
@@ -1968,7 +2084,7 @@ async fn a_healthy_session_never_stalls_its_path() {
     connect_test_routes(&alice, &bob).await;
     alice
         .transport
-        .replace_contacts([bob_id.clone()])
+        .replace_contacts([(bob_id.clone(), grant())])
         .await
         .unwrap();
     wait_for_peer_state(&alice, &bob_id, ContactConnectionState::Connected).await;
@@ -1977,7 +2093,7 @@ async fn a_healthy_session_never_stalls_its_path() {
         let body = format!("healthy {round}");
         let handle = alice
             .client
-            .send_text(bob_id.clone(), body.clone())
+            .send_text(bob_id.clone(), grant(), body.clone())
             .await
             .unwrap();
         let incoming = tokio::time::timeout(Duration::from_secs(5), bob.incoming.recv())
@@ -2010,7 +2126,7 @@ async fn a_healthy_session_never_stalls_its_path() {
         );
     }
     assert_eq!(
-        alice.client.connection_state(&bob_id).await,
+        alice.client.connection_state(&bob_id, grant()).await,
         Some(ContactConnectionState::Connected)
     );
     assert_eq!(alice.transport.path_stall_retirement_count(), 0);
@@ -2036,7 +2152,7 @@ async fn retry_stops_on_shutdown() {
     .await;
     dialer
         .transport
-        .replace_contacts([listener_id.clone()])
+        .replace_contacts([(listener_id.clone(), grant())])
         .await
         .unwrap();
     wait_for_dial_attempts(&dialer, 2).await;
@@ -2070,7 +2186,7 @@ async fn shutdown_cleans_up_after_worker_failure() {
     let error = peer.transport.shutdown().await.unwrap_err();
     assert!(matches!(error, super::ChatStartError::Shutdown(_)));
     assert!(endpoint.is_closed());
-    assert_eq!(peer.client.connection_state(&contact).await, None);
+    assert_eq!(peer.client.connection_state(&contact, grant()).await, None);
 }
 
 /// Recovery must stop once the contact is removed from the local allowlist.
@@ -2090,14 +2206,17 @@ async fn retry_stops_when_contact_is_removed() {
     .await;
     dialer
         .transport
-        .replace_contacts([listener_id.clone()])
+        .replace_contacts([(listener_id.clone(), grant())])
         .await
         .unwrap();
     wait_for_dial_attempts(&dialer, 2).await;
 
     let inner = dialer.transport.inner().clone();
     dialer.transport.replace_contacts([]).await.unwrap();
-    assert_eq!(dialer.client.connection_state(&listener_id).await, None);
+    assert_eq!(
+        dialer.client.connection_state(&listener_id, grant()).await,
+        None
+    );
     let attempts_after_removal = inner.dial_attempts.load(Ordering::Acquire);
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(
@@ -2126,19 +2245,23 @@ async fn explicit_reconnect_attempts_without_waiting_for_backoff() {
     .await;
     dialer
         .transport
-        .replace_contacts([listener_id.clone()])
+        .replace_contacts([(listener_id.clone(), grant())])
         .await
         .unwrap();
     wait_for_peer_state(&dialer, &listener_id, ContactConnectionState::NotConnected).await;
     assert_eq!(dialer.transport.dial_attempt_count(), 1);
 
-    dialer.client.request_dial(&listener_id).await.unwrap();
+    dialer
+        .client
+        .request_dial(&listener_id, grant())
+        .await
+        .unwrap();
     wait_for_dial_attempts(&dialer, 2).await;
 
     // An unknown contact cannot be reconnected explicitly.
     let unknown = PeerId::from_canonical(SecretKey::from_bytes(&[105; 32]).public().to_string());
     assert!(matches!(
-        dialer.client.request_dial(&unknown).await,
+        dialer.client.request_dial(&unknown, grant()).await,
         Err(DeliveryError::NotAContact)
     ));
 
@@ -2182,7 +2305,8 @@ async fn outbound_dials_are_bounded_by_shared_semaphore() {
         bytes[0] = index as u8;
         let peer = peer_id_from_secret(&SecretKey::from_bytes(&bytes));
         let endpoint_id = peer_id_to_endpoint_id(&peer).unwrap();
-        contacts.push(peer);
+        let id = i64::try_from(index).unwrap() + 1;
+        contacts.push((peer, permission(id, id)));
         let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let dead_addr = dead_listener.local_addr().unwrap();
         drop(dead_listener);
@@ -2199,8 +2323,16 @@ async fn outbound_dials_are_bounded_by_shared_semaphore() {
         .replace_contacts(contacts.clone())
         .await
         .unwrap();
-    for peer in &contacts {
-        wait_for_peer_state(&alice, peer, ContactConnectionState::NotConnected).await;
+    for (peer, grant) in &contacts {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while alice.client.connection_state(peer, *grant).await
+                != Some(ContactConnectionState::NotConnected)
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
     }
     assert!(alice.transport.dial_peak_occupancy() <= MAX_OUTBOUND_DIALS);
     assert_eq!(alice.transport.dial_attempt_count(), contact_count);
@@ -2221,16 +2353,7 @@ async fn inbound_session_budget_rejects_extra_connections() {
     let _budget = exhaust_inbound_session_budget(alice.transport.inner()).await;
     assert_eq!(inbound_session_budget(alice.transport.inner()), 0);
 
-    let intruder = Endpoint::builder(presets::N0)
-        .secret_key(intruder_secret)
-        .alpns(vec![CHAT_ALPN.to_vec()])
-        .relay_mode(iroh::RelayMode::Disabled)
-        .clear_ip_transports()
-        .bind_addr("127.0.0.1:0")
-        .unwrap()
-        .bind()
-        .await
-        .unwrap();
+    let intruder = raw_endpoint(intruder_secret).await;
 
     let connection = intruder.connect(alice_addr, CHAT_ALPN).await.unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -2250,16 +2373,7 @@ async fn inbound_handler_budget_rejects_connections_before_handshake() {
     let _budget = exhaust_inbound_handler_budget(alice.transport.inner()).await;
     assert_eq!(inbound_handler_budget(alice.transport.inner()), 0);
 
-    let intruder = Endpoint::builder(presets::N0)
-        .secret_key(SecretKey::from_bytes(&[98; 32]))
-        .alpns(vec![CHAT_ALPN.to_vec()])
-        .relay_mode(iroh::RelayMode::Disabled)
-        .clear_ip_transports()
-        .bind_addr("127.0.0.1:0")
-        .unwrap()
-        .bind()
-        .await
-        .unwrap();
+    let intruder = raw_endpoint(SecretKey::from_bytes(&[98; 32])).await;
 
     let result = tokio::time::timeout(
         Duration::from_secs(2),
@@ -2285,7 +2399,11 @@ async fn removing_contact_releases_pending_dial_permit_before_returning() {
     let inner = alice.transport.inner().clone();
     // Hold the dial after admission, independent of QUIC timeout timing.
     let routes = inner.test_routes.lock().await;
-    alice.transport.replace_contacts([remote]).await.unwrap();
+    alice
+        .transport
+        .replace_contacts([(remote, grant())])
+        .await
+        .unwrap();
     wait_for_dial_attempts(&alice, 1).await;
     assert_eq!(
         inner.outbound_dials.available_permits(),
@@ -2303,7 +2421,7 @@ async fn attach_inbound_during_dial(
 ) -> iroh::endpoint::Connection {
     alice
         .transport
-        .replace_contacts([bob.peer_id.clone()])
+        .replace_contacts([(bob.peer_id.clone(), grant())])
         .await
         .unwrap();
     wait_for_dial_attempts(alice, 1).await;
@@ -2333,7 +2451,11 @@ async fn inbound_primary_preserves_pending_dial_across_manual_reconnect() {
         inner.outbound_dials.available_permits(),
         MAX_OUTBOUND_DIALS - 1
     );
-    alice.client.request_dial(&bob.peer_id).await.unwrap();
+    alice
+        .client
+        .request_dial(&bob.peer_id, grant())
+        .await
+        .unwrap();
     wait_for_peer_state(&alice, &bob.peer_id, ContactConnectionState::Connecting).await;
     assert_eq!(alice.transport.dial_attempt_count(), 1);
     alice.transport.shutdown().await.unwrap();
@@ -2362,7 +2484,7 @@ async fn late_dial_error_does_not_pollute_connected_diagnostics() {
     .expect("dial did not finish")
     .unwrap();
     assert_eq!(
-        alice.client.connection_state(&bob.peer_id).await,
+        alice.client.connection_state(&bob.peer_id, grant()).await,
         Some(ContactConnectionState::Connected)
     );
     alice.transport.shutdown().await.unwrap();

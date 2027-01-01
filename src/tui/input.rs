@@ -4,26 +4,47 @@
 //! [`Action`]. It never mutates data, opens overlays, sends messages, or checks
 //! transport state; those decisions stay in `TuiApp` and the session bridge.
 
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use super::{
     action::{Action, ChatMode, Panel, SidebarTab},
     components::props::InputContext,
 };
 
+/// A resize prompt has no visible input target, even for bracketed paste.
+/// Every resize event causes a fresh draw before the next event is read.
+pub(super) fn action_for_event(context: Option<InputContext>, event: Event) -> Action {
+    match event {
+        Event::Key(key) if key.kind == KeyEventKind::Press => {
+            if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+                return Action::Quit;
+            }
+            match context {
+                Some(context) => action_for_key(context, key),
+                None if key.code == KeyCode::Char('q') => Action::Quit,
+                None => Action::Noop,
+            }
+        }
+        Event::Paste(text) if context.is_some() => Action::Paste(text),
+        _ => Action::Noop,
+    }
+}
+
 /// Maps one key press to an application action for the current UI context.
 ///
-/// Control-C remains a global quit action. Modal overlays trap navigation, chat
-/// insert mode owns printable characters, and all other keys use the focused
-/// panel's normal command map.
-pub fn action_for_key(context: InputContext, key: KeyEvent) -> Action {
-    if key.kind != KeyEventKind::Press {
-        return Action::Noop;
-    }
-    if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
-        return Action::Quit;
-    }
+/// Modal overlays and chat insert mode take priority over tab shortcuts,
+/// which remain available across panel focus changes in normal mode.
+fn action_for_key(context: InputContext, key: KeyEvent) -> Action {
     if context.overlay_open {
+        if context.form_open {
+            match key.code {
+                KeyCode::Tab | KeyCode::Down => return Action::Navigate(1),
+                KeyCode::BackTab | KeyCode::Up => return Action::Navigate(-1),
+                KeyCode::PageUp => return Action::Page(-1),
+                KeyCode::PageDown => return Action::Page(1),
+                _ => {}
+            }
+        }
         if context.overlay_text_entry {
             return overlay_text_action(key);
         }
@@ -40,6 +61,16 @@ pub fn action_for_key(context: InputContext, key: KeyEvent) -> Action {
     match key.code {
         KeyCode::Char('1') => return Action::SelectSidebarTab(SidebarTab::Contacts),
         KeyCode::Char('2') => return Action::SelectSidebarTab(SidebarTab::Relays),
+        KeyCode::Char('p') => return Action::OpenProfile,
+        KeyCode::Char('n') if context.sidebar_tab == SidebarTab::Relays => {
+            return Action::OpenNostr;
+        }
+        KeyCode::Char('f') if context.sidebar_tab == SidebarTab::Contacts => {
+            return Action::AddFriend;
+        }
+        KeyCode::Char('d') if context.sidebar_tab == SidebarTab::Contacts => {
+            return Action::FriendDetails;
+        }
         _ => {}
     }
     normal_action(context, key)
@@ -48,6 +79,16 @@ pub fn action_for_key(context: InputContext, key: KeyEvent) -> Action {
 /// Maps navigation and activation keys while a non-text overlay is open.
 fn overlay_action(key: KeyEvent) -> Action {
     match key.code {
+        KeyCode::Char('a') if key.modifiers == KeyModifiers::NONE => Action::AddRelay,
+        KeyCode::Char('s') if key.modifiers == KeyModifiers::NONE => Action::ToggleSearch,
+        KeyCode::Char('p') if key.modifiers == KeyModifiers::NONE => Action::TogglePublish,
+        KeyCode::Char('r') if key.modifiers == KeyModifiers::NONE => Action::RemoveRelay,
+        KeyCode::Char('y') if key.modifiers == KeyModifiers::NONE => Action::ConfirmReview,
+        KeyCode::Char('v') if key.modifiers == KeyModifiers::NONE => Action::ComparedKey,
+        KeyCode::Char('f') if key.modifiers == KeyModifiers::NONE => Action::AddFriend,
+        KeyCode::Char(ch @ '1'..='9') if key.modifiers == KeyModifiers::NONE => {
+            Action::ToggleHint(ch as usize - '1' as usize)
+        }
         KeyCode::Char('j') | KeyCode::Down => Action::Navigate(1),
         KeyCode::Char('k') | KeyCode::Up => Action::Navigate(-1),
         KeyCode::Char('h') | KeyCode::Left => Action::Navigate(-1),
@@ -58,7 +99,7 @@ fn overlay_action(key: KeyEvent) -> Action {
     }
 }
 
-/// Maps editing keys while the add-contact text overlay owns input.
+/// Maps editing keys while a modal text editor owns input.
 fn overlay_text_action(key: KeyEvent) -> Action {
     match key.code {
         KeyCode::Esc => Action::CloseOverlay,
@@ -156,11 +197,60 @@ mod tests {
         overlay_text_entry: bool,
     ) -> InputContext {
         InputContext {
+            sidebar_tab: SidebarTab::Contacts,
             focus,
             chat_mode,
             overlay_open,
+            form_open: false,
             overlay_text_entry,
         }
+    }
+
+    #[test]
+    fn normal_shortcuts_follow_the_sidebar_across_panels() {
+        for focus in [Panel::List, Panel::Chat, Panel::Details] {
+            let contacts = context(focus, ChatMode::Normal, false, false);
+            let relays = InputContext {
+                sidebar_tab: SidebarTab::Relays,
+                ..contacts
+            };
+            for (ch, contact_action, relay_action) in [
+                ('f', Action::AddFriend, Action::Noop),
+                ('d', Action::FriendDetails, Action::Noop),
+                ('n', Action::Noop, Action::OpenNostr),
+                ('p', Action::OpenProfile, Action::OpenProfile),
+            ] {
+                let event = key(KeyCode::Char(ch));
+                assert_eq!(action_for_key(contacts, event), contact_action);
+                assert_eq!(action_for_key(relays, event), relay_action);
+            }
+        }
+    }
+
+    #[test]
+    fn relay_shortcuts_yield_to_editors_and_modal_commands() {
+        let relays = InputContext {
+            sidebar_tab: SidebarTab::Relays,
+            ..context(Panel::Chat, ChatMode::Insert, false, false)
+        };
+        let modal = InputContext {
+            overlay_open: true,
+            ..relays
+        };
+        let text = InputContext {
+            overlay_text_entry: true,
+            ..modal
+        };
+        for ch in ['n', 'p', 'f', 'd'] {
+            let event = key(KeyCode::Char(ch));
+            assert_eq!(action_for_key(relays, event), Action::InsertChar(ch));
+            assert_eq!(action_for_key(text, event), Action::InsertChar(ch));
+        }
+        assert_eq!(
+            action_for_key(modal, key(KeyCode::Char('p'))),
+            Action::TogglePublish
+        );
+        assert_eq!(action_for_key(modal, key(KeyCode::Char('n'))), Action::Noop);
     }
 
     #[test]
@@ -308,16 +398,16 @@ mod tests {
         let context = context(Panel::List, ChatMode::Normal, true, false);
         assert_eq!(action_for_key(context, key(KeyCode::Tab)), Action::Noop);
         assert_eq!(
-            action_for_key(
-                context,
-                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)
+            action_for_event(
+                Some(context),
+                Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL))
             ),
             Action::Quit
         );
     }
 
     #[test]
-    fn add_contact_overlay_accepts_characters_and_esc() {
+    fn text_overlay_accepts_characters_and_esc() {
         let context = context(Panel::List, ChatMode::Normal, true, true);
         assert_eq!(
             action_for_key(context, key(KeyCode::Char('a'))),
