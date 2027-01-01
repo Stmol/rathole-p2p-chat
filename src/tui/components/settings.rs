@@ -151,6 +151,15 @@ pub(crate) fn render_settings(
             doc.push(origin, normal);
             if matches!(
                 edit,
+                NostrEdit::Search { enabled: false, .. } | NostrEdit::Remove { .. }
+            ) {
+                doc.push(
+                    "Withdraw daily name checks here before saving. Resuming them requires fresh approval even if saving fails.",
+                    warning,
+                );
+            }
+            if matches!(
+                edit,
                 NostrEdit::Remove { .. } | NostrEdit::Publish { enabled: false, .. }
             ) {
                 doc.push(
@@ -247,6 +256,17 @@ mod tests {
     #[test]
     fn disclosure_precedes_every_confirmation_and_reflows_at_minimum_width() {
         for (page, terms) in [
+            (
+                Page::Nostr(
+                    NostrEdit::Remove { index: 0 },
+                    "wss://user.example.org/".into(),
+                ),
+                vec![
+                    "Withdrawdailynamechecks",
+                    "Withdrawanypublicationapproval",
+                    "freshapproval",
+                ],
+            ),
             (
                 Page::Mode(IrohPathMode::DirectOnly),
                 vec![

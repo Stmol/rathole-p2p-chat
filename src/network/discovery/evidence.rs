@@ -141,8 +141,10 @@ impl Observations {
             complete,
             sources,
         } = self.merge(history)?;
-        retain_profiles(&profiles, &mut barriers);
         let latest = confirmed_profile(&profiles, &complete);
+        // Storage safety is an application decision. The newest safe signed
+        // predecessor must still be available if the winner cannot be kept.
+        barriers.extend(profiles);
         Ok(ProfileSelection {
             latest,
             barriers,
@@ -174,8 +176,8 @@ impl Observations {
             );
             Ok(winner)
         });
-        retain_profiles(&profiles, &mut barriers);
         let profile = confirmed_profile(&profiles, &complete);
+        barriers.extend(profiles);
         Ok(Selection {
             roster,
             profile,
@@ -197,17 +199,6 @@ fn confirmed_profile(
         );
     }
     Ok(winner.cloned())
-}
-
-fn retain_profiles(profiles: &[Evidence], barriers: &mut Vec<Evidence>) {
-    if let Some(last) = profiles.last() {
-        barriers.extend(
-            profiles
-                .iter()
-                .filter(|e| e.0.created_at == last.0.created_at)
-                .cloned(),
-        );
-    }
 }
 
 fn latest(events: &[Evidence]) -> Result<Option<&Evidence>> {

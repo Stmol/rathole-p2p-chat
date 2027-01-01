@@ -16,7 +16,7 @@ mod profile;
 mod settings;
 
 use crate::domain::{
-    account_profile::{ProfileIntent, ProfileRole, ProfileUpdate, SETTINGS_PAUSE},
+    account_profile::{ProfileIntent, ProfileRole, ProfileUpdate, REFRESH_PAUSE, SETTINGS_PAUSE},
     connection::ContactConnectionState,
     contact::{ContactId, Grant},
     friend::{FriendIntent, FriendUpdate},
@@ -374,13 +374,13 @@ impl TuiApp {
             self.status = None;
         }
         if action == Action::Quit {
-            // Shutdown can win the session's select before it receives Stop.
+            // Shutdown can win the session's select before a consent edit arrives.
             // Require a fresh quit after the user can see the outcome.
             if self
                 .overlay
                 .profile
                 .as_ref()
-                .is_some_and(|state| state.stopping())
+                .is_some_and(|state| state.committing())
                 || self.overlay.applying_settings.is_some()
                 || self
                     .overlay
@@ -870,11 +870,12 @@ impl TuiApp {
             UiCommand::SettingsBlocked(message) => {
                 self.data.transport_mode =
                     TransportMode::Blocked(self.data.transport_mode.active());
-                if self.data.profile.role == ProfileRole::Primary {
-                    let mut view = self.data.profile.clone();
+                let mut view = self.data.profile.clone();
+                view.refresh_pause = Some(REFRESH_PAUSE);
+                if view.role == ProfileRole::Primary {
                     view.publication_pause = Some(SETTINGS_PAUSE);
-                    self.apply_profile(ProfileUpdate::Snapshot(view));
                 }
+                self.apply_profile(ProfileUpdate::Snapshot(view));
                 self.details.relays_scroll = 0;
                 self.overlay.applying_settings = None;
                 self.dismiss_settings();

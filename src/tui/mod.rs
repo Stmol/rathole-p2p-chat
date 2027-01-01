@@ -73,7 +73,7 @@ fn run_loop(
     let mut next_connecting_frame = Instant::now() + connecting_frame_interval;
 
     while !app.should_quit {
-        drain_commands(&mut app, &command_rx);
+        drain_commands(&mut app, &command_rx, &effect_tx);
         // A fatal session error must leave the alternate screen before
         // session.shutdown().await reports the recovery instructions.
         if effect_tx.is_closed() {
@@ -96,7 +96,7 @@ fn run_loop(
             if action != action::Action::Noop {
                 app.update(action);
                 dispatch_effect(&mut app, &effect_tx);
-                drain_commands(&mut app, &command_rx);
+                drain_commands(&mut app, &command_rx, &effect_tx);
                 next_blink = Instant::now() + blink_interval;
             }
         } else if Instant::now() >= next_blink {
@@ -110,11 +110,18 @@ fn run_loop(
 /// Maximum number of queued application commands applied in one frame.
 const COMMAND_DRAIN_LIMIT: usize = 64;
 
-/// Applies a bounded batch of incoming commands before the next render.
-fn drain_commands(app: &mut TuiApp, command_rx: &std::sync::mpsc::Receiver<UiCommand>) {
+/// Invalidated reviews must release the session without waiting for another key.
+fn drain_commands(
+    app: &mut TuiApp,
+    command_rx: &std::sync::mpsc::Receiver<UiCommand>,
+    effect_tx: &tokio::sync::mpsc::Sender<UiEffect>,
+) {
     for _ in 0..COMMAND_DRAIN_LIMIT {
         match command_rx.try_recv() {
-            Ok(command) => app.apply_command(command),
+            Ok(command) => {
+                app.apply_command(command);
+                dispatch_effect(app, effect_tx);
+            }
             Err(std::sync::mpsc::TryRecvError::Empty)
             | Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
         }
@@ -148,9 +155,22 @@ fn dispatch_effect(app: &mut TuiApp, effect_tx: &tokio::sync::mpsc::Sender<UiEff
             contact_log(*contact_id).body_bytes(body.len()),
         ),
     };
-    // The TUI is the only sender. Leave room for dismissal while a hidden
-    // search and normal chat share the bounded queue.
-    let sent = if app.searching_friend() && effect_tx.capacity() == 1 && !effect_tx.is_closed() {
+    // The TUI is the sole sender. A local review can lead to a session
+    // preview, then a confirmation or cancellation. Keep room for both,
+    // independently of the friend cancellation slot held from the first
+    // preview request until dismissal, completion or commitment.
+    use crate::domain::account_profile::ProfileIntent;
+    let reserved = usize::from(app.friend_needs_cancel())
+        + match &effect {
+            UiEffect::Profile(ProfileIntent::HoldReview) => 2,
+            UiEffect::Profile(
+                ProfileIntent::ReviewShare(..)
+                | ProfileIntent::ReviewRefresh(..)
+                | ProfileIntent::ReviewPublication(..),
+            ) => 1,
+            _ => 0,
+        };
+    let sent = if effect_tx.capacity() <= reserved && !effect_tx.is_closed() {
         Err(TrySendError::Full(effect))
     } else {
         effect_tx.try_send(effect)
@@ -194,6 +214,7 @@ fn queue_failure(effect: UiEffect, full: bool) -> UiCommand {
             let message = match intent {
                 FriendIntent::Preview(..) => failure!("Preview"),
                 FriendIntent::Refresh(..) => failure!("Refresh"),
+                FriendIntent::RefreshName(..) => failure!("Name check"),
                 FriendIntent::Recheck(..) => failure!("Recheck"),
                 FriendIntent::Search(..) => failure!("Search"),
                 FriendIntent::Confirm(..) => failure!("Approval"),
@@ -214,6 +235,14 @@ fn queue_failure(effect: UiEffect, full: bool) -> UiCommand {
                 ProfileIntent::ReviewPublication(..) => failure!("Publish review"),
                 ProfileIntent::ConfirmPublication(..) => failure!("Publish"),
                 ProfileIntent::Stop(..) => failure!("Stop"),
+                ProfileIntent::ReviewRefresh(..) => failure!("Daily check review"),
+                ProfileIntent::ConfirmRefresh(..) => failure!("Save daily checks"),
+                ProfileIntent::StopRefresh(..) => failure!("Stop daily checks"),
+                ProfileIntent::HoldReview => {
+                    return UiCommand::Profile(ProfileUpdate::ReviewUnavailable(failure!(
+                        "Review"
+                    )));
+                }
                 ProfileIntent::Cancel => {
                     return UiCommand::ShowStatus(failure!("Cancel review").into());
                 }
@@ -259,6 +288,8 @@ mod tests {
             hints: vec![],
             targets: vec![],
             sources: vec![],
+            refresh_relays: vec![],
+            refresh_pause: None,
             publication: None,
             metadata: None,
             publication_pause: None,
@@ -344,24 +375,26 @@ mod tests {
     #[test]
     fn drain_commands_applies_every_pending_command_before_the_next_frame() {
         let (tx, rx) = std::sync::mpsc::channel();
+        let (effects, _receiver) = tokio::sync::mpsc::channel(1);
         let mut app = TuiApp::demo();
         tx.send(UiCommand::ShowStatus("first".into())).unwrap();
         tx.send(UiCommand::ShowStatus("second".into())).unwrap();
-        drain_commands(&mut app, &rx);
+        drain_commands(&mut app, &rx, &effects);
         assert_eq!(app.status(), Some("second"));
     }
 
     #[test]
     fn drain_commands_caps_work_per_tick_and_leaves_the_remainder() {
         let (tx, rx) = std::sync::mpsc::channel();
+        let (effects, _receiver) = tokio::sync::mpsc::channel(1);
         let mut app = TuiApp::demo();
         for index in 1..=65 {
             tx.send(UiCommand::ShowStatus(format!("status-{index}")))
                 .unwrap();
         }
-        drain_commands(&mut app, &rx);
+        drain_commands(&mut app, &rx, &effects);
         assert_eq!(app.status(), Some("status-64"));
-        drain_commands(&mut app, &rx);
+        drain_commands(&mut app, &rx, &effects);
         assert_eq!(app.status(), Some("status-65"));
     }
 }

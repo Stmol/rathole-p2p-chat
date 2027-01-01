@@ -284,6 +284,7 @@ pub struct Completion {
 }
 
 pub struct Report {
+    pub(crate) confirmed_profile: Option<ContactId>,
     pub sources: Vec<Source>,
     pub outcome: Outcome,
     pub(crate) profile_warning: Option<&'static str>,
@@ -319,6 +320,7 @@ impl Completion {
             Reply::Collected(key, observations) => (key, observations),
             Reply::Unavailable(error) => {
                 return Ok(Report {
+                    confirmed_profile: None,
                     sources: vec![],
                     profile_warning: None,
                     outcome: Outcome::Unavailable(refresh.expect("refresh only"), error),
@@ -328,6 +330,7 @@ impl Completion {
                 let id = refresh.expect("refresh only");
                 book.offline(|db, snapshot| db.set_binding(snapshot, id, None))?;
                 return Ok(Report {
+                    confirmed_profile: None,
                     sources: vec![],
                     profile_warning: None,
                     outcome: Outcome::Reassigned(id),
@@ -347,6 +350,9 @@ impl Completion {
             .map_or(&[][..], Vec::as_slice);
         let now = Timestamp::now();
         let mut selection = observations.select(local, history, now)?;
+        if key == current.local.account() {
+            super::friend_profile::retain_latest_profiles(&mut selection.barriers);
+        }
         if key == current.local.account()
             && let super::metadata::Preflight::Withdraw =
                 super::metadata::check_history(current, &selection.barriers)?
@@ -356,7 +362,8 @@ impl Completion {
         }
         let active = current
             .approval(key)
-            .is_some_and(|approval| !approval.active().is_empty());
+            .and_then(|approval| approval.active().first())
+            .map(|peer| current.owner(peer).expect("active grant").contact);
         let mut profile =
             book.friend_profile(key, &mut selection.barriers, selection.profile, now)?;
         if !selection
@@ -366,10 +373,11 @@ impl Completion {
         {
             profile.warning = Some("Name lookup skipped. Insufficient evidence space");
         }
+        let confirmed_profile = active.filter(|_| profile.cache.is_some());
         book.remember_history(
             key,
             &selection.barriers,
-            profile.cache.as_ref().filter(|_| active),
+            confirmed_profile.zip(profile.cache.as_ref()),
         )?;
         let binding = name
             .map(|name| -> Result<Binding> {
@@ -409,6 +417,7 @@ impl Completion {
             }
         };
         Ok(Report {
+            confirmed_profile,
             sources: selection.sources,
             profile_warning: profile.warning,
             outcome,

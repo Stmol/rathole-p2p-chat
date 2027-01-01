@@ -42,6 +42,7 @@ fn prepare(app: &mut TuiApp, text: &str) -> FriendId {
 }
 fn destinations(name: Option<&str>) -> Destinations {
     Destinations {
+        profile_only: false,
         account: name.is_none().then(account_id),
         name: name.map(String::from),
         configured: vec![Relay::saved("wss://source.example.org").unwrap()],
@@ -122,7 +123,7 @@ fn hints_start_unchecked_and_a_cancelled_search_cannot_replace_the_new_one() {
     effects
         .try_send(UiEffect::RetryContact(contact(2).devices[0].grant))
         .unwrap();
-    assert!(app.searching_friend());
+    assert!(app.friend_needs_cancel());
     app.pending_effect = Some(UiEffect::RetryContact(contact(3).devices[0].grant));
     crate::tui::dispatch_effect(&mut app, &effects);
     assert_eq!(effects.capacity(), 1);
@@ -342,6 +343,120 @@ fn inactive_account_can_be_restored_but_a_missing_live_grant_blocks_review() {
             assert!(app.take_effect().is_none());
         }
     }
+}
+
+#[test]
+fn friend_previews_leave_room_for_escape_before_the_session_reads_the_request() {
+    for open in [
+        &[Char('f'), Char('a'), Enter][..],
+        &[Char('d'), Tab, Tab, Enter],
+        &[Char('d'), Tab, Tab, Tab, Enter],
+        &[Char('d'), BackTab, Enter],
+    ] {
+        let mut app = TuiApp::demo();
+        let row = approved(None, Some(Address::Verified("amy@example.org".into())));
+        app.apply_command(UiCommand::ContactsReplaced(vec![row]));
+        let (effects, mut queued) = tokio::sync::mpsc::channel(2);
+        effects
+            .try_send(UiEffect::RetryContact(contact(3).devices[0].grant))
+            .unwrap();
+        keys(&mut app, open);
+        crate::tui::dispatch_effect(&mut app, &effects);
+        assert!(frame(&mut app, 120, 26).contains("failed: busy, retry"));
+        keys(&mut app, &[Esc]);
+        assert!(app.take_effect().is_none());
+        assert!(matches!(queued.try_recv(), Ok(UiEffect::RetryContact(_))));
+        assert!(queued.try_recv().is_err());
+
+        keys(&mut app, open);
+        crate::tui::dispatch_effect(&mut app, &effects);
+        keys(&mut app, &[Esc]);
+        crate::tui::dispatch_effect(&mut app, &effects);
+        let UiEffect::Friend(request) = queued.try_recv().unwrap() else {
+            panic!("expected friend preview")
+        };
+        assert_eq!(
+            queued.try_recv().unwrap(),
+            UiEffect::Friend(FriendIntent::Cancel(request.id()))
+        );
+    }
+}
+
+#[test]
+fn one_time_name_check_previews_only_the_pinned_key_and_search_relays() {
+    let mut app = TuiApp::demo();
+    let row = approved(None, Some(Address::Verified("amy@example.org".into())));
+    let target = row.id();
+    app.apply_command(UiCommand::ContactsReplaced(vec![row]));
+    let mut dest = destinations(None);
+    dest.profile_only = true;
+    dest.configured
+        .push(Relay::saved("wss://second.example.org").unwrap());
+    app.data.profile.sources = dest.configured.clone();
+    for cancel in [true, false] {
+        keys(&mut app, &[Char('d'), BackTab]);
+        assert!(frame(&mut app, 40, 12).contains("Check name once"));
+        keys(&mut app, &[Enter]);
+        let FriendIntent::RefreshName(id, contact, account) = intent(&mut app) else {
+            panic!()
+        };
+        assert_eq!((contact, account), (target, account_id()));
+        apply(&mut app, FriendUpdate::Destinations(id, dest.clone()));
+        let wide = frame(&mut app, 120, 26);
+        assert!(wide.contains(&account.npub()) && wide.contains("operators see your IP"));
+        assert!(wide.contains("One profile check only") && !wide.contains("amy@example.org"));
+        for relay in &dest.configured {
+            assert!(wide.contains(relay.as_str()), "{wide}");
+        }
+        keys(&mut app, &[Enter]);
+        assert!(app.take_effect().is_none());
+        if cancel {
+            keys(&mut app, &[Esc]);
+            assert_eq!(intent(&mut app), FriendIntent::Cancel(id));
+        } else {
+            keys(&mut app, &[PageDown, Enter]);
+            assert_eq!(intent(&mut app), FriendIntent::Search(id, vec![]));
+            apply(
+                &mut app,
+                FriendUpdate::Finished(id, "Name checked".into(), vec![]),
+            );
+            assert!(frame(&mut app, 40, 12).contains("Name checked"));
+        }
+    }
+    assert!(app.data.profile.refresh_relays.is_empty());
+}
+
+#[test]
+fn name_status_distinguishes_stale_and_confirmed_results_under_a_local_alias() {
+    use crate::domain::friend::{RefreshResult, RefreshStatus};
+    let mut app = TuiApp::demo();
+    let mut row =
+        approved(Some("Local"), None).with_profile(Some(Alias::new("Bob".into()).unwrap()), None);
+    for (result, expected) in [
+        (RefreshResult::Empty, "No profile found"),
+        (RefreshResult::Failure, "Check failed"),
+        (RefreshResult::Success, "Profile confirmed"),
+    ] {
+        row.refresh = Some(RefreshStatus {
+            result,
+            next: Some(nostr::types::Timestamp::from_secs(2_000_000_000)),
+        });
+        app.apply_command(UiCommand::ContactsReplaced(vec![row.clone()]));
+        keys(&mut app, &[Char('d')]);
+        let text = frame(&mut app, 120, 26);
+        assert!(text.contains("#2 · Local") && text.contains("Public name · \"Bob\""));
+        assert!(
+            text.contains(expected) && text.contains("Next eligible · 2033-05-18 03:33:20 UTC")
+        );
+        assert_eq!(
+            text.contains("cached name stale"),
+            result != RefreshResult::Success
+        );
+        keys(&mut app, &[Esc]);
+    }
+    app.apply_command(UiCommand::ContactsReplaced(vec![contact(2)]));
+    keys(&mut app, &[Char('d')]);
+    assert!(!frame(&mut app, 120, 26).contains("Check name once"));
 }
 
 #[test]

@@ -161,9 +161,9 @@ pub async fn run(cli: Cli) -> Result<()> {
                 .load()
                 .map_err(failure("Load contacts", "database verification failed"))?;
             let snapshot = database
-                .restrict_publication(&expected, policy, policy)
+                .restrict_discovery(&expected, policy, policy)
                 .map_err(failure(
-                    "Check publication permissions",
+                    "Check discovery permissions",
                     "could not reconcile saved decisions",
                 ))?;
             drop(database);

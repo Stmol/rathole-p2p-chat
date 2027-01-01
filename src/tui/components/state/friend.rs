@@ -5,6 +5,7 @@ use crate::{
     domain::{
         contact::{ApprovalAction, ApprovalPreview, ContactId, KeyConfirmation, Permission},
         friend::{Destinations, FriendId},
+        identity::AccountId,
         nostr::RelayHint,
     },
     tui::{components::form::Viewport, model::ContactView},
@@ -15,6 +16,7 @@ pub(crate) enum Page {
     Details(ContactId),
     Alias(ContactId, TextEditor, Option<&'static str>),
     Preparing,
+    PreparingName(AccountId),
     Destinations(Destinations, Vec<RelayHint>),
     Searching(Destinations),
     Review {
@@ -61,6 +63,7 @@ pub(crate) enum Control {
     Edit,
     Copy,
     Refresh,
+    RefreshName,
     Recheck,
 }
 impl Control {
@@ -71,6 +74,7 @@ impl Control {
             if contact.address.is_some() {
                 controls.push(Self::Recheck);
             }
+            controls.push(Self::RefreshName);
         }
         controls
     }
@@ -79,6 +83,7 @@ impl Control {
             Self::Edit => "Edit alias",
             Self::Copy => "Copy Nostr ID",
             Self::Refresh => "Refresh name and devices",
+            Self::RefreshName => "Check name once",
             Self::Recheck => "Recheck address",
         }
     }
@@ -123,6 +128,16 @@ impl FriendState {
     }
     pub fn committing(&self) -> bool {
         matches!(self.page, Page::Committing)
+    }
+    pub fn needs_cancel(&self) -> bool {
+        matches!(
+            self.page,
+            Page::Preparing
+                | Page::PreparingName(_)
+                | Page::Destinations(..)
+                | Page::Searching(_)
+                | Page::Review { .. }
+        )
     }
     pub fn background_hint(&self) -> &'static str {
         if matches!(self.page, Page::Searching(_)) {

@@ -296,12 +296,29 @@ impl ContactBook {
         &mut self,
         account: crate::domain::identity::AccountId,
         evidence: &[Evidence],
-        profile: Option<&crate::storage::sqlite::profiles::CachedProfile>,
+        profile: Option<(
+            crate::domain::contact::ContactId,
+            &crate::storage::sqlite::profiles::CachedProfile,
+        )>,
     ) -> Result<()> {
         if self.current()?.supersedes_publication(account, evidence)? {
             self.cancel_kind(Kind::Metadata);
         }
-        self.offline(|db, expected| db.remember_with_profile(expected, account, evidence, profile))
+        self.offline(|db, expected| {
+            let check = match profile {
+                Some((id, cache)) if !expected.profiles.refresh_relays().is_empty() => {
+                    Some((id, super::super::refresh::confirmed(cache.fetched_at())?))
+                }
+                _ => None,
+            };
+            db.remember_with_profile(
+                expected,
+                account,
+                evidence,
+                profile.map(|(_, cache)| cache),
+                check,
+            )
+        })
     }
 
     fn commit_review(

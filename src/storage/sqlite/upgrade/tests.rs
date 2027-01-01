@@ -436,8 +436,7 @@ fn with_consent(repo: &mut Repository, current: &Snapshot) -> Snapshot {
         relays.map(|relay| NostrRow::new(relay.as_str(), RelaySource::User, true, true).unwrap());
     let before = NostrPolicy::new(1, rows.to_vec()).unwrap();
     let after = NostrPolicy::new(1, rows[..3].to_vec()).unwrap();
-    repo.restrict_publication(&current, &before, &after)
-        .unwrap()
+    repo.restrict_discovery(&current, &before, &after).unwrap()
 }
 
 fn restore_v4(path: &Path, current: &Snapshot) {

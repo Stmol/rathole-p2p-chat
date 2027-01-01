@@ -9,6 +9,7 @@
 pub(super) mod contacts;
 mod friend;
 mod profile;
+mod refresh;
 mod settings;
 use super::contacts::WriteFailure as PersistError;
 use crate::storage::sqlite::Edit as ContactEdit;
@@ -146,6 +147,7 @@ impl<R: ContactRepository> ChatSessionStartup<R> {
             settings_revision: SettingsRevision::default(),
             friend: friend::FriendSession::default(),
             profile: profile::ProfileSession::new(repository.has_publication()?),
+            refresh: refresh::RefreshSession::new(repository.has_daily_checks()?),
             completions: tokio::task::JoinSet::new(),
             secret_key,
             transport,
@@ -208,6 +210,7 @@ struct SessionRuntime<R> {
     settings_revision: SettingsRevision,
     friend: friend::FriendSession,
     profile: profile::ProfileSession,
+    refresh: refresh::RefreshSession,
     completions: tokio::task::JoinSet<Settlement>,
     /// Device secret, retained so a transport rebuild keeps the same peer id.
     secret_key: SecretKey,
@@ -250,6 +253,7 @@ enum Control {
     Shutdown,
     Effect(UiEffect),
     Profile(profile::Event),
+    Refresh(refresh::Event),
     Search(
         (
             crate::domain::friend::FriendId,
@@ -276,6 +280,7 @@ impl<R: ContactRepository> SessionRuntime<R> {
                         Some(effect) = self.effect_rx.recv() => Control::Effect(effect),
                         event = self.friend.next() => Control::Search(event),
                         event = self.profile.next() => Control::Profile(event),
+                        event = self.refresh.next() => Control::Refresh(event),
                     }
                 } => {
                     let result = match control {
@@ -297,8 +302,12 @@ impl<R: ContactRepository> SessionRuntime<R> {
                         },
                         Control::Search(event) => self.complete_friend(event).map_err(super::failure("Complete search", "contact verification failed")),
                         Control::Profile(event) => self.handle_profile_event(event).map_err(super::failure("Update Profile", "could not verify publication state")),
+                        Control::Refresh(event) => self.handle_refresh(event).map_err(super::failure("Refresh names","could not verify profile state")),
                     };
                     if let Err(error) = result { break Err(error); }
+                    if let Err(error) = self.schedule_refresh() {
+                        break Err(super::failure("Schedule names","could not verify profile state")(error));
+                    }
                 }
                 Some(incoming) = self.incoming_rx.recv() => self.publish_incoming(incoming),
                 Some(result) = self.completions.join_next() => match result {
@@ -312,6 +321,7 @@ impl<R: ContactRepository> SessionRuntime<R> {
         };
         logging::log_event("session", "session_runtime_stopping", LogFields::default());
         drop(self.friend);
+        drop(self.refresh);
         self.profile.shutdown().await;
         let result = match (outcome, self.transport.shutdown().await) {
             (outcome, Ok(())) => outcome,
@@ -362,6 +372,15 @@ impl<R: ContactRepository> SessionRuntime<R> {
 
     async fn handle_effect(&mut self, effect: UiEffect) -> Result<()> {
         log_ui_effect(&effect);
+        if matches!(
+            effect,
+            UiEffect::Friend(_)
+                | UiEffect::RemoveContact(_)
+                | UiEffect::RemoveDevice(_)
+                | UiEffect::EditNostr { .. }
+        ) {
+            self.refresh.yield_to_foreground();
+        }
         match effect {
             UiEffect::Friend(intent) => self.handle_friend(intent).await?,
             UiEffect::RemoveContact(id) => {
@@ -925,6 +944,9 @@ mod tests {
         fn has_publication(&self) -> Result<bool> {
             Ok(false)
         }
+        fn has_daily_checks(&self) -> Result<bool> {
+            Ok(false)
+        }
         fn apply(
             &mut self,
             edit: ContactEdit,
@@ -1135,6 +1157,7 @@ mod tests {
             settings_revision: SettingsRevision::default(),
             friend: friend::FriendSession::default(),
             profile: profile::ProfileSession::new(false),
+            refresh: refresh::RefreshSession::new(false),
             secret_key: alice_secret,
             transport: alice_transport,
             client: alice_client,

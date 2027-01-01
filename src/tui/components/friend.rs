@@ -32,6 +32,8 @@ pub(crate) fn render_friend(
         Page::Details(_) => " Friend details ",
         Page::Alias(..) => " Edit alias ",
         Page::Preparing => " Preparing search ",
+        Page::PreparingName(_) => " Preparing name check ",
+        Page::Destinations(dest, _) if dest.profile_only => " Check name once ",
         Page::Destinations(..) => " Search destinations ",
         Page::Searching(_) => " Searching ",
         Page::Review { preview, .. } => match preview.action {
@@ -81,6 +83,12 @@ pub(crate) fn render_friend(
                 if let Some(name) = &row.public_name {
                     doc.push(&format!("Public name · {:?}", name.as_str()), normal);
                 }
+                if let Some(status) = row.name_check_status() {
+                    doc.push(&format!("Name check · {status}"), normal);
+                }
+                if let Some(next) = row.refresh.and_then(|check| check.next) {
+                    doc.push(&format!("Next eligible · {}", date(next.as_secs())), muted);
+                }
                 doc.push(&format!("NIP-05 · {}", row.address_status()), normal);
             } else {
                 doc.push("Device only", muted);
@@ -118,7 +126,7 @@ pub(crate) fn render_friend(
             }
             "Enter Save   Esc Cancel"
         }
-        Page::Preparing => "Esc Cancel",
+        Page::Preparing | Page::PreparingName(_) => "Esc Cancel",
         Page::Destinations(dest, selected) => {
             if let Some(name) = &dest.name {
                 doc.push(&format!("HTTPS · {name}"), normal.bold());
@@ -134,10 +142,14 @@ pub(crate) fn render_friend(
                 "Relay operators see your IP and the public key being searched. No posting or approval.",
                 warning,
             );
-            doc.push(
-                "Look up public name and devices. Existing friends' names can update without device approval.",
-                normal,
-            );
+            if dest.profile_only {
+                doc.push("One profile check only. No devices, address lookup or changes to daily permission.", normal);
+            } else {
+                doc.push(
+                    "Look up public name and devices. Existing friends' names can update without device approval.",
+                    normal,
+                );
+            }
             for relay in &dest.configured {
                 doc.push(relay.as_str(), normal);
             }
@@ -158,7 +170,11 @@ pub(crate) fn render_friend(
             let count = dest.configured.len() + selected.len();
             if count == 0 {
                 doc.push(
-                    "No relay selected. Enable search relays or choose a hint.",
+                    if dest.hints.is_empty() {
+                        "No relay selected. Enable Search in Relays."
+                    } else {
+                        "No relay selected. Enable search relays or choose a hint."
+                    },
                     warning,
                 );
                 allowed = false;
@@ -170,6 +186,8 @@ pub(crate) fn render_friend(
                 );
                 allowed = false;
                 "PgUp/Dn Read   Esc Cancel"
+            } else if dest.profile_only {
+                "Enter Check once   Esc Cancel"
             } else {
                 "Enter Search   PgUp/Dn   Esc Cancel"
             }

@@ -228,7 +228,7 @@ pub(crate) struct Observations {
     subscriptions: Vec<Subscription>,
 }
 
-/// Publication preflight discloses only the owner's key and the metadata
+/// Profile reads disclose only the selected account key and the metadata
 /// filter. All connections end with the same deadline or caller cancellation.
 pub(crate) async fn collect_profiles(relays: &[Relay], account: AccountId) -> Observations {
     let deadline = Instant::now() + DEADLINE;

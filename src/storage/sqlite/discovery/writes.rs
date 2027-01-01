@@ -143,7 +143,7 @@ impl Repository {
         })
     }
 
-    pub(crate) fn restrict_publication(
+    pub(crate) fn restrict_discovery(
         &mut self,
         expected: &Snapshot,
         previous: &NostrPolicy,
@@ -152,8 +152,23 @@ impl Repository {
         self.edit(|db, current| {
             ensure!(
                 current == expected,
-                "profile changed before publication restriction"
+                "profile changed before consent restriction"
             );
+            let approved = current.profiles.refresh_relays();
+            if !approved.is_empty() {
+                let before = previous.search();
+                let after = next.search();
+                let retained: Vec<_> = approved
+                    .iter()
+                    .filter(|relay| {
+                        before.relays().contains(relay) && after.relays().contains(relay)
+                    })
+                    .cloned()
+                    .collect();
+                if retained.len() != approved.len() {
+                    crate::storage::sqlite::profiles::refresh::replace_consent(db, &retained)?;
+                }
+            }
             for publication in KINDS
                 .into_iter()
                 .filter_map(|kind| current.discovery.publication(kind))

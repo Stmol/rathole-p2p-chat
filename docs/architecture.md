@@ -86,12 +86,35 @@ The signed profile cache is independent of discovery history, private
 names, aliases and approved events. The repository permits a cache entry
 for an established local account or an active verified friend. Removing
 the final grant clears that friend's cache and refresh schedule atomically.
-Refresh destinations require their own consent. The repository stores
-these decisions without starting a background fetch.
+
+### Friend name checks
+
+The chat session owns one cancellable profile-only request at a time.
+One-time checks use the reviewed search list and pinned account. Daily
+checks use a separate set of search destinations approved for this local
+profile. Startup and live settings edits can only restrict that set.
+An active grant is required even if signed history still exists.
+
+The session wakes for due work independently of open panels. It reads
+one account at a time with concurrent queries to the approved relays.
+Manual operations and open approvals take priority. Cancellation drops
+the socket group and invalidates its generation. On completion the
+writer checks the pinned account, grant instances and current policy,
+then merges authenticated evidence with all retained history for that
+account. One SQLite edit saves that history, any confirmed profile and
+the applicable schedule. No transaction spans a network wait.
+
+The contact projection reuses the same label and address rules as a
+combined search. It preserves current device routes without replacing
+transport permissions. Only an explicit address recheck can restore a
+lost badge. See [daily checks](development.md#friend-name-checks) for
+disclosure, timing and recovery.
+
+### Publication ownership
 
 The session owns one locked `ContactBook`. It serializes name edits, roster issuance, approval, reservation, opt-out and receipt writes with contact edits. The verified local name belongs to this installation only. Startup drops the signing authority before starting chat. Primary operations reacquire credentials under the existing lock only for local checks and signing. Neither a pending review nor a socket retains a signer. A linked device can share the account and edit its name but has no owner controls.
 
-The TUI receives a public snapshot. The application keeps one consumable review, identified separately for sharing and publication. Replacing or dismissing it drops pending checks. Only selected public hints undergo DNS checks for sharing. Confirmation must match the request, account and ordered selection. The session owns one lazy clipboard for all copies. A bare npub needs no network access.
+The TUI receives a public snapshot. The application keeps one consumable Profile review, identified separately for sharing, publication and daily checks. Replacing or dismissing it drops pending checks. Only selected public hints undergo DNS checks for sharing. Confirmation must match the request, account and ordered selection. The session owns one lazy clipboard for all copies. A bare npub needs no network access.
 
 The public draft starts from a safe local name when available. It remains in the overlay until the owner selects what to publish. Before a kind 0 read, the owner reviews the union of configured search relays and selected name recipients. The application checks their signed responses against retained evidence, cached self metadata and the approved event. A first profile requires complete empty results from at least two sources and no conflicting local history. A confirmed latest profile permits missing coverage elsewhere, disclosed during review. A missing handle takes the draft value. Existing handles, other metadata and event tags carry over. The CLI uses the specified relay and local history only.
 

@@ -63,7 +63,7 @@ impl ContactBook {
         if saved.withdrawn {
             saved
                 .file
-                .context("Publication consent withdrawn; fresh approval required")
+                .context("Nostr consent withdrawn. Fresh approval required")
         } else {
             saved.file
         }
@@ -132,7 +132,7 @@ impl ContactBook {
     fn reconcile_publication(&mut self) -> Result<NostrPolicy> {
         let settings = policy(&self.lock, self.profile)?;
         if self.current()?.discovery.has_publication() {
-            self.offline(|db, expected| db.restrict_publication(expected, &settings, &settings))?;
+            self.offline(|db, expected| db.restrict_discovery(expected, &settings, &settings))?;
         }
         Ok(settings)
     }

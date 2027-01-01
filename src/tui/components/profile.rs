@@ -7,7 +7,7 @@ use super::{
     state::profile::{Control, Page, ProfileState},
 };
 use crate::{
-    domain::account_profile::{ProfileRole, ProfileView, Retry},
+    domain::account_profile::{ProfileIntent, ProfileRole, ProfileView, Retry},
     tui::{config::OverlayConfig, theme::UiTheme},
 };
 use publication::label;
@@ -32,6 +32,9 @@ pub(crate) fn render_profile(
         Page::Name { welcome: true, .. } => " Welcome to Rathole ",
         Page::Name { .. } => " Edit local name ",
         Page::Share(_) => " Share profile ",
+        Page::Daily(_) => " Daily name checks ",
+        Page::DailyReview(..) => " Review daily name checks ",
+        Page::StopDaily => " Stop daily name checks ",
         Page::Publish(_) => " Publish profile ",
         Page::Sources(_) => " Check existing profile ",
         Page::ShareReview(..) => " Review sharing ",
@@ -74,6 +77,44 @@ pub(crate) fn render_profile(
             if view.hints.is_empty() {
                 doc.push("No public hints configured.", warning);
             }
+        }
+        Page::Daily(_) => {
+            doc.push(
+                "Choose search relays for daily friend name checks on this device.",
+                normal,
+            );
+            doc.push(
+                "Only the reviewed selection will receive automatic queries.",
+                muted,
+            );
+        }
+        Page::DailyReview(_, relays) => {
+            doc.push("Each operator learns your IP and the\npublic keys of all current and future active account friends.", warning);
+            for relay in relays {
+                doc.push(relay.as_str(), normal.bold());
+            }
+            doc.push("First check due immediately. Repeat every 24 hours.\nChecks run during chat and resume after restart.", normal);
+            doc.push(
+                "Retry after 1 hour on the first failure, then every 24 hours.",
+                normal,
+            );
+            doc.push(
+                "Approving replaces the previous selection.\nChecks never publish or change access.",
+                muted,
+            );
+        }
+        Page::StopDaily => {
+            doc.push(
+                "Stop checks and clear schedules for all friends on this device?",
+                warning,
+            );
+            for relay in &view.refresh_relays {
+                doc.push(relay.as_str(), normal);
+            }
+            doc.push(
+                "Saved names and permissions stay. Operators may retain previous queries.",
+                normal,
+            );
         }
         Page::Publish(draft) => {
             if view.targets.is_empty() {
@@ -156,13 +197,34 @@ pub(crate) fn render_profile(
     if matches!(state.page, Page::Home) && view.role == ProfileRole::Primary {
         publication::details(&mut doc, view, normal, muted);
     }
+    if matches!(state.page, Page::Home) {
+        if let Some(reason) = view.refresh_pause {
+            doc.push(reason, warning);
+        } else if view.refresh_relays.is_empty() {
+            doc.push("Daily name checks · Off", muted);
+            if view.sources.is_empty() {
+                doc.push("Enable Search in Relays to choose daily checks.", muted);
+            }
+        } else {
+            doc.push("Daily name checks · On", normal);
+        }
+        for relay in &view.refresh_relays {
+            doc.push(relay.as_str(), muted);
+        }
+    }
     if let Some(message) = state.notice
         && view.publication_pause != Some(message)
+        && view.refresh_pause != Some(message)
     {
         doc.push(message, warning);
     }
-    if state.stopping() {
-        doc.push("Stopping publication…", muted);
+    if state.committing() {
+        let progress = match state.pending {
+            Some(ProfileIntent::ConfirmRefresh(..)) => "Saving daily name checks…",
+            Some(ProfileIntent::StopRefresh(_)) => "Stopping daily name checks…",
+            _ => "Stopping publication…",
+        };
+        doc.push(progress, muted);
     } else if state.pending.is_some() {
         doc.push("Working… Esc to leave", muted);
     }
@@ -175,7 +237,7 @@ pub(crate) fn render_profile(
     );
     view.enabled &= state.pending.is_none();
     let Viewport { max, enabled, .. } = view;
-    let hint = if state.stopping() {
+    let hint = if state.committing() {
         "Waiting for confirmation"
     } else if matches!(state.page, Page::UnsafeName) {
         "Esc Close"
@@ -189,6 +251,8 @@ pub(crate) fn render_profile(
                 Page::ShareReview(..) => "y Copy nprofile   Esc Cancel",
                 Page::Sources(_) => "y Check profile   Esc Cancel",
                 Page::Stop(_) => "y Stop publication   Esc Cancel",
+                Page::DailyReview(..) => "y Save daily checks   Esc Cancel",
+                Page::StopDaily => "y Stop daily checks   Esc Cancel",
                 _ => "y Publish   Esc Cancel",
             }
         }
@@ -210,6 +274,13 @@ fn control_label(control: Control, state: &ProfileState, view: &ProfileView) -> 
         (Copy, Page::Share(_)) => "Copy bare npub".into(),
         (Copy, _) => "Copy Nostr ID".into(),
         (Share, _) => "Share profile".into(),
+        (Daily, _) => "Choose daily name checks".into(),
+        (StopDaily, _) => "Stop daily name checks".into(),
+        (DailyRelay(index), Page::Daily(selected)) => {
+            let relay = &view.sources[index];
+            format!("{} {}", mark(selected.contains(relay)), relay.as_str())
+        }
+        (ReviewDaily, _) => "Review daily checks".into(),
         (Publish, _) if view.publication.is_some() || view.metadata.is_some() => {
             "Refresh publication".into()
         }

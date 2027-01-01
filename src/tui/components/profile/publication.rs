@@ -90,7 +90,7 @@ fn destinations(doc: &mut Document, targets: &PublicationTargets, normal: Style,
 pub(super) fn summary(doc: &mut Document, view: &ProfileView, warning: Style, muted: Style) {
     if view.metadata.is_none() && view.publication.is_none() {
         if view.publication_pause.is_none() {
-            doc.push("Public discovery off", muted);
+            doc.push("Publication · Off", muted);
         }
         return;
     }

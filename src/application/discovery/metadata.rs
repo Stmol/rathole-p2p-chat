@@ -115,9 +115,10 @@ async fn read(snapshot: &Snapshot, sources: &[Relay]) -> Result<Preflight<Profil
     if let Some(approved) = snapshot.discovery.publication(PublicationKind::Metadata) {
         history.push(Evidence::parse(account, approved.event_json())?);
     }
-    let selection = collect_profiles(sources, account)
+    let mut selection = collect_profiles(sources, account)
         .await
         .select_profiles(&history)?;
+    super::friend_profile::retain_latest_profiles(&mut selection.barriers);
     if let Preflight::Withdraw = check_history(snapshot, &selection.barriers)? {
         return Ok(Preflight::Withdraw);
     }

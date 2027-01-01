@@ -18,6 +18,17 @@ pub(super) struct FriendProfile {
     pub warning: Option<&'static str>,
 }
 
+/// Keep every competing ID at the newest eligible timestamp. The winner
+/// itself was selected against the complete, unfiltered signed observations.
+pub(super) fn retain_latest_profiles(barriers: &mut Vec<Evidence>) {
+    let latest = barriers
+        .iter()
+        .filter(|e| e.event().kind == Kind::Metadata)
+        .map(|e| e.event().created_at)
+        .max();
+    barriers.retain(|e| e.event().kind != Kind::Metadata || Some(e.event().created_at) == latest);
+}
+
 impl ContactBook {
     /// The caller merges the full retained history before selection and
     /// persists the resulting safe barriers regardless of the label outcome.
@@ -28,33 +39,19 @@ impl ContactBook {
         latest: Result<Option<Evidence>>,
         now: Timestamp,
     ) -> Result<FriendProfile> {
-        let mut rejected = false;
         barriers.retain(|proof| {
             let event = proof.event();
             if event.kind != Kind::Metadata || Metadata::check_evidence(proof).is_ok() {
                 return true;
             }
-            rejected = true;
             self.unsafe_profiles
                 .entry(account)
                 .and_modify(|at| *at = (*at).max(event.created_at))
                 .or_insert(event.created_at);
             false
         });
+        retain_latest_profiles(barriers);
         let snapshot = self.current()?;
-        if rejected && !barriers.iter().any(|e| e.event().kind == Kind::Metadata) {
-            barriers.extend(
-                snapshot
-                    .discovery
-                    .evidence
-                    .history
-                    .get(&account)
-                    .into_iter()
-                    .flatten()
-                    .filter(|e| e.event().kind == Kind::Metadata)
-                    .cloned(),
-            );
-        }
 
         let proof = latest.and_then(|candidate| {
             if let Some(proof) = &candidate {

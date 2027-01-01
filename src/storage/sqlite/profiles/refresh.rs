@@ -8,15 +8,9 @@ use rusqlite::{Connection, params};
 use super::{Repository, Snapshot, State, active};
 use crate::domain::{
     contact::{ContactId, ContactKind},
+    friend::RefreshResult,
     nostr::{MAX_RELAYS, Relay},
 };
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RefreshResult {
-    Success,
-    Empty,
-    Failure,
-}
 
 impl RefreshResult {
     fn code(self) -> &'static str {
@@ -116,18 +110,7 @@ impl Repository {
                 current == expected,
                 "refresh decisions changed since review"
             );
-            db.execute("DELETE FROM refresh_relays", [])?;
-            for relay in relays {
-                relay.ensure_persistable()?;
-                db.execute(
-                    "INSERT INTO refresh_relays(relay) VALUES(?1)",
-                    [relay.as_str()],
-                )?;
-            }
-            if relays.is_empty() {
-                db.execute("DELETE FROM refresh_checks", [])?;
-            }
-            Ok(())
+            replace_consent(db, relays)
         })
     }
 
@@ -139,12 +122,37 @@ impl Repository {
     ) -> Result<Snapshot> {
         self.edit(|db, current| {
             ensure!(current == expected, "refresh decision changed during check");
-            db.execute(
+            check.save(db, contact)
+        })
+    }
+}
+
+pub(in crate::storage::sqlite) fn replace_consent(db: &Connection, relays: &[Relay]) -> Result<()> {
+    db.execute("DELETE FROM refresh_relays", [])?;
+    for relay in relays {
+        relay.ensure_persistable()?;
+        db.execute(
+            "INSERT INTO refresh_relays(relay) VALUES(?1)",
+            [relay.as_str()],
+        )?;
+    }
+    if relays.is_empty() {
+        db.execute("DELETE FROM refresh_checks", [])?;
+    }
+    Ok(())
+}
+
+impl RefreshCheck {
+    pub(in crate::storage::sqlite) fn save(
+        self,
+        db: &Connection,
+        contact: ContactId,
+    ) -> Result<()> {
+        db.execute(
                 "INSERT INTO refresh_checks(contact,next_eligible,result) VALUES(?1,?2,?3)
                  ON CONFLICT(contact) DO UPDATE SET next_eligible=excluded.next_eligible,result=excluded.result",
-                params![contact.get(),super::seconds(check.next_eligible)?,check.result.code()],
+                params![contact.get(),super::seconds(self.next_eligible)?,self.result.code()],
             )?;
-            Ok(())
-        })
+        Ok(())
     }
 }

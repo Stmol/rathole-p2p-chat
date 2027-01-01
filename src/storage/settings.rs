@@ -339,10 +339,10 @@ impl SettingsStore {
         #[cfg(test)]
         ensure!(!self.faults.restriction, "injected restriction failure");
         let committed = db
-            .restrict_publication(expected, self.settings().nostr(), policy.nostr())
-            .context("could not reconcile publication permissions")?;
-        // Restriction can only change enabled targets to disabled.
-        let withdrawn = committed.discovery != expected.discovery;
+            .restrict_discovery(expected, self.settings().nostr(), policy.nostr())
+            .context("could not reconcile Nostr permissions")?;
+        let withdrawn = committed.discovery != expected.discovery
+            || committed.profiles.refresh_relays() != expected.profiles.refresh_relays();
         let file = if self.settings().nostr() == policy.nostr() {
             Ok(None)
         } else {

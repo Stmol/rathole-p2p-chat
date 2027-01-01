@@ -15,11 +15,11 @@ use crate::{
 };
 
 impl TuiApp {
-    pub(crate) fn searching_friend(&self) -> bool {
+    pub(crate) fn friend_needs_cancel(&self) -> bool {
         self.overlay
             .friend
             .as_ref()
-            .is_some_and(|state| matches!(state.page, Page::Searching(_)))
+            .is_some_and(FriendState::needs_cancel)
     }
 
     pub(crate) fn friend_props(&self) -> Option<FriendProps<'_>> {
@@ -79,10 +79,7 @@ impl TuiApp {
         }
         let id = state.id;
         if action == Action::CloseOverlay {
-            if matches!(
-                state.page,
-                Page::Preparing | Page::Destinations(..) | Page::Searching(_) | Page::Review { .. }
-            ) {
+            if state.needs_cancel() {
                 self.pending_effect = Some(UiEffect::Friend(FriendIntent::Cancel(id)));
             }
             self.overlay.friend = None;
@@ -185,6 +182,13 @@ impl TuiApp {
                         Page::Committing,
                     ),
                     Control::Refresh => (FriendIntent::Refresh(id, *target), Page::Preparing),
+                    Control::RefreshName => {
+                        let account = row.account_id.expect("verified friend");
+                        (
+                            FriendIntent::RefreshName(id, *target, account),
+                            Page::PreparingName(account),
+                        )
+                    }
                     Control::Recheck => (FriendIntent::Recheck(id, *target), Page::Preparing),
                 }
             }
@@ -240,13 +244,30 @@ impl TuiApp {
             return;
         };
         let next = match (update, &state.page) {
-            (FriendUpdate::Destinations(_, dest), Page::Preparing) => {
+            (FriendUpdate::Destinations(_, dest), Page::PreparingName(account))
+                if dest.profile_only
+                    && dest.account == Some(*account)
+                    && dest.name.is_none()
+                    && dest.hints.is_empty()
+                    && dest.configured == self.data.profile.sources =>
+            {
                 Page::Destinations(dest, vec![])
             }
+            (FriendUpdate::Destinations(_, dest), Page::Preparing) if !dest.profile_only => {
+                Page::Destinations(dest, vec![])
+            }
+            (FriendUpdate::Destinations(_, _), Page::Preparing | Page::PreparingName(_)) => {
+                self.pending_effect = Some(UiEffect::Friend(FriendIntent::Cancel(state.id)));
+                Page::Result(
+                    "Account or destinations changed. Start again.".into(),
+                    vec![],
+                )
+            }
             (FriendUpdate::Review(_, preview, sources), Page::Searching(dest)) => {
-                if dest
-                    .account
-                    .is_some_and(|account| account != preview.account)
+                if dest.profile_only
+                    || dest
+                        .account
+                        .is_some_and(|account| account != preview.account)
                     || dest.name != preview.name
                 {
                     Page::Result(
@@ -268,6 +289,7 @@ impl TuiApp {
             | (
                 FriendUpdate::Failed(_, message, sources),
                 Page::Preparing
+                | Page::PreparingName(_)
                 | Page::Destinations(..)
                 | Page::Searching(_)
                 | Page::Review { .. }

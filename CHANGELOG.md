@@ -4,6 +4,8 @@
 
 ### Added
 
+- Check a friend's public name once from **Friend details** or approve daily checks on selected relays in **Profile**. Daily checks start off on each device. Review which operators will learn your friends' keys, see stale names and retry times, or stop checks without changing chat access.
+
 - Friend search now looks up signed public names alongside devices. Private aliases take priority, matching names include key suffixes, and details show NIP-05 verification separately. Use **Refresh name and devices** to check an existing friend without changing access.
 
 - In Profile, review a public name and a device list together or separately. Each has its own destinations, retry settings, results and stop action. Rathole checks for existing signed metadata before updating the display name. Local edits stay private.

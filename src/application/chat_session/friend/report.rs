@@ -34,7 +34,7 @@ impl Recheck {
     }
 }
 
-fn coverage(sources: &[Source]) -> Vec<String> {
+pub(in crate::application::chat_session) fn coverage(sources: &[Source]) -> Vec<String> {
     let mut lines = Vec::new();
     if sources
         .iter()
@@ -119,19 +119,7 @@ impl<R: ContactRepository> SessionRuntime<R> {
         let snapshot = book.current()?;
         // A reconciled write can have committed a profile or binding even
         // when the overall operation reports an error.
-        self.contacts.replace(Contacts::from_snapshot(snapshot));
-        for (&contact, binding) in &snapshot.discovery.evidence.bindings {
-            if book
-                .unsafe_profiles
-                .get(&binding.account)
-                .is_some_and(|at| *at >= binding.proof.event().created_at)
-            {
-                self.contacts.address(
-                    contact,
-                    Some(Address::Unavailable(binding.name.as_str().to_owned())),
-                );
-            }
-        }
+        self.contacts.reconcile_profiles(book)?;
         let report = match result {
             Ok(report) => report,
             Err(error) => {
@@ -143,6 +131,10 @@ impl<R: ContactRepository> SessionRuntime<R> {
                 return Ok(());
             }
         };
+        if let Some(contact) = report.confirmed_profile {
+            self.contacts
+                .set_refresh(contact, crate::domain::friend::RefreshResult::Success);
+        }
         let mut lines = coverage(&report.sources);
         if let Some(warning) = report.profile_warning {
             lines.push(warning.into());

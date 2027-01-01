@@ -3,7 +3,7 @@
 use super::{Action, ProfileIntent, ProfileUpdate, TextEditor, TuiApp, UiEffect};
 use crate::{
     domain::{
-        account_profile::{ProfileRole, PublishId, RequestId, Retry, ShareId},
+        account_profile::{ProfileRole, PublishId, RefreshId, RequestId, Retry, ShareId},
         contact::Alias,
         profile::{contains_secret, public_name},
     },
@@ -51,13 +51,11 @@ impl TuiApp {
 
     pub(super) fn update_profile(&mut self, action: Action) {
         let state = self.overlay.profile.as_mut().expect("open profile");
-        if state.stopping() {
+        if state.committing() {
             return;
         }
         if action == Action::CloseOverlay {
-            if state.pending.is_some()
-                || matches!(state.page, Page::ShareReview(..) | Page::PublishReview(..))
-            {
+            if state.needs_cancel() {
                 self.pending_effect = Some(UiEffect::Profile(ProfileIntent::Cancel));
             }
             self.overlay.profile = None;
@@ -148,13 +146,37 @@ impl TuiApp {
                 *state = ProfileState::new(Page::Share(vec![]));
                 return;
             }
+            (Page::Home, Some(Daily)) => {
+                *state = ProfileState::new(Page::Daily(view.refresh_relays.clone()));
+                return;
+            }
+            (Page::Home, Some(StopDaily)) => {
+                *state = ProfileState::new(Page::StopDaily);
+                ProfileIntent::HoldReview
+            }
+            (Page::Daily(relays), Some(DailyRelay(index))) => {
+                toggle(relays, &view.sources[*index]);
+                state.notice = None;
+                return;
+            }
+            (Page::Daily(relays), Some(ReviewDaily)) => {
+                if relays.is_empty() {
+                    state.notice = Some("Select a search relay first.");
+                    return;
+                }
+                ProfileIntent::ReviewRefresh(RefreshId(next()), relays.clone())
+            }
+            (Page::DailyReview(id, relays), None) => {
+                ProfileIntent::ConfirmRefresh(*id, relays.clone())
+            }
+            (Page::StopDaily, None) => ProfileIntent::StopRefresh(next()),
             (Page::Home, Some(Publish)) => {
                 *state = publication(view.name.as_ref());
                 return;
             }
             (Page::Home, Some(Stop(kind))) => {
                 *state = ProfileState::new(Page::Stop(*kind));
-                return;
+                ProfileIntent::HoldReview
             }
             (Page::Home | Page::Share(_), Some(Copy)) => ProfileIntent::Copy(next()),
             (Page::Name { editor, .. }, Some(Save | SaveAndPublish)) => {
@@ -212,9 +234,10 @@ impl TuiApp {
                 };
                 if choice.name.is_some() {
                     *state = ProfileState::new(Page::Sources(choice));
-                    return;
+                    ProfileIntent::HoldReview
+                } else {
+                    ProfileIntent::ReviewPublication(PublishId(next()), choice, vec![])
                 }
-                ProfileIntent::ReviewPublication(PublishId(next()), choice, vec![])
             }
             (Page::Sources(choice), None) if view.role == ProfileRole::Primary => {
                 ProfileIntent::ReviewPublication(
@@ -234,7 +257,7 @@ impl TuiApp {
             }
             _ => return,
         };
-        state.pending = Some(intent.clone());
+        state.pending = intent.request_id().map(|_| intent.clone());
         state.notice = None;
         self.pending_effect = Some(UiEffect::Profile(intent));
     }
@@ -248,21 +271,35 @@ impl TuiApp {
                 || old.targets != view.targets
                 || old.sources != view.sources
                 || old.hints != view.hints;
+            let daily_changed = old.refresh_pause != view.refresh_pause
+                || old.refresh_relays != view.refresh_relays;
+            let publication_paused = old.publication_pause != view.publication_pause;
             self.data.profile = view;
             if let Some(state) = self.overlay.profile.as_mut() {
-                if state.stopping() || matches!(state.page, Page::UnsafeName) {
+                if state.committing() || matches!(state.page, Page::UnsafeName) {
                     return;
                 }
-                if self.data.profile.publication_pause.is_some()
+                let blocked = self.data.profile.publication_pause.is_some()
                     && matches!(
                         state.page,
                         Page::Publish(_) | Page::Sources(_) | Page::PublishReview(..)
-                    )
+                    );
+                if blocked
+                    || changed
+                    || (publication_paused && matches!(state.page, Page::Stop(_)))
+                    || (daily_changed
+                        && matches!(
+                            state.page,
+                            Page::Daily(_) | Page::DailyReview(..) | Page::StopDaily
+                        ))
                 {
+                    if state.needs_cancel() {
+                        self.pending_effect = Some(UiEffect::Profile(ProfileIntent::Cancel));
+                    }
                     *state = ProfileState::new(Page::Home);
-                } else if changed {
-                    *state = ProfileState::new(Page::Home);
-                    state.notice = Some("Profile changed. Review again.");
+                    if !blocked {
+                        state.notice = Some("Profile changed. Review again.");
+                    }
                 } else if matches!(state.page, Page::Home | Page::Name { .. }) {
                     state.selected = state
                         .selected
@@ -274,13 +311,18 @@ impl TuiApp {
         let Some(state) = self.overlay.profile.as_mut() else {
             return;
         };
+        if let ReviewUnavailable(message) = update {
+            *state = ProfileState::new(Page::Home);
+            state.notice = Some(message);
+            return;
+        }
         // A completed preview remains revocable while awaiting the user,
         // before there is a pending confirmation.
         if let Failed(id, message) = update {
             let current = match state.page {
-                Page::ShareReview(ShareId(id), _) | Page::PublishReview(PublishId(id), _) => {
-                    Some(id)
-                }
+                Page::ShareReview(ShareId(id), _)
+                | Page::PublishReview(PublishId(id), _)
+                | Page::DailyReview(RefreshId(id), _) => Some(id),
                 _ => state.pending.as_ref().and_then(ProfileIntent::request_id),
             };
             if current == Some(id) {
@@ -312,6 +354,24 @@ impl TuiApp {
             }
             (Stopped(id), ProfileIntent::Stop(expected, _)) if id == *expected => {
                 "Stopped. Copies may remain."
+            }
+            (RefreshReady(id, relays), ProfileIntent::ReviewRefresh(expected, selected))
+                if id == *expected =>
+            {
+                if &relays != selected {
+                    *state = ProfileState::new(Page::Home);
+                    state.notice = Some("Destinations changed. Review again.");
+                    self.pending_effect = Some(UiEffect::Profile(ProfileIntent::Cancel));
+                    return;
+                }
+                *state = ProfileState::new(Page::DailyReview(id, relays));
+                return;
+            }
+            (RefreshSaved(id), ProfileIntent::ConfirmRefresh(expected, _)) if id == *expected => {
+                "Daily name checks saved."
+            }
+            (RefreshStopped(id), ProfileIntent::StopRefresh(expected)) if id == *expected => {
+                "Daily name checks stopped."
             }
             (ShareReady(id, profile), ProfileIntent::ReviewShare(expected, hints))
                 if id == *expected

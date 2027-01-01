@@ -390,6 +390,37 @@ make the reviewed snapshot obsolete. Search again to review the current
 state. Approving an address stores it together with the permissions.
 Neither approval nor a local alias edit starts publication.
 
+### Friend name checks
+
+**Check name once** in Friend details previews the pinned account and all
+enabled search relays. **Choose daily name checks** in Profile requires
+separate approval on each primary or linked device. Each selected operator
+can observe the client's IP and the public keys of all current and future
+active account friends. Both paths request kind 0 only, without hints,
+address lookups or device lists. Each relay needs 64 free evidence rows.
+
+With daily permission the first check is due immediately. Chat checks
+one eligible account at a time, yielding to user requests and reviews.
+A confirmed profile or an empty result from every selected relay schedules
+another check in 24 hours. The first failure schedules a retry in one hour.
+Consecutive failures defer each check by 24 hours. Restart respects these
+times. A missed check runs once when eligible. A profile confirmed by
+**Check name once**, **Refresh name and devices** or **Recheck address**
+also satisfies the daily check. Without daily consent these actions
+create no schedule.
+An empty or failed check leaves a cached name marked stale. A newer
+confirmed profile without names clears it.
+
+Adding a relay never expands consent. Disabling search or removing a
+relay withdraws its permission before replacing settings. A failed
+replacement can leave a visible search row without daily approval.
+Review the actual selection in Profile. **Stop daily name checks** cancels
+automatic reads and clears schedules without removing cached profiles,
+permissions or publication decisions. Earlier disclosures can remain
+with the operators. A failed schedule write pauses automatic work.
+Check storage and settings before restarting. An unverifiable commit
+requires the profile recovery procedure above.
+
 ### Publication and recovery
 
 The primary can review a public name, the device list or both. Each starts

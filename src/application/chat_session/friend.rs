@@ -1,7 +1,8 @@
 //! Exactly one live search or decision per session. Dropping the pinned
 //! network future closes its sockets. A detached response has no authority
 //! until both its request and the contact book accept it.
-mod report;
+pub(super) mod report;
+use crate::application::discovery::refresh::{Request, Scope};
 
 use super::{
     ContactEdit, ContactRepository, Contacts, PersistError, SessionRuntime, UiCommand,
@@ -23,6 +24,8 @@ type Lookup = Pin<Box<dyn Future<Output = Result<Completion>> + Send + Sync>>;
 
 enum Phase {
     Preview(Box<Search>),
+    NamePreview(Request),
+    NameRunning,
     Running(Lookup, Option<Recheck>),
     Review(Box<Decision>),
 }
@@ -47,6 +50,23 @@ pub(super) enum FixtureResolver {
 }
 
 impl FriendSession {
+    pub(super) fn busy(&self) -> bool {
+        self.active.is_some()
+    }
+    pub(super) fn reading_profile(&self) -> bool {
+        matches!(
+            &self.active,
+            Some((_, Phase::NameRunning | Phase::Running(..)))
+        )
+    }
+    pub(super) fn finish_name(&mut self, id: FriendId) -> bool {
+        if matches!(&self.active,Some((active,Phase::NameRunning)) if *active == id) {
+            self.active = None;
+            true
+        } else {
+            false
+        }
+    }
     pub(super) async fn next(&mut self) -> (FriendId, Result<Completion>) {
         match &mut self.active {
             Some((id, Phase::Running(work, _))) => (*id, work.await),
@@ -70,6 +90,7 @@ impl<R: ContactRepository> SessionRuntime<R> {
     }
     pub(super) fn invalidate_friend(&mut self, reason: &str) {
         if let Some((id, _)) = self.friend.active.take() {
+            self.refresh.cancel();
             self.repository.book().cancel_lookup();
             self.refuse(id, reason);
         }
@@ -85,6 +106,7 @@ impl<R: ContactRepository> SessionRuntime<R> {
         match intent {
             Cancel(_) => {
                 if self.friend.take(id).is_some() {
+                    self.refresh.cancel();
                     self.repository.book().cancel_lookup();
                 }
                 return Ok(());
@@ -116,6 +138,31 @@ impl<R: ContactRepository> SessionRuntime<R> {
                 } else {
                     self.refuse(id, "Friend no longer available");
                 }
+            }
+            RefreshName(_, contact, account) => {
+                let snapshot = self.repository.book().current()?;
+                let Ok(request) = Request::new(
+                    snapshot,
+                    self.settings.settings().nostr(),
+                    contact,
+                    account,
+                    Scope::Manual,
+                ) else {
+                    self.refuse(
+                        id,
+                        "Check active friend and enable a search relay in Relays > Nostr.",
+                    );
+                    return Ok(());
+                };
+                let view = Destinations {
+                    profile_only: true,
+                    account: Some(account),
+                    name: None,
+                    configured: request.relays().to_vec(),
+                    hints: vec![],
+                };
+                self.friend.active = Some((id, Phase::NamePreview(request)));
+                self.notify_friend(FriendUpdate::Destinations(id, view));
             }
             Recheck(_, contact) => {
                 let result = self.repository.book().preview_refresh(contact);
@@ -180,6 +227,7 @@ impl<R: ContactRepository> SessionRuntime<R> {
             .cloned()
             .collect();
         let view = Destinations {
+            profile_only: false,
             account: search.pinned_account(),
             name: search.name().map(str::to_owned),
             configured,
@@ -190,7 +238,16 @@ impl<R: ContactRepository> SessionRuntime<R> {
     }
 
     fn dispatch_search(&mut self, id: FriendId, hints: Vec<RelayHint>) {
-        let Some(Phase::Preview(mut search)) = self.friend.take(id) else {
+        let phase = self.friend.take(id);
+        if let Some(Phase::NamePreview(request)) = phase {
+            if !hints.is_empty() || self.start_name_check(request, Some(id)).is_err() {
+                self.refuse(id, "Name check changed. Review destinations again.");
+            } else {
+                self.friend.active = Some((id, Phase::NameRunning));
+            }
+            return;
+        }
+        let Some(Phase::Preview(mut search)) = phase else {
             self.refuse(id, "Request changed. Review destinations again");
             return;
         };

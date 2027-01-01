@@ -3,14 +3,11 @@ use crate::{
     domain::{
         account_profile::Kind,
         contact::{Alias, ApprovalAction},
+        friend::RefreshResult,
         nostr::{MAX_RELAYS, NostrPolicy, Relay, RelayHint},
     },
     network::{discovery::evidence::Evidence, nip05::Identifier},
-    storage::sqlite::profiles::{
-        CachedProfile, State,
-        metadata::Metadata,
-        refresh::{RefreshCheck, RefreshResult},
-    },
+    storage::sqlite::profiles::{CachedProfile, State, metadata::Metadata, refresh::RefreshCheck},
 };
 
 const NOW: Timestamp = Timestamp::from_secs(100);
@@ -264,11 +261,31 @@ fn refresh_is_opt_in_stale_safe_and_survives_restart_until_withdrawn_or_removed(
     for next_eligible in [Timestamp::zero(), Timestamp::max()] {
         assert!(RefreshCheck::new(check.result, next_eligible).is_err());
     }
+    let active = crate::domain::nostr::NostrRow::new(
+        relay().as_str(),
+        crate::domain::relay::RelaySource::User,
+        true,
+        false,
+    )
+    .unwrap();
     let mut current = repo
-        .restrict_publication(
+        .restrict_discovery(
             &approved,
-            &NostrPolicy::new(1, vec![]).unwrap(),
-            &NostrPolicy::shipped(),
+            &NostrPolicy::new(1, vec![active.clone()]).unwrap(),
+            &NostrPolicy::new(
+                1,
+                vec![
+                    active,
+                    crate::domain::nostr::NostrRow::new(
+                        "wss://another.example",
+                        crate::domain::relay::RelaySource::User,
+                        true,
+                        false,
+                    )
+                    .unwrap(),
+                ],
+            )
+            .unwrap(),
         )
         .unwrap();
     assert_eq!(current.profiles.refresh_relays(), &[relay()].into());
@@ -287,9 +304,14 @@ fn refresh_is_opt_in_stale_safe_and_survives_restart_until_withdrawn_or_removed(
         assert_eq!(current.profiles.check(contact), Some(&check));
     }
     let disabled = repo.set_refresh_relays(&current, &[]).unwrap();
+    let empty = NostrPolicy::new(1, vec![]).unwrap();
     assert_eq!(disabled.profiles, State::default());
     assert!(repo.record_refresh(&current, contact, check).is_err());
     let enabled = repo.set_refresh_relays(&disabled, &[relay()]).unwrap();
+    let scheduled = repo.record_refresh(&enabled, contact, check).unwrap();
+    let restricted = repo.restrict_discovery(&scheduled, &empty, &empty).unwrap();
+    assert_eq!(restricted, disabled);
+    let enabled = repo.set_refresh_relays(&restricted, &[relay()]).unwrap();
     let scheduled = repo.record_refresh(&enabled, contact, check).unwrap();
     let removed = repo.apply(&scheduled, Edit::Remove(grant.id)).unwrap();
     assert_eq!(removed.profiles, enabled.profiles);

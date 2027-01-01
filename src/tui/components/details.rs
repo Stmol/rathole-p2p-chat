@@ -126,6 +126,22 @@ fn contact_details(props: &DetailsProps<'_>, theme: &UiTheme) -> Text<'static> {
                 theme.muted,
             ));
         }
+        if let Some(status) = row.name_check_status() {
+            lines.push(labeled(
+                "Name check",
+                status.to_owned(),
+                theme.text,
+                theme.muted,
+            ));
+        }
+        if let Some(next) = row.refresh.and_then(|check| check.next) {
+            lines.push(labeled(
+                "Next eligible",
+                super::form::date(next.as_secs()),
+                theme.text,
+                theme.muted,
+            ));
+        }
         lines.extend([
             labeled("Verified account", account.npub(), theme.text, theme.muted),
             labeled("NIP-05", row.address_status(), theme.text, theme.muted),

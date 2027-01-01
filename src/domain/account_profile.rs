@@ -74,6 +74,7 @@ pub(crate) enum ProfileRole {
 
 pub(crate) const SETTINGS_PAUSE: &str =
     "Settings blocked. Publication paused until restart. Check config.toml.";
+pub(crate) const REFRESH_PAUSE: &str = "Settings blocked. Daily checks paused until restart.";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ProfileView {
@@ -86,6 +87,8 @@ pub(crate) struct ProfileView {
     pub publication: Option<Status>,
     pub metadata: Option<MetadataStatus>,
     pub publication_pause: Option<&'static str>,
+    pub refresh_relays: Vec<Relay>,
+    pub refresh_pause: Option<&'static str>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -150,6 +153,8 @@ pub(crate) struct RequestId(pub u64);
 pub(crate) struct ShareId(pub RequestId);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct PublishId(pub RequestId);
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct RefreshId(pub RequestId);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum ProfileIntent {
@@ -160,6 +165,10 @@ pub(crate) enum ProfileIntent {
     ReviewPublication(PublishId, PublicationChoice, Vec<Relay>),
     ConfirmPublication(PublishId, PublicationChoice),
     Stop(RequestId, Kind),
+    ReviewRefresh(RefreshId, Vec<Relay>),
+    ConfirmRefresh(RefreshId, Vec<Relay>),
+    StopRefresh(RequestId),
+    HoldReview,
     Cancel,
 }
 impl ProfileIntent {
@@ -168,7 +177,9 @@ impl ProfileIntent {
             Self::Save(id, _) | Self::Copy(id) | Self::Stop(id, _) => Some(*id),
             Self::ReviewShare(id, _) | Self::ConfirmShare(id, _) => Some(id.0),
             Self::ReviewPublication(id, ..) | Self::ConfirmPublication(id, ..) => Some(id.0),
-            Self::Cancel => None,
+            Self::ReviewRefresh(id, _) | Self::ConfirmRefresh(id, _) => Some(id.0),
+            Self::StopRefresh(id) => Some(*id),
+            Self::HoldReview | Self::Cancel => None,
         }
     }
 }
@@ -183,5 +194,10 @@ pub(crate) enum ProfileUpdate {
     PublicationReady(PublishId, PublicationPreview),
     Approved(PublishId),
     Stopped(RequestId),
+    RefreshReady(RefreshId, Vec<Relay>),
+    RefreshSaved(RefreshId),
+    RefreshStopped(RequestId),
+    /// Synchronous queue refusal before the session has received HoldReview.
+    ReviewUnavailable(&'static str),
     Failed(RequestId, &'static str),
 }

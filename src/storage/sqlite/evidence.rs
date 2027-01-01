@@ -202,7 +202,7 @@ impl Repository {
         account: AccountId,
         events: &[Evidence],
     ) -> Result<Snapshot> {
-        self.remember_with_profile(expected, account, events, None)
+        self.remember_with_profile(expected, account, events, None, None)
     }
 
     pub(crate) fn remember_with_profile(
@@ -211,6 +211,7 @@ impl Repository {
         account: AccountId,
         events: &[Evidence],
         profile: Option<&super::profiles::CachedProfile>,
+        refresh: Option<(ContactId, super::profiles::refresh::RefreshCheck)>,
     ) -> Result<Snapshot> {
         self.edit(|db, current| {
             ensure!(current == expected, "discovery state changed during lookup");
@@ -235,6 +236,15 @@ impl Repository {
                     "profile missing from retained evidence"
                 );
                 profile.save_for(db, current, account)?;
+            }
+            if let Some((id, check)) = refresh {
+                ensure!(
+                    current
+                        .contact(id)
+                        .is_some_and(|row| row.kind == ContactKind::Verified(account)),
+                    "profile check belongs to another account"
+                );
+                check.save(db, id)?;
             }
             Ok(())
         })

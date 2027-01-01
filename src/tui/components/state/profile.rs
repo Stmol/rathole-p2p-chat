@@ -4,9 +4,9 @@ use super::TextEditor;
 use crate::domain::{
     account_profile::{
         Kind, ProfileIntent, ProfileRole, ProfileView, PublicationChoice, PublicationPreview,
-        PublicationTargets, PublishId, Retry, ShareId,
+        PublicationTargets, PublishId, RefreshId, Retry, ShareId,
     },
-    nostr::RelayHint,
+    nostr::{Relay, RelayHint},
     profile::{PublicProfile, public_name},
 };
 use crate::tui::components::form::Viewport;
@@ -21,6 +21,9 @@ pub(crate) enum Page {
     /// Discard the editor and quarantine any trailing keystrokes or paste.
     UnsafeName,
     Share(Vec<RelayHint>),
+    Daily(Vec<Relay>),
+    DailyReview(RefreshId, Vec<Relay>),
+    StopDaily,
     Publish(PublicationDraft),
     Sources(PublicationChoice),
     ShareReview(ShareId, PublicProfile),
@@ -31,7 +34,12 @@ impl Page {
     pub fn review(&self) -> bool {
         matches!(
             self,
-            Self::ShareReview(..) | Self::PublishReview(..) | Self::Sources(_) | Self::Stop(_)
+            Self::ShareReview(..)
+                | Self::PublishReview(..)
+                | Self::Sources(_)
+                | Self::Stop(_)
+                | Self::DailyReview(..)
+                | Self::StopDaily
         )
     }
 }
@@ -100,6 +108,10 @@ pub(crate) enum Control {
     Edit,
     Copy,
     Share,
+    Daily,
+    DailyRelay(usize),
+    ReviewDaily,
+    StopDaily,
     Publish,
     Stop(Kind),
     Save,
@@ -142,8 +154,19 @@ impl ProfileState {
             )
     }
 
-    pub fn stopping(&self) -> bool {
-        matches!(self.pending, Some(ProfileIntent::Stop(..)))
+    pub fn committing(&self) -> bool {
+        matches!(
+            self.pending,
+            Some(
+                ProfileIntent::Stop(..)
+                    | ProfileIntent::StopRefresh(_)
+                    | ProfileIntent::ConfirmRefresh(..)
+            )
+        )
+    }
+
+    pub fn needs_cancel(&self) -> bool {
+        self.pending.is_some() || self.page.review()
     }
 
     pub fn controls(&self, view: &ProfileView) -> Vec<Control> {
@@ -154,6 +177,12 @@ impl ProfileState {
         match &self.page {
             Page::Home => {
                 controls.extend([Edit, Copy, Share]);
+                if view.refresh_pause.is_none() && !view.sources.is_empty() {
+                    controls.push(Daily);
+                }
+                if !view.refresh_relays.is_empty() {
+                    controls.push(StopDaily);
+                }
                 if can_publish {
                     controls.push(Publish);
                 }
@@ -182,6 +211,10 @@ impl ProfileState {
                     controls.push(ReviewShare);
                 }
             }
+            Page::Daily(_) => {
+                controls.extend((0..view.sources.len()).map(DailyRelay));
+                controls.push(ReviewDaily);
+            }
             Page::Publish(draft) if can_publish && !view.targets.is_empty() => {
                 controls.extend([Toggle(Kind::Metadata), Toggle(Kind::Roster)]);
                 for kind in [Kind::Metadata, Kind::Roster] {
@@ -196,6 +229,8 @@ impl ProfileState {
                 controls.push(ReviewPublication);
             }
             Page::UnsafeName
+            | Page::DailyReview(..)
+            | Page::StopDaily
             | Page::Publish(_)
             | Page::Sources(_)
             | Page::ShareReview(..)

@@ -5,6 +5,7 @@ mod friend_profile;
 pub mod lookup;
 pub(in crate::application) mod metadata;
 pub mod publication;
+pub(super) mod refresh;
 pub mod sharing;
 
 use std::io::Write;

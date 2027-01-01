@@ -18,9 +18,9 @@ use crate::{
     domain::{
         account_profile::{
             MetadataStatus, ProfileIntent, ProfileRole, ProfileUpdate, ProfileView, PublishId,
-            Renewal, SETTINGS_PAUSE, ShareId, Status,
+            REFRESH_PAUSE, RefreshId, Renewal, RequestId, SETTINGS_PAUSE, ShareId, Status,
         },
-        nostr::{NostrPolicy, RelayHint},
+        nostr::{NostrPolicy, Relay, RelayHint},
     },
     storage::sqlite::Role,
 };
@@ -63,13 +63,17 @@ impl ContactBook {
             publication: self.status_at(Timestamp::now())?,
             metadata: self.metadata_status()?,
             publication_pause: None,
+            refresh_relays: snapshot.profiles.refresh_relays().iter().cloned().collect(),
+            refresh_pause: None,
         })
     }
 }
 
 enum Preview {
+    Local,
     Share(ShareId, SharePreview),
     Publication(PublishId, Box<Review>),
+    Refresh(RefreshId, Vec<Relay>),
 }
 pub(super) enum Event {
     Wake,
@@ -88,6 +92,7 @@ const SETTINGS_CHANGED: &str = "Settings changed. Review destinations again.";
 enum Check {
     Share(ShareId),
     Publish(PublishId),
+    Refresh(RefreshId),
 }
 
 pub(super) struct ProfileSession {
@@ -105,6 +110,10 @@ pub(super) struct ProfileSession {
 }
 
 impl ProfileSession {
+    pub(super) fn reviewing(&self) -> bool {
+        self.preview.is_some() || self.checking.is_some()
+    }
+
     pub(super) fn new(resume: bool) -> Self {
         Self {
             preview: None,
@@ -205,25 +214,39 @@ impl ProfileSession {
 
 impl<R: ContactRepository> SessionRuntime<R> {
     pub(super) fn invalidate_profile(&mut self, hints: bool, publish: bool) {
-        self.cancel_review(hints, publish, SETTINGS_CHANGED);
+        self.cancel_review(SETTINGS_CHANGED, |check| match check {
+            Check::Share(id) if hints => Some(id.0),
+            Check::Publish(id) if publish => Some(id.0),
+            Check::Refresh(id) if publish => Some(id.0),
+            _ => None,
+        });
     }
 
-    fn cancel_review(&mut self, hints: bool, publish: bool, reason: &'static str) {
+    fn cancel_review(
+        &mut self,
+        reason: &'static str,
+        affected: impl FnOnce(Check) -> Option<RequestId>,
+    ) {
         let current = self
             .profile
             .checking
             .as_ref()
             .map(|(check, _)| *check)
             .or_else(|| {
-                self.profile.preview.as_ref().map(|preview| match preview {
-                    Preview::Share(id, _) => Check::Share(*id),
-                    Preview::Publication(id, _) => Check::Publish(*id),
-                })
+                self.profile
+                    .preview
+                    .as_ref()
+                    .and_then(|preview| match preview {
+                        Preview::Share(id, _) => Some(Check::Share(*id)),
+                        Preview::Publication(id, _) => Some(Check::Publish(*id)),
+                        Preview::Refresh(id, _) => Some(Check::Refresh(*id)),
+                        // Local reviews end with an explicit transition from
+                        // the TUI. A publication failure can leave Stop Daily open.
+                        Preview::Local => None,
+                    })
             });
-        let id = match current {
-            Some(Check::Share(id)) if hints => id.0,
-            Some(Check::Publish(id)) if publish => id.0,
-            _ => return,
+        let Some(id) = current.and_then(affected) else {
+            return;
         };
         self.profile.checking = None;
         self.profile.preview = None;
@@ -233,6 +256,7 @@ impl<R: ContactRepository> SessionRuntime<R> {
     pub(super) fn pause_profile(&mut self) {
         self.invalidate_profile(true, true);
         self.profile.publication_pause = Some(SETTINGS_PAUSE);
+        self.refresh.pause(REFRESH_PAUSE);
         self.profile.wake = None;
         if !self.profile.sending.is_empty() {
             self.repository.book().cancel_publications();
@@ -247,6 +271,7 @@ impl<R: ContactRepository> SessionRuntime<R> {
         if view.role == ProfileRole::Primary {
             view.publication_pause = self.profile.publication_pause;
         }
+        view.refresh_pause = self.refresh.paused;
         self.profile.schedule(
             view.publication.as_ref(),
             view.metadata.as_ref(),
@@ -327,7 +352,10 @@ impl<R: ContactRepository> SessionRuntime<R> {
                         }
                         Err(_) => {
                             self.profile.publication_pause = Some(RESERVATION_FAILED);
-                            self.cancel_review(false, true, RESERVATION_FAILED);
+                            self.cancel_review(RESERVATION_FAILED, |check| match check {
+                                Check::Publish(id) => Some(id.0),
+                                Check::Share(_) | Check::Refresh(_) => None,
+                            });
                             self.refresh_profile()?;
                             self.emit(UiCommand::ShowStatus(RESERVATION_FAILED.into()));
                             return Ok(());
@@ -340,11 +368,17 @@ impl<R: ContactRepository> SessionRuntime<R> {
     }
 
     pub(super) fn handle_profile(&mut self, intent: ProfileIntent) -> Result<()> {
+        self.refresh.yield_to_foreground();
         use ProfileIntent::*;
         use ProfileUpdate as Update;
         if matches!(
             intent,
-            ReviewShare(..) | ConfirmShare(..) | ReviewPublication(..) | ConfirmPublication(..)
+            ReviewShare(..)
+                | ConfirmShare(..)
+                | ReviewPublication(..)
+                | ConfirmPublication(..)
+                | ReviewRefresh(..)
+                | ConfirmRefresh(..)
         ) && !self.settings_available()
         {
             self.emit(UiCommand::Profile(Update::Failed(
@@ -355,6 +389,10 @@ impl<R: ContactRepository> SessionRuntime<R> {
         }
         self.profile.checking = None;
         let prior = self.profile.preview.take();
+        if matches!(intent, HoldReview) {
+            self.profile.preview = Some(Preview::Local);
+            return Ok(());
+        }
         let Some(request) = intent.request_id() else {
             return Ok(());
         };
@@ -365,6 +403,13 @@ impl<R: ContactRepository> SessionRuntime<R> {
             return Ok(());
         }
         let settings = &self.settings;
+        if matches!(intent, ReviewRefresh(..) | ConfirmRefresh(..))
+            && let Some(reason) = self.refresh.paused
+        {
+            self.emit(UiCommand::Profile(Update::Failed(request, reason)));
+            return Ok(());
+        }
+        let mut changes_refresh = false;
         let book = self.repository.book();
         let view = book.profile_view(settings.settings().nostr())?;
         let primary = || {
@@ -376,7 +421,39 @@ impl<R: ContactRepository> SessionRuntime<R> {
         };
         let result = (|| -> Result<Option<ProfileUpdate>, &'static str> {
             Ok(Some(match intent {
-                Cancel => unreachable!("cancellation has no request ID"),
+                HoldReview | Cancel => unreachable!("local transitions have no request ID"),
+                ReviewRefresh(id, selected) => {
+                    if selected.is_empty()
+                        || selected.iter().enumerate().any(|(i, relay)| {
+                            !view.sources.contains(relay) || selected[..i].contains(relay)
+                        })
+                    {
+                        return Err("Select enabled search relays for daily checks.");
+                    }
+                    self.profile.preview = Some(Preview::Refresh(id, selected.clone()));
+                    Update::RefreshReady(id, selected)
+                }
+                ConfirmRefresh(id, selected) => {
+                    let Some(Preview::Refresh(previous, reviewed)) = prior else {
+                        return Err("Review daily checks again.");
+                    };
+                    if previous != id
+                        || reviewed != selected
+                        || !selected.iter().all(|relay| view.sources.contains(relay))
+                    {
+                        return Err(SETTINGS_CHANGED);
+                    }
+                    changes_refresh = true;
+                    book.offline(|db, snapshot| db.set_refresh_relays(snapshot, &reviewed))
+                        .map_err(|_| "Could not save daily checks cleanly. Check Profile.")?;
+                    Update::RefreshSaved(id)
+                }
+                StopRefresh(id) => {
+                    changes_refresh = true;
+                    book.offline(|db, snapshot| db.set_refresh_relays(snapshot, &[]))
+                        .map_err(|_| "Could not verify Stop. Check Profile.")?;
+                    Update::RefreshStopped(id)
+                }
                 Save(id, name) => {
                     book.offline(|db, snapshot| db.set_display_name(snapshot, name))
                         .map_err(|_| "Could not save the local name cleanly. Check Profile.")?;
@@ -448,6 +525,17 @@ impl<R: ContactRepository> SessionRuntime<R> {
                 }
             }))
         })();
+        if changes_refresh {
+            if result.is_err() && !book.current()?.profiles.refresh_relays().is_empty() {
+                self.refresh
+                    .pause("Daily checks paused. Check storage and restart.");
+            }
+            self.contacts.reconcile_profiles(book)?;
+            if self.friend.reading_profile() {
+                self.invalidate_friend("Daily permission changed. Review the name check again.");
+            }
+            self.publish_contacts();
+        }
         self.refresh_profile()?;
         if let Some(update) =
             result.unwrap_or_else(|message| Some(Update::Failed(request, message)))

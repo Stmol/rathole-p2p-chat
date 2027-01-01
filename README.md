@@ -103,13 +103,46 @@ Device-only contacts without aliases keep their local contact numbers.
 **Refresh name and devices** searches by the pinned key after you review
 the destinations. Existing friends' names can change as soon as a search
 completes, even if you decline device changes. Your alias, conversation
-and permissions stay intact. Startup uses saved names without searching.
+and permissions stay intact. Startup uses saved names. Automatic name
+checks require separate permission on this device.
 
 **Recheck address** verifies the binding separately. Verification is
 unavailable after restart, an unsuccessful check or a signed update that
 drops the address. Reassignment removes the binding and keeps the
 original account and permissions. To revoke all access, press `Esc`,
 open the Contacts menu with `x` and confirm **Remove contact**.
+
+### Check friends' names (unreleased)
+
+For one friend, press `d` and select **Check name once**. Review the
+pinned `npub` and all enabled search relays, then press `Enter` to check
+or `Esc` to cancel. Each operator sees your IP and that friend's public
+key. The check requests only the signed profile. It skips device lists,
+address domains and relay hints and leaves daily permission unchanged.
+Device-only contacts have no public profile to check.
+
+**Daily checks start off.** On either a primary or linked device,
+open **Profile** with `p` and select **Choose daily name checks**.
+Toggle relays with `Enter` and choose **Review daily checks**. Each
+selected operator can learn your IP and the public keys of **all current
+and future active account friends**. Read the full list and schedule
+with `PgDn`. Press `y` to approve this selection or `Esc` to cancel.
+
+The first check is due immediately. Rathole checks one friend at a time
+while running and resumes due checks after restart. A confirmed profile
+or an empty response from every relay schedules the next check in 24
+hours. A first failure schedules a retry in one hour, then further
+failures defer checks by 24 hours each. A successful one-time check
+can also satisfy the daily check.
+
+**Friend details** shows the result and, when scheduled, the next
+eligible time in UTC. Empty and failed checks leave a cached name marked
+stale. A confirmed profile without a name clears the saved public name.
+Checks preserve your private aliases and permissions.
+
+In **Profile**, choose **Stop daily name checks** and confirm with `y`
+to clear automatic checks and schedules on this device. Operators may
+retain earlier queries. Saved names and publication approvals stay intact.
 
 ### Private invitations (unreleased)
 
@@ -220,6 +253,10 @@ moves to the next row or the previous one at the end of the list.
 - `s` toggles **Search**. Search operators can see your IP and the public
   key you look up. If no rows are enabled for search, add or enable one
   before looking up a friend, or approve a one-time profile hint.
+  Adding a search relay never includes it in daily checks. Disabling
+  Search or removing a relay withdraws its daily permission before the
+  settings file changes. Even if saving then fails, restoring that
+  permission requires fresh approval in Profile.
 - `p` toggles **Publish** eligibility. The primary device must approve
   publication separately. Removing a destination or disabling publication
   withdraws consent there and stops retries before the preferences file

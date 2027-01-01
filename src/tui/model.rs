@@ -13,7 +13,7 @@ use crate::domain::{
     account_profile::{ProfileRole, ProfileView},
     connection::{ContactConnectionState, ContactRecovery, SelectedPath},
     contact::{Alias, ContactId, Grant, contact_label},
-    friend::Address,
+    friend::{Address, RefreshResult, RefreshStatus},
     identity::AccountId,
     nostr::NostrPolicy,
     relay::{RelaySource, SettingsRevision},
@@ -58,6 +58,7 @@ pub struct ContactView {
     key_suffix: Option<String>,
     pub alias: Option<Alias>,
     pub public_name: Option<Alias>,
+    pub(crate) refresh: Option<RefreshStatus>,
     pub address: Option<Address>,
     pub account_id: Option<AccountId>,
     pub devices: Vec<DeviceView>,
@@ -83,6 +84,7 @@ impl ContactView {
             key_suffix: None,
             alias,
             public_name: None,
+            refresh: None,
             address: None,
             account_id,
             devices,
@@ -133,6 +135,18 @@ impl ContactView {
             Some(Address::Unavailable(name)) => format!("Verification unavailable · {name}"),
             None => "No address linked".into(),
         }
+    }
+
+    pub(crate) fn name_check_status(&self) -> Option<&'static str> {
+        let cached = self.public_name.is_some();
+        Some(match (self.refresh?.result, cached) {
+            (RefreshResult::Success, true) => "Profile confirmed",
+            (RefreshResult::Success, false) => "Profile confirmed without a name",
+            (RefreshResult::Empty, true) => "No profile found · cached name stale",
+            (RefreshResult::Empty, false) => "No profile found",
+            (RefreshResult::Failure, true) => "Check failed · cached name stale",
+            (RefreshResult::Failure, false) => "Check failed",
+        })
     }
 }
 

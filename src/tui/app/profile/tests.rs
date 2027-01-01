@@ -21,6 +21,8 @@ use crate::{
 use crossterm::event::{Event, KeyCode::*, KeyEvent, KeyModifiers};
 use ratatui::{Terminal, backend::TestBackend};
 
+mod refresh;
+
 fn apply(app: &mut TuiApp, update: ProfileUpdate) {
     app.apply_command(UiCommand::Profile(update));
 }
@@ -55,7 +57,7 @@ fn preview(choice: PublicationChoice) -> PublicationPreview {
 fn setup_skip_or_save_offline_and_do_not_echo_secret_paste() {
     let mut app = TuiApp::demo();
     app.offer_setup(false);
-    assert!(frame(&mut app, 40, 12).contains("Public discovery off"));
+    assert!(frame(&mut app, 40, 12).contains("Publication · Off"));
     keys(&mut app, &[Esc]);
     assert!(!app.overlay_open());
     assert_eq!(app.take_effect(), None);
@@ -302,6 +304,7 @@ fn owner_checks_only_name_sources_and_approves_both_events_in_one_review() {
     let text = frame(&mut app, 80, 24);
     assert!(text.contains(read.as_str()) && text.contains(write.as_str()));
     assert!(!text.contains(devices.as_str()) && text.contains("y Check profile"));
+    assert_eq!(intent(&mut app), ProfileIntent::HoldReview);
     keys(&mut app, &[Enter]);
     assert_eq!(app.take_effect(), None);
     keys(&mut app, &[PageDown, Char('y')]);
@@ -369,19 +372,15 @@ fn public_draft_rejects_key_material_and_discarded_checks_cannot_resume() {
         assert_eq!(app.take_effect(), None);
     }
     keys(&mut app, &edit);
-    keys(
-        &mut app,
-        &[
-            Char('Ю'),
-            Enter,
-            Enter,
-            Tab,
-            Tab,
-            Enter,
-            PageDown,
-            Char('y'),
-        ],
-    );
+    let choose = [Char('Ю'), Enter, Enter, Tab, Tab, Enter];
+    keys(&mut app, &choose);
+    assert_eq!(intent(&mut app), ProfileIntent::HoldReview);
+    keys(&mut app, &[Esc]);
+    assert_eq!(intent(&mut app), ProfileIntent::Cancel);
+    keys(&mut app, &edit);
+    keys(&mut app, &choose);
+    assert_eq!(intent(&mut app), ProfileIntent::HoldReview);
+    keys(&mut app, &[PageDown, Char('y')]);
     let ProfileIntent::ReviewPublication(id, choice, _) = intent(&mut app) else {
         panic!()
     };
@@ -416,10 +415,10 @@ fn partial_preview_cannot_approve_a_subset_or_a_stale_request() {
             Tab,
             Tab,
             Enter,
-            PageDown,
-            Char('y'),
         ],
     );
+    assert_eq!(intent(&mut app), ProfileIntent::HoldReview);
+    keys(&mut app, &[PageDown, Char('y')]);
     let ProfileIntent::ReviewPublication(id, choice, _) = intent(&mut app) else {
         panic!()
     };
@@ -503,6 +502,7 @@ fn name_status_and_stop_are_independent_of_the_device_list_on_the_same_relay() {
     assert_eq!(text.matches("Expires").count(), 1);
     keys(&mut app, &[BackTab, BackTab, Enter]);
     assert!(frame(&mut app, 40, 12).contains("Public name · Stop"));
+    assert_eq!(intent(&mut app), ProfileIntent::HoldReview);
     keys(&mut app, &[Char('y')]);
     let ProfileIntent::Stop(id, Kind::Metadata) = intent(&mut app) else {
         panic!()
@@ -553,7 +553,9 @@ fn paused_publication_replaces_retry_schedule_and_keeps_stop_after_reopening() {
     assert!(text.contains("Settings blocked. Publication paused until restart."));
     assert!(!text.contains("Next retry") && !text.contains("Refresh publication"));
     assert!(text.contains("Stop publication"));
-    keys(&mut app, &[BackTab, Enter, Char('y')]);
+    keys(&mut app, &[BackTab, Enter]);
+    assert_eq!(intent(&mut app), ProfileIntent::HoldReview);
+    keys(&mut app, &[Char('y')]);
     assert!(matches!(
         intent(&mut app),
         ProfileIntent::Stop(_, Kind::Roster)
@@ -603,10 +605,11 @@ fn refresh_requires_current_targets_and_stop_requires_explicit_confirmation() {
     let mut changed = app.data.profile.clone();
     changed.targets.clear();
     apply(&mut app, Snapshot(changed));
+    assert_eq!(intent(&mut app), ProfileIntent::Cancel);
     apply(&mut app, PublicationReady(id, preview(choice)));
     assert!(!frame(&mut app, 80, 24).contains("Review publication"));
     keys(&mut app, &[Char('y'), BackTab, Enter, Enter]);
-    assert!(app.take_effect().is_none());
+    assert_eq!(intent(&mut app), ProfileIntent::HoldReview);
     assert!(frame(&mut app, 40, 12).contains("Remote copies can remain"));
     keys(&mut app, &[Char('y')]);
     let ProfileIntent::Stop(id, Kind::Roster) = intent(&mut app) else {

@@ -9,7 +9,7 @@ use crate::{
         account_profile::ProfileRole,
         connection::{ContactConnectionState, ContactRecovery, SelectedPath},
         contact::{Alias, ContactId, ContactKind, Grant, GrantId, LocalContact},
-        friend::Address,
+        friend::{Address, RefreshResult, RefreshStatus},
         identity::{AccountId, PeerId},
     },
     network::chat::{ChatClient, PeerConnectionEvent},
@@ -20,6 +20,7 @@ use crate::{
 pub(crate) trait ContactRepository {
     fn book(&mut self) -> &mut ContactBook;
     fn has_publication(&self) -> anyhow::Result<bool>;
+    fn has_daily_checks(&self) -> anyhow::Result<bool>;
     fn apply(&mut self, edit: Edit) -> Result<(Contacts, Option<anyhow::Error>), WriteFailure>;
 }
 
@@ -29,6 +30,19 @@ impl ContactRepository for ContactBook {
     }
     fn has_publication(&self) -> anyhow::Result<bool> {
         Ok(self.current()?.discovery.has_publication())
+    }
+    fn has_daily_checks(&self) -> anyhow::Result<bool> {
+        let snapshot = self.current()?;
+        Ok(!snapshot.profiles.refresh_relays().is_empty()
+            && snapshot.grants().any(|(_, grant)| {
+                matches!(
+                    snapshot
+                        .contact(grant.contact)
+                        .expect("active contact")
+                        .kind,
+                    ContactKind::Verified(_)
+                )
+            }))
     }
     fn apply(&mut self, edit: Edit) -> Result<(Contacts, Option<anyhow::Error>), WriteFailure> {
         let warning = self.write(|db, expected| db.apply(expected, edit))?;
@@ -46,6 +60,7 @@ pub(crate) struct Contacts(BTreeMap<ContactId, Conversation>);
 struct Conversation {
     local: LocalContact,
     public_name: Option<Alias>,
+    refresh: Option<RefreshStatus>,
     address: Option<Address>,
     can_keep_verification: bool,
     primary: PeerId,
@@ -76,6 +91,32 @@ fn connecting(peer_id: PeerId, grant: Grant) -> Destination {
 }
 
 impl Contacts {
+    pub(super) fn set_refresh(&mut self, id: ContactId, result: RefreshResult) {
+        let row = self.0.get_mut(&id).expect("active name check");
+        row.refresh = Some(RefreshStatus {
+            result,
+            next: row.refresh.and_then(|status| status.next),
+        });
+    }
+
+    pub(super) fn reconcile_profiles(&mut self, book: &ContactBook) -> anyhow::Result<()> {
+        let snapshot = book.current()?;
+        self.replace(Self::from_snapshot(snapshot));
+        for (&contact, binding) in &snapshot.discovery.evidence.bindings {
+            if book
+                .unsafe_profiles
+                .get(&binding.account)
+                .is_some_and(|at| *at >= binding.proof.event().created_at)
+            {
+                self.address(
+                    contact,
+                    Some(Address::Unavailable(binding.name.as_str().to_owned())),
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn account(&self, id: ContactId) -> Option<AccountId> {
         match self.0.get(&id)?.local.kind {
             ContactKind::Verified(account) => Some(account),
@@ -115,6 +156,12 @@ impl Contacts {
                     };
                     Conversation {
                         local: local.clone(),
+                        refresh: snapshot.profiles.check(grant.contact).map(|check| {
+                            RefreshStatus {
+                                result: check.result,
+                                next: Some(check.next_eligible()),
+                            }
+                        }),
                         public_name: match local.kind {
                             ContactKind::Device(_) => None,
                             ContactKind::Verified(account) => snapshot
@@ -173,14 +220,16 @@ impl Contacts {
                         recovery: device.recovery.clone(),
                     })
                     .collect();
-                ContactView::new(
+                let mut view = ContactView::new(
                     row.local.id,
                     row.local.alias.clone(),
                     account,
                     devices,
                     approval,
                 )
-                .with_profile(row.public_name.clone(), row.address.clone())
+                .with_profile(row.public_name.clone(), row.address.clone());
+                view.refresh = row.refresh;
+                view
             })
             .collect()
     }
@@ -246,6 +295,15 @@ impl Contacts {
             let Some(old) = self.0.remove(id) else {
                 continue;
             };
+            // A one-time result can be newer than the stored daily check.
+            // Keep it through unrelated edits, including private alias changes.
+            if old.local.kind == row.local.kind
+                && old.public_name == row.public_name
+                && let Some(status) = old.refresh
+                && row.refresh.and_then(|check| check.next) == status.next
+            {
+                row.refresh = Some(status);
+            }
             if let (Some(Address::Verified(previous)), Some(Address::Unavailable(current))) =
                 (&old.address, &row.address)
                 && previous == current
@@ -496,6 +554,7 @@ pub(super) mod tests {
             Conversation {
                 local,
                 public_name: None,
+                refresh: None,
                 address: None,
                 can_keep_verification: false,
                 primary: peer.clone(),

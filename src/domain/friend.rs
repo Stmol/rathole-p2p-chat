@@ -33,8 +33,22 @@ pub enum Address {
     Unavailable(String),
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RefreshResult {
+    Success,
+    Empty,
+    Failure,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct RefreshStatus {
+    pub result: RefreshResult,
+    pub next: Option<nostr::types::Timestamp>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Destinations {
+    pub profile_only: bool,
     pub account: Option<AccountId>,
     pub name: Option<String>,
     pub configured: Vec<Relay>,
@@ -45,6 +59,7 @@ pub(crate) struct Destinations {
 pub(crate) enum FriendIntent {
     Preview(FriendId, MaskedInput),
     Refresh(FriendId, ContactId),
+    RefreshName(FriendId, ContactId, AccountId),
     Recheck(FriendId, ContactId),
     Search(FriendId, Vec<RelayHint>),
     Confirm(FriendId, ApprovalAction, KeyConfirmation),
@@ -58,6 +73,7 @@ impl FriendIntent {
         match self {
             Self::Preview(id, _)
             | Self::Refresh(id, _)
+            | Self::RefreshName(id, ..)
             | Self::Recheck(id, _)
             | Self::Search(id, _)
             | Self::Confirm(id, ..)

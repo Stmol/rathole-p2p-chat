@@ -50,10 +50,10 @@ pub(super) enum Edit {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("Could not verify publication permissions. Stop and reopen the profile before retrying.")]
+#[error("Could not verify Nostr permissions. Stop and reopen the profile before retrying.")]
 struct UnsafeConsent;
 
-const WITHDRAWN: &str = "Publication consent withdrawn for removed targets. Fresh approval required. Copies already sent may remain.";
+const WITHDRAWN: &str = "Nostr consent withdrawn for affected targets. Review daily checks and publication in Profile. Fresh approval required. Copies already sent may remain.";
 const SYNC_RETRY: &str = "Settings directory sync failed. Verified and synced on retry.";
 const STALE: &str = "Cannot verify config.toml. The file may have changed externally.";
 
@@ -207,6 +207,7 @@ impl<R: ContactRepository> SessionRuntime<R> {
         let publish = previous.publication_relays().ne(next.publication_relays());
         let hints = super::profile::hints(previous) != super::profile::hints(&next);
         if search {
+            self.refresh.cancel();
             self.invalidate_friend("Search destinations changed. Review destinations again");
         }
         self.invalidate_profile(hints, publish || search);
@@ -222,11 +223,19 @@ impl<R: ContactRepository> SessionRuntime<R> {
                     return Err(error);
                 }
                 return Err(PolicyNotice(
-                    "Nostr settings unchanged. Could not update publication permissions. Check Profile.".into()
-                ).into());
+                    "Nostr settings unchanged. Could not update Nostr permissions. Check Profile."
+                        .into(),
+                )
+                .into());
             }
             Ok(saved) => saved,
         };
+        if saved.withdrawn && search {
+            self.contacts
+                .reconcile_profiles(self.repository.book())
+                .map_err(|_| UnsafeConsent)?;
+            self.publish_contacts();
+        }
         self.refresh_profile().map_err(|_| UnsafeConsent)?;
         let warning = saved.file.map_err(|error| {
             let error = settings_write(error, "Could not save Nostr policy");
