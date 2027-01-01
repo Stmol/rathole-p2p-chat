@@ -1,6 +1,6 @@
 # Development Guide
 
-This guide covers local development, repository validation and the required OpenSpec workflow. The product overview and quick start are in [`README.md`](../README.md). Engineering and TUI implementation rules are in [`AGENTS.md`](../AGENTS.md).
+This guide covers local development, repository validation and OpenSpec for major features. The product overview and quick start are in [`README.md`](../README.md). Engineering and TUI implementation rules are in [`AGENTS.md`](../AGENTS.md).
 
 ## Requirements
 
@@ -11,7 +11,7 @@ This guide covers local development, repository validation and the required Open
   install the Xcode Command Line Tools. The build needs neither a
   system SQLite development package nor the `sqlite3` command.
 - `just` for the repository shortcuts; the equivalent `cargo` commands remain available.
-- Node.js 22.20.0 or newer for the npm distribution of OpenSpec 2.5.0.
+- Only for OpenSpec via npm, use Node.js 22.20.0 or newer with OpenSpec 2.5.0.
 
 The project has no Node.js runtime dependency. OpenSpec is a development-time planning tool and is not linked into the Rathole binary.
 
@@ -609,7 +609,15 @@ and reloads the resulting permission from a disposable profile.
 
 ## OpenSpec workflow
 
-Every repository change follows [OpenSpec](https://github.com/Fission-AI/OpenSpec/blob/v2.5.0/docs/workflows.md), including reviews that lead to fixes, documentation and tooling. Use the project root and the `spec-driven` schema. The CLI and generated integrations here were tested with 2.5.0.
+Use [OpenSpec](https://github.com/Fission-AI/OpenSpec/blob/v2.5.0/docs/workflows.md) only for major features that substantially change product behavior, architecture or compatibility contracts. Examples include adding durable chat history, redesigning device authorization or introducing a new wire protocol version.
+
+Handle routine work directly. This includes README edits, screenshots, release preparation, formatting, Clippy fixes, tests, tooling, local refactors and bug fixes that restore intended behavior. Update affected documentation and correct existing specs in place. Do not create a proposal, task list or archive for routine work.
+
+Judge the feature as a whole. Reuse its active change for related implementation and review fixes. If a small fix grows into a major feature, start the workflow before implementing the expanded scope. The usual review, testing, security and approval rules apply in either case.
+
+### Planning a major feature
+
+Use the project root and the `spec-driven` schema. The CLI and generated integrations here were tested with 2.5.0.
 
 Use an existing matching CLI, or install a project-local copy for the current shell:
 

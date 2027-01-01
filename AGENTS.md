@@ -14,8 +14,7 @@ belongs in the repository, not in chat.
 - `docs/diagnostics.md` — paired-client JSONL collection and correlation.
 - `src/protocol/README.md`, `src/network/chat/README.md` — wire protocol and transport
   contracts. Module-level `//!` docs are the contract for the code beside them.
-- `openspec/` — requirements, decisions and tasks for every repository change.
-  Follow `docs/development.md` before editing, including for tooling and documentation.
+- `openspec/` — capability requirements and design decisions for major features.
 - `PLAN.md` — the active work plan and progress notes for the current effort.
 - `CHANGELOG.md` — user-visible changes. Add an entry under `## [Unreleased]` for every
   user-visible change; never rewrite a released section.
@@ -59,11 +58,13 @@ executing it, so the repository alone is enough to act on if the session ends.
 
 ## Engineering workflow
 
-- Every change goes through OpenSpec. Create or update the relevant proposal, design
-  when applicable, capability deltas and tasks before implementation. Use
-  `skip_specs: true` only for changes with no spec-level behavior change.
-  Review, verify and track completion, sync applicable deltas, archive completed
-  changes and validate the resulting specs. Git actions still require authorization.
+- Use OpenSpec only for major features that substantially change product behavior,
+  architecture or compatibility contracts. Follow the [OpenSpec workflow](docs/development.md#openspec-workflow)
+  before implementing such features.
+- Handle routine work directly, including documentation, releases, tests, tooling,
+  local refactors and fixes that restore intended behavior. Keep affected specs
+  and docs accurate without creating a proposal or archive for these edits.
+  Review, security checks, compatibility approvals and Git authorization still apply.
 
 - The project targets Rust 2024 with MSRV 1.91 (`Cargo.toml`).
 - `just dev` is the normal local run command: it builds, signs, and runs with the development storage profile. See `docs/development.md` before running the app.

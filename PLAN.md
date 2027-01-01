@@ -947,7 +947,7 @@ fn candidate_hold(plan: TransportPlan, primary_path: SelectedPathKind) -> Option
 
 ## 19. OpenSpec и ревью стабилизации, 2026-12-31
 
-Все изменения проходят через [проектный процесс OpenSpec](docs/development.md#openspec-workflow). Для уже написанного к моменту этого требования кода сверили реализацию, тесты и дельты `standby-connection-hold`, `primary-follows-transport-selection` и `session-recovery-hardening`. В последнем восстановили недостающее описание проектных решений по реализации. Это ретроспективная сверка. До новых правок открыли `refresh-openspec-workflow` для инструментов и `complete-chat-stabilization` для дополнительного покрытия §17–18 и исправлений ревью. Продуктовые изменения синхронизируются с основными спецификациями. Для обновления инструментов указан `skip_specs`.
+В рамках стабилизации ретроспективно сверили реализацию, тесты и дельты `standby-connection-hold`, `primary-follows-transport-selection` и `session-recovery-hardening`. В последнем восстановили недостающее описание проектных решений. Для дополнительного покрытия §17–18 и исправлений ревью открыли `complete-chat-stabilization`. Актуальные правила применения OpenSpec описаны в [руководстве разработчика](docs/development.md#openspec-workflow).
 
 ### 19.1. Caveman-review
 
