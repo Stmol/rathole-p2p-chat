@@ -181,13 +181,21 @@ impl TransportInner {
     }
 
     pub(super) fn next_handshake_order(&self) -> HandshakeOrder {
-        HandshakeOrder(
-            self.handshake_order
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
-                    value.checked_add(1)
-                })
-                .expect("endpoint handshake order exhausted"),
-        )
+        let mut current = self.handshake_order.load(Ordering::Relaxed);
+        loop {
+            let next = current
+                .checked_add(1)
+                .expect("endpoint handshake order exhausted");
+            match self.handshake_order.compare_exchange_weak(
+                current,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(previous) => return HandshakeOrder(previous),
+                Err(observed) => current = observed,
+            }
+        }
     }
 
     /// Records the connection a delivery was spawned on.

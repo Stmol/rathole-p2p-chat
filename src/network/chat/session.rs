@@ -315,14 +315,20 @@ impl PeerSession {
     /// Successful commands become actor-owned and will receive exactly one
     /// terminal completion.
     pub(super) fn try_enqueue(&self, delivery: QueuedDelivery) -> Result<(), DeliveryError> {
-        let reserved = self
-            .queued
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                (current < OUTGOING_QUEUE_CAPACITY).then_some(current + 1)
-            })
-            .is_ok();
-        if !reserved {
-            return Err(DeliveryError::QueueFull);
+        let mut current = self.queued.load(Ordering::Acquire);
+        loop {
+            if current >= OUTGOING_QUEUE_CAPACITY {
+                return Err(DeliveryError::QueueFull);
+            }
+            match self.queued.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(observed) => current = observed,
+            }
         }
         match self.tx.try_send(delivery) {
             Ok(()) => Ok(()),

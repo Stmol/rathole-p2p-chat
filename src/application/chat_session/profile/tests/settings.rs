@@ -282,7 +282,7 @@ async fn withdrawal_survives_write_failure_late_ack_and_readding_the_destination
     let owner = book.current().unwrap().local.account();
     let (first, a) = LocalRelay::start(owner).await;
     let (second, b) = LocalRelay::start(owner).await;
-    let targets = vec![a.clone(), b];
+    let targets = vec![a.clone(), b.clone()];
     configure(&mut book, &targets);
     book.review_publication(targets, Retry::RetryTransient)
         .unwrap()
@@ -309,10 +309,21 @@ async fn withdrawal_survives_write_failure_late_ack_and_readding_the_destination
     .await
     .unwrap();
     let status = app.view().publication.unwrap();
-    assert!(!status.targets[0].enabled);
-    assert_ne!(status.targets[0].outcome, Outcome::Accepted);
-    assert_eq!(status.targets[1].outcome, Outcome::Accepted);
-    assert!(status.targets[0].due.is_none());
+    // SQLite orders by URL, independently of ephemeral port allocation.
+    let withdrawn = |status: Status| {
+        assert_eq!(status.targets.len(), 2);
+        status
+            .targets
+            .into_iter()
+            .find(|row| row.relay == a)
+            .unwrap()
+    };
+    let retained = status.targets.iter().find(|row| row.relay == b).unwrap();
+    assert_eq!(retained.outcome, Outcome::Accepted);
+    let removed = withdrawn(status);
+    assert!(!removed.enabled);
+    assert_ne!(removed.outcome, Outcome::Accepted);
+    assert!(removed.due.is_none());
     app.nostr(NostrEdit::Remove { index: 0 }).await;
     app.nostr(NostrEdit::Add(a.as_str().into())).await;
     app.nostr(NostrEdit::Publish {
@@ -320,12 +331,12 @@ async fn withdrawal_survives_write_failure_late_ack_and_readding_the_destination
         enabled: true,
     })
     .await;
-    assert!(!app.view().publication.unwrap().targets[0].enabled);
+    assert!(!withdrawn(app.view().publication.unwrap()).enabled);
     app.close().await;
     let mut app = Fixture::start(open(&home)).await;
     app.advance().await;
     assert!(app.session.profile.sending.is_empty());
-    assert!(!app.view().publication.unwrap().targets[0].enabled);
+    assert!(!withdrawn(app.view().publication.unwrap()).enabled);
     assert!(
         timeout(Duration::from_millis(25), first.listener.accept())
             .await
