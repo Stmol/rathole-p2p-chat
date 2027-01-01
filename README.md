@@ -16,7 +16,7 @@ The first client is a Rust terminal application. Future compatible clients may b
 - Messages, drafts, delivery states, unread counts, and connection state are in memory and disappear on restart. There is no offline delivery, re-delivery of messages with unknown outcomes, durable history, presence, multi-device sync, or file transfer yet.
 - The normal profile stores separate account and device secrets in the operating-system keychain. Never copy or share either secret. Use `just dev` for local testing.
 
-### Local account (unreleased)
+### Local account
 
 **Upgrading is one-way.** Close older clients first. The first operation
 that opens your identity moves public account data and contacts into
@@ -41,7 +41,7 @@ The TUI no longer accepts or copies Iroh peer IDs. Existing device-only contacts
 keep their permissions. You can rename, reconnect or remove
 them, or link them to an account after reviewing a signed device list.
 
-### Profile and sharing (unreleased)
+### Profile and sharing
 
 An unnamed profile opens **Welcome to Rathole**. Enter a display name and
 press `Enter` for **Save privately**, or `Esc` to skip this session. Your
@@ -66,7 +66,7 @@ Read the full account key and ordered URLs, then press `y` to copy
 the `nprofile` once. The next share starts with no hints selected.
 Sharing never publishes a device list.
 
-### Find and approve a friend (unreleased)
+### Find and approve a friend
 
 In normal mode, press `1` for Contacts, then `f`. Type or paste a public
 identifier or name. Input stays hidden until you press `Enter` for an
@@ -161,7 +161,7 @@ drops the address. Reassignment removes the binding and keeps the
 original account and permissions. To revoke all access, press `Esc`,
 open the Contacts menu with `x` and confirm **Remove contact**.
 
-### Check friends' names (unreleased)
+### Check friends' names
 
 For one friend, press `d` and select **Check name once**. Review the
 pinned `npub` and all enabled search relays, then press `Enter` to check
@@ -193,7 +193,7 @@ In **Profile**, choose **Stop daily name checks** and confirm with `y`
 to clear automatic checks and schedules on this device. Operators may
 retain earlier queries. Saved names and publication approvals stay intact.
 
-### Private invitations (unreleased)
+### Private invitations
 
 Close the TUI before creating or accepting invitations. On the sending
 device run `rathole invite create > invitation.json` and share the file
@@ -221,7 +221,7 @@ still lists as active. The command prints active and withdrawn IDs to stderr
 and identifies grants it will restore. Replaying the same invitation cannot
 undo a local removal.
 
-### Link another device (unreleased)
+### Link another device
 
 Close the TUI and use a clean secondary installation with no contacts,
 signed contact history or issued invitations. Keep exchange files outside
@@ -270,7 +270,7 @@ To share the current roster, run `rathole invite create` on the primary
 instead of repeating an approval or withdrawal. For a pending request,
 repeat `rathole devices request "$owner_npub"` with the same owner.
 
-### Public discovery (unreleased)
+### Public discovery
 
 Use private invitations unless you want anyone to find your device list.
 **Publishing publicly links your npub to all current and withdrawn device
@@ -446,7 +446,12 @@ If the settings file changes externally or a failed edit cannot be rolled back, 
 
 ## Alpha release for testers
 
-Download [Rathole v0.1.0-alpha.2](https://github.com/Stmol/rathole-p2p-chat/releases/tag/v0.1.0-alpha.2) and choose the archive for your platform:
+This guide covers **Rathole v0.1.0-alpha.3**. Before upgrading from alpha.2,
+read the [one-way migration notes](#local-account) and close older clients.
+
+Look for **v0.1.0-alpha.3** on [GitHub Releases](https://github.com/Stmol/rathole-p2p-chat/releases).
+If the matching archives are not listed yet, use the [source build](#quick-start).
+Choose the archive for your platform:
 
 - `universal-apple-darwin` for Intel and Apple Silicon Macs.
 - `x86_64-unknown-linux-gnu` for 64-bit Linux.
@@ -454,10 +459,9 @@ Download [Rathole v0.1.0-alpha.2](https://github.com/Stmol/rathole-p2p-chat/rele
 
 No Rust, Cargo, Just, development certificates, or local build environment are
 required. Extract the archive and run `rathole` from a terminal because the
-application is a terminal user interface. On the first launch, Rathole creates
-and stores a device identity in the operating-system Keychain. The released
-alpha uses peer IDs for contacts. The account workflow described above requires
-the current source build. Never share the device secret.
+application is a terminal user interface. A fresh normal profile stores
+separate account and device secrets in the operating-system keychain.
+Never share either secret. Press `p` to find your public Nostr ID.
 
 The macOS alpha archive is not notarized. If Gatekeeper blocks the first launch,
 try to run the binary once and then allow it in **System Settings → Privacy &

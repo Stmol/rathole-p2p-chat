@@ -2,69 +2,33 @@
 
 ## [Unreleased]
 
+## [0.1.0-alpha.3] - 2027-01-01
+
+Rathole now uses a Nostr account to identify a person across devices. Iroh still carries live chat. You can exchange signed invitations privately or opt into public discovery.
+
+### Breaking changes
+
+- **Upgrading is one-way.** Close older clients first. Opening an identity migrates public account data and contact permissions to `rathole.db` (SQLite schema v5). Original public files remain in `legacy-backup/`. Chat startup adopts `config.toml` v2. Older clients cannot safely use the upgraded profile. See [migration and recovery](docs/development.md#profile-migration-and-recovery).
+- The TUI replaces manual Iroh peer ID entry and copying with Nostr IDs. Existing device-only contacts remain available. Review which devices will gain access before linking a conversation to an account.
+
 ### Added
 
-- Search for a public name in **Add friend**. Choose who receives the text, distinguish matches by key suffix and review a separate lookup of the selected account's profile and devices. Compare the full Nostr ID with your friend before approving access.
-
-- Check a friend's public name once from **Friend details** or approve daily checks on selected relays in **Profile**. Daily checks start off on each device. Review which operators will learn your friends' keys, see stale names and retry times, or stop checks without changing chat access.
-
-- Friend search now looks up signed public names alongside devices. Private aliases take priority, matching names include key suffixes, and details show NIP-05 verification separately. Use **Refresh name and devices** to check an existing friend without changing access.
-
-- In Profile, review a public name and a device list together or separately. Each has its own destinations, retry settings, results and stop action. Rathole checks for existing signed metadata before updating the display name. Local edits stay private.
-
-- Open Relays with `2` and press `n` to manage Nostr search and publication preferences independently of Iroh chat. Review edits before saving. Removing a publication destination or turning off its eligibility withdraws consent for future submissions there.
-- Relay entry hides typed and pasted URLs. The Iroh chat editor shows numbered origins so rows with different paths remain distinguishable without revealing the paths.
-
-- Press `f` to find a friend by npub, nprofile or NIP-05 address. Review destinations and device permissions before adding a friend or linking an existing device-only conversation. Search can continue while you chat.
-- Press `d` to edit a local alias, copy a friend's Nostr ID, refresh a name and devices or recheck an address. Review warns about restored permissions and address checks flag reassignment.
-
-- Press `p` to edit a local display name, copy your Nostr ID or review optional public hints before sharing an `nprofile`. Skip setup with `Esc` to start chatting without publishing.
-- Primary devices can review, publish, refresh and stop a signed device list in Profile. Check confirmations and renewal status per account, with results for each relay and optional retries across restarts. Stopping cannot erase remote copies.
-
-- Opt into public discovery with `rathole discover publish` on a selected Nostr relay. Publication exposes active and withdrawn device IDs. Find friends by npub or a hosted NIP-05 name with `discover lookup`, then confirm their full npub with `discover add` to grant access.
-
-- Link additional devices without sharing the owner's account key. Use `rathole devices` for offline requests, approval, linking, listing and withdrawal. Friends must accept the updated roster for a withdrawal to take effect.
-
-- Exchange signed invitations privately with `rathole invite create`, `inspect` and `accept`. Confirm the account before granting chat access and check its device in contact details. Close the TUI before creating or accepting invitations.
-
-- Each profile now has a persistent local Nostr account. Run `rathole account` to print its public `npub` offline, or press `p` to see it and your device role in **Profile**.
+- Open **Profile** with `p` or run `rathole account` to see your public `npub`. Keep your name private by default, copy your ID or review relay hints before sharing an `nprofile`.
+- Use `rathole invite` to create, inspect and accept signed invitations. Use `rathole devices` to link or revoke devices without sharing the account key. Friends must accept the updated device list for revocation to take effect on their side.
+- Press `f` in Contacts to search by Nostr ID, NIP-05 address or public name. Review the search destinations, compare the full account key independently and approve the device list. The `rathole discover` commands also support one-time operations on a specified relay.
+- Press `d` for **Friend details** to set a private alias, refresh a profile or recheck an address. Optional daily name checks require separate approval on each installation.
+- Primary devices can publish a name and a device list independently. Review destinations, retry settings and receipts for each item. Publishing a device list exposes active and withdrawn device IDs. Stopping future sends cannot erase remote copies.
 
 ### Changed
 
-- **Save privately** is the default at first launch. **Publish profile** now covers first publication, updates and renewal, with guidance on choosing separate recipients for names and devices.
-- **Add friend** identifies the lookup method before sending and explains how to use a trusted ID or address when name search fails. A private alias is optional. Contact confirmations and name check notices use the same labels as chat.
-
-- The TUI now uses public Nostr accounts for adding friends and sharing IDs. Device menus show roles and local numbers. Existing device-only contacts remain available, but manual peer ID entry and copying have been removed.
-
-- **One-way upgrade to SQLite v5.** Clients limited to v4 or earlier cannot reopen the database. The offline upgrade preserves local display names, device list approvals, confirmations and remaining retries. It leaves public profile publication and background refresh off.
-
-- **Profile compatibility.** Chat startup upgrades `config.toml` to v2 with [separate Nostr preferences](docs/development.md#nostr-preferences). SQLite retains discovery evidence and per-relay publication decisions. Earlier readers cannot open the upgraded files. Publication stays off until explicitly approved. CLI discovery still uses only the specified relay and never schedules retries.
-
-- Each verified contact now has one conversation, draft and unread count across approved devices. Each manual send targets one connected device. A missing approval is shown separately from uncertain delivery. Use **Next device** to inspect, reconnect or remove one device, or **Remove contact** to revoke all its devices.
-
-- Each friend keeps a stable local identity across device changes. Current permissions and removals carry over, and independent devices stay separate.
-
-- **One-way profile upgrade.** The first operation that opens your identity verifies and moves public account data, signed device lists and local contact permissions into `rathole.db`. Original public files remain in `legacy-backup/`. Older clients cannot open the migrated account. See [profile recovery](docs/development.md#profile-migration-and-recovery) before upgrading.
-- The Relays tab now saves transport mode and relay choices together in each profile's `config.toml`. Saving Direct only repeats LAN multicast announcements of your public peer ID, local addresses and UDP port on subsequent launches. With `RATHOLE_IROH_PATH_MODE` set, mode changes last only until exit. Relay edits still persist.
-- Preview settings with `rathole relays`. The TUI imports existing `relays.toml` v2 choices once, including empty and disabled lists. Older clients may use stale settings. Enabled rows control this device's home relay choices. A disabled relay may still be contacted to reach a peer.
+- Each verified friend has one conversation, draft and unread count on this installation. Each manual send targets one device. You can reconnect or remove a single device, or revoke access for the entire contact.
+- The Relays tab saves Iroh mode and relay choices per profile and imports existing `relays.toml` v2 settings once. A saved Direct only mode announces network details on the LAN at each launch. A mode override via `RATHOLE_IROH_PATH_MODE` lasts only for the session.
+- Press `2` then `n` to manage Nostr search and publication separately from chat transport. Removing a destination withdraws the affected permissions. Re-adding it requires fresh approval.
 
 ### Fixed
 
-- Failed publication stops pause the affected item and warn when consent remains on disk. A clock behind the published device list no longer prevents chat startup.
-- Unix settings reject foreign ownership and group or other write access. Interrupted profile imports can restart after a crash during SQLite construction. Startup reports recovery steps without exposing private paths.
-- Publication rounds reserve all due destinations in one transaction, reducing repeated verification and preventing partial reservations.
-
-- Chat cards now follow terminal word wrapping and keep the draft cursor visible around wide and combined characters. Context menus wrap without narrowing selection indices.
-- Startup rejects non-Unicode `RATHOLE_TRACE_FILTER` values without displaying their contents.
-
-- A lookup of your own account now updates **Profile** if a newer or unsafe signed profile withdraws your name publication. Disabling publication on every previously approved relay prevents replay from the local cache alone.
-- Contact checks, reconnect requests and removal warnings identify the intended friend even after switching chats. Compact lists keep distinguishing labels readable alongside unread counts.
-
-- Relays now shows `n Nostr` in both compact and full hints. The `f` and `d` shortcuts apply only in Contacts. Nostr discovery offers `r Remove` only for user relays.
-- Applying a change returns to the updated Iroh or Nostr editor. The selected relay stays in focus if it still exists.
-- Owner startup now rejects corrupt signed device lists and lists for another account or primary device. An expired invitation can still be renewed.
-- Account, invitation and device commands report output errors without panicking. If a change was saved, the error identifies the completed operation.
-- Nostr relay URLs accept `@` in paths and queries such as `wss://relay.example/@alice?name=a@b`. Embedded credentials remain forbidden.
+- Chat cards follow terminal word wrapping and keep the draft cursor visible around wide and combined characters.
+- Startup rejects invalid Unicode in `RATHOLE_TRACE_FILTER` without displaying its contents. Unix settings reject foreign ownership and unsafe write permissions.
 
 ## [0.1.0-alpha.2] - 2026-12-31
 
