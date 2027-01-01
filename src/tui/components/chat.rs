@@ -12,6 +12,9 @@ use ratatui::{
     widgets::{Block, Padding, Paragraph, Wrap},
 };
 
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+
 use crate::tui::{
     action::ChatMode,
     components::props::ChatProps,
@@ -135,7 +138,7 @@ fn render_transcript(
             MessageSender::Local => "You",
             MessageSender::Contact => contact_name,
         };
-        let height = message_height(message, author, width);
+        let height = message_height(message, author, width, theme);
         let gap = if used_height == 0 {
             0
         } else {
@@ -168,7 +171,7 @@ fn render_transcript(
             MessageSender::Local => "You",
             MessageSender::Contact => contact_name,
         };
-        let height = message_height(message, author, width).min(remaining);
+        let height = message_height(message, author, width, theme).min(remaining);
         if height == 0 {
             break;
         }
@@ -214,7 +217,11 @@ fn render_composer(
     let insert = props.focused && props.mode == ChatMode::Insert;
     let rail = if insert { theme.blue } else { theme.muted };
     let draft = props.draft;
-    let content_width = content_width(surface_area.width);
+    let content_width = usize::from(
+        surface_area
+            .width
+            .saturating_sub(config.content_padding_x.saturating_mul(2)),
+    );
     let body = composer_body(props, draft, content_width, insert, config, theme);
     let block = Block::new()
         .style(Style::new().bg(theme.message))
@@ -229,7 +236,6 @@ fn render_composer(
     frame.render_widget(
         Paragraph::new(body)
             .style(Style::new().bg(theme.message))
-            .wrap(Wrap { trim: false })
             .block(block),
         surface_area,
     );
@@ -248,7 +254,7 @@ fn composer_body(
         let body = if draft.is_empty() {
             "Type a message…".to_owned()
         } else {
-            crop_draft_left(draft, width)
+            draft_suffix(draft, width).to_owned()
         };
         let style = if draft.is_empty() {
             Style::new().fg(theme.muted)
@@ -258,25 +264,35 @@ fn composer_body(
         return Line::from(Span::styled(body, style));
     }
 
-    let characters: Vec<char> = draft.chars().collect();
-    let cursor = props.cursor.min(characters.len());
-    let start = cursor.saturating_sub(width.saturating_sub(1));
-    let end = start.saturating_add(width).min(characters.len());
-    let before: String = characters[start..cursor].iter().collect();
-    let cursor_cell = characters
-        .get(cursor)
-        .map(char::to_string)
-        .unwrap_or_else(|| config.cursor_glyph.to_owned());
-    let after_start = cursor.saturating_add(1).min(end);
-    let after: String = characters[after_start..end].iter().collect();
+    // Editing uses scalar offsets. Highlight the entire cluster containing that offset.
+    let mut offset = props.cursor;
+    let (start, cluster) = draft
+        .grapheme_indices(true)
+        .find(|(_, glyph)| {
+            let count = glyph.chars().count();
+            if offset < count {
+                return true;
+            }
+            offset -= count;
+            false
+        })
+        .unwrap_or((draft.len(), ""));
+    let cursor_cell = if cluster.width() == 0 || cluster.width() > width {
+        config.cursor_glyph
+    } else {
+        cluster
+    };
+    let available = width.saturating_sub(cursor_cell.width());
+    let before = draft_suffix(&draft[..start], available);
+    let after = draft[start + cluster.len()..].to_owned();
     let cursor_style = if props.cursor_visible {
         Style::new().fg(theme.message).bg(theme.blue)
     } else {
         Style::new().fg(theme.text)
     };
     Line::from(vec![
-        Span::styled(before, Style::new().fg(theme.text)),
-        Span::styled(cursor_cell, cursor_style),
+        Span::styled(before.to_owned(), Style::new().fg(theme.text)),
+        Span::styled(cursor_cell.to_owned(), cursor_style),
         Span::styled(after, Style::new().fg(theme.text)),
     ])
 }
@@ -389,45 +405,21 @@ fn card_surface_rect(card_area: Rect) -> Option<Rect> {
     ))
 }
 
-fn content_width(surface_width: u16) -> usize {
-    surface_width
-        .saturating_sub(CARD_PAD_X.saturating_mul(2))
-        .max(1) as usize
+fn draft_suffix(draft: &str, mut cells: usize) -> &str {
+    for (index, glyph) in draft.grapheme_indices(true).rev() {
+        let Some(left) = cells.checked_sub(glyph.width()) else {
+            return &draft[index + glyph.len()..];
+        };
+        cells = left;
+    }
+    draft
 }
 
-fn crop_draft_left(draft: &str, width: usize) -> String {
-    if width == 0 {
-        return String::new();
-    }
-    let chars: Vec<char> = draft.chars().collect();
-    if chars.len() <= width {
-        return draft.to_owned();
-    }
-    chars[chars.len() - width..].iter().collect()
-}
-
-/// Estimates a wrapped card height for bottom-anchored transcript selection.
-fn message_height(message: &MessageView, author: &str, width: u16) -> u16 {
-    let width = content_width(width);
-    let header = match delivery_label(message) {
-        Some(label) => format!("{author} · {} · {label}", message.timestamp),
-        None => format!("{author} · {}", message.timestamp),
-    };
-    let lines = wrapped_line_count(&header, width) + wrapped_line_count(&message.body, width);
-    (lines.max(1) as u16).saturating_add(CARD_PAD_Y.saturating_mul(2))
-}
-
-/// Counts wrapped display rows without splitting Unicode scalar values.
-fn wrapped_line_count(text: &str, width: usize) -> usize {
-    if width == 0 {
-        return 0;
-    }
-    text.lines()
-        .map(|line| {
-            let chars = line.chars().count();
-            if chars == 0 { 1 } else { chars.div_ceil(width) }
-        })
-        .sum()
+/// Ratatui counts vertical padding but expects the inner wrapping width.
+fn message_height(message: &MessageView, author: &str, width: u16, theme: &UiTheme) -> u16 {
+    let inner = width.saturating_sub(CARD_PAD_X.saturating_mul(2)).max(1);
+    let rows = message_card(message, author, theme.text, theme).line_count(inner);
+    u16::try_from(rows).unwrap_or(u16::MAX)
 }
 
 #[cfg(test)]
@@ -626,6 +618,37 @@ mod tests {
             })
             .expect("blank spacer row between last message and composer");
         assert!(spacer_row < draft_row);
+    }
+
+    #[test]
+    fn wrapped_wide_message_keeps_its_delivery_line() {
+        let mut item = message(MessageSender::Local, Some(DeliveryState::Delivered));
+        item.body = "界".repeat(50);
+        assert!(render_messages(&[item]).contains("You · 01:01 UTC"));
+    }
+
+    #[test]
+    fn draft_window_preserves_clusters_and_the_cursor_at_the_right_edge() {
+        assert_eq!(draft_suffix("abc界e\u{301}", 3), "界e\u{301}");
+        let contact = contact(5);
+        let draft = "界".repeat(70);
+        let buffer = render_chat_props_buffer(
+            ChatProps {
+                focused: true,
+                mode: ChatMode::Insert,
+                cursor_visible: true,
+                contact: Some(&contact),
+                messages: &[],
+                draft: &draft,
+                cursor: draft.chars().count(),
+                scroll_offset: 0,
+            },
+            70,
+            24,
+        );
+        assert!(buffer.content().iter().any(|cell| cell.symbol()
+            == UiConfig::default().chat.cursor_glyph
+            && cell.style().bg == Some(UiTheme::default().blue)));
     }
 
     #[test]

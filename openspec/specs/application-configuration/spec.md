@@ -257,3 +257,11 @@ After Apply the TUI SHALL restore the originating Iroh menu or Nostr discovery l
 - **WHEN** Apply reports a refusal, rollback, warning or edit block
 - **THEN** the outcome and any recovery guidance remain visible without presenting an unconfirmed edit as applied
 - **AND** returning to the editor cannot bypass an edit block or reuse an obsolete review
+
+### Requirement: Trace filter environment encoding
+
+The application SHALL use the default trace filter only when RATHOLE_TRACE_FILTER is absent and reject non-Unicode values at startup.
+
+#### Scenario: Invalid encoding
+- **WHEN** the supplied filter cannot be represented as Unicode
+- **THEN** startup returns InvalidInput naming the variable without printing its value

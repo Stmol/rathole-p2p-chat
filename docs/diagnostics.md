@@ -125,7 +125,7 @@ The captured targets and levels default to:
 iroh::_events=debug,iroh=info,iroh_relay=warn,noq=warn
 ```
 
-`RATHOLE_TRACE_FILTER` replaces that value using the same `target=level` syntax, for example `RATHOLE_TRACE_FILTER=iroh=debug,noq=debug`. An unparsable value stops startup with an error naming it; it is never silently replaced by the default.
+`RATHOLE_TRACE_FILTER` replaces that value using the same `target=level` syntax, for example `RATHOLE_TRACE_FILTER=iroh=debug,noq=debug`. Only an absent variable selects the default. Invalid syntax stops startup with an error naming the value. Invalid Unicode stops startup with an error naming only the variable.
 
 What to look for when a session is `Connected` but messages do not arrive:
 

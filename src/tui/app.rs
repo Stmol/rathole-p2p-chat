@@ -819,9 +819,10 @@ impl TuiApp {
             Action::CloseOverlay => self.overlay.overlay = None,
             Action::Navigate(delta) => match self.overlay.overlay.as_mut() {
                 Some(Overlay::Context(menu)) if !menu.actions.is_empty() => {
-                    menu.selected = (menu.selected as i16 + delta)
-                        .rem_euclid(menu.actions.len() as i16)
-                        as usize
+                    let len = menu.actions.len();
+                    let steps = usize::from(delta.unsigned_abs()) % len;
+                    let forward = if delta < 0 { len - steps } else { steps };
+                    menu.selected = (menu.selected + forward) % len;
                 }
                 Some(Overlay::Confirm {
                     confirm_selected, ..
@@ -1326,6 +1327,13 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["Add friend (f)", "Profile (p)"]
         );
+        for (delta, expected) in [(-1, 1), (1, 0), (i16::MIN, 0)] {
+            app.update(Action::Navigate(delta));
+            let Some(Overlay::Context(menu)) = app.overlay_props().overlay else {
+                panic!("navigation closed the menu");
+            };
+            assert_eq!(menu.selected, expected);
+        }
     }
 
     #[test]

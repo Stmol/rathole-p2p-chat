@@ -50,6 +50,9 @@
 
 ### Fixed
 
+- Chat cards now follow terminal word wrapping and keep the draft cursor visible around wide and combined characters. Context menus wrap without narrowing selection indices.
+- Startup rejects non-Unicode `RATHOLE_TRACE_FILTER` values without displaying their contents.
+
 - A lookup of your own account now updates **Profile** if a newer or unsafe signed profile withdraws your name publication. Disabling publication on every previously approved relay prevents replay from the local cache alone.
 - Contact checks, reconnect requests and removal warnings identify the intended friend even after switching chats. Compact lists keep distinguishing labels readable alongside unread counts.
 

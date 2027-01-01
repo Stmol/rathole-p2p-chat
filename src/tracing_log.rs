@@ -52,6 +52,7 @@ const TRACE_FILE_EXTENSION: &str = "trace.log";
 /// log path. Must be called at most once per process and before any Iroh
 /// endpoint is bound.
 pub(crate) fn init(app_log_path: &Path) -> io::Result<PathBuf> {
+    let filter = configured_filter(env::var(TRACE_FILTER_ENV))?;
     let path = trace_path_for(app_log_path);
     if let Some(parent) = path
         .parent()
@@ -63,7 +64,6 @@ pub(crate) fn init(app_log_path: &Path) -> io::Result<PathBuf> {
         .create_new(true)
         .write(true)
         .open(&path)?;
-    let filter = trace_filter(env::var(TRACE_FILTER_ENV).ok().as_deref())?;
     tracing::subscriber::set_global_default(subscriber(file, filter))
         .map_err(|error| io::Error::other(error.to_string()))?;
     Ok(path)
@@ -82,6 +82,17 @@ fn trace_path_for(app_log_path: &Path) -> PathBuf {
 /// A configured value that does not parse is an error naming the value, not a
 /// silent fallback to the built-in filter: admitting it would report one filter
 /// and capture another.
+fn configured_filter(value: Result<String, env::VarError>) -> io::Result<Targets> {
+    match value {
+        Ok(filter) => trace_filter(Some(&filter)),
+        Err(env::VarError::NotPresent) => trace_filter(None),
+        Err(env::VarError::NotUnicode(_)) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{TRACE_FILTER_ENV} must be valid Unicode"),
+        )),
+    }
+}
+
 fn trace_filter(configured: Option<&str>) -> io::Result<Targets> {
     match configured {
         Some(value) => value.parse::<Targets>().map_err(|error| {
@@ -210,6 +221,18 @@ mod tests {
         assert_eq!(
             trace_path_for(Path::new("rathole-abc.jsonl")),
             PathBuf::from("rathole-abc.trace.log")
+        );
+    }
+
+    #[test]
+    fn invalid_encoding_is_distinct_from_an_absent_filter() {
+        configured_filter(Err(env::VarError::NotPresent)).unwrap();
+        let error =
+            configured_filter(Err(env::VarError::NotUnicode("private".into()))).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            error.to_string(),
+            format!("{TRACE_FILTER_ENV} must be valid Unicode")
         );
     }
 
