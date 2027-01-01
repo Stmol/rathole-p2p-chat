@@ -2,6 +2,8 @@
 
 Peer-to-peer text chat in your terminal. Exchange signed invitations privately or find friends through Nostr. Both people need to be online. Chat history disappears when you quit.
 
+![Demo chat with contacts, delivery status and device details](docs/screenshots/chat.png)
+
 ## Quick start
 
 Download **v0.1.0-alpha.3** from [GitHub Releases](https://github.com/Stmol/rathole-p2p-chat/releases), extract the archive and put the executable on your `PATH`.
@@ -25,6 +27,19 @@ Both people follow these steps. **Publishing a device list publicly links your N
 5. Press `Esc`, then `1` and `f` for **Add friend**. Paste their ID, press `Enter`, review the destinations and start the lookup.
 6. Verify the full `npub` with your friend over a separate trusted channel. Review every device with `PgDn`, then press `y` to approve.
 7. Once you've both approved each other, select your friend, press `i`, type a message and press `Enter` to send.
+
+<details>
+<summary>Show Nostr discovery and profile screens</summary>
+
+**Nostr discovery** · `2` then `n`
+
+![Search and publication permissions for each Nostr relay](docs/screenshots/discovery.png)
+
+**Profile** · `p`
+
+![Profile menu with Copy Nostr ID and Publish profile](docs/screenshots/profile.png)
+
+</details>
 
 ## How it works
 
