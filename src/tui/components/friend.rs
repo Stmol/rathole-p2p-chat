@@ -2,7 +2,8 @@
 //! input never enters the terminal buffer, even for one frame.
 use super::{
     form::{Document, Viewport, date},
-    state::friend::{Control, FriendState, Page},
+    profile::PUBLISH_PROFILE,
+    state::friend::{Control, FriendState, Page, ResultContext},
 };
 use crate::{
     domain::{
@@ -10,10 +11,15 @@ use crate::{
         contact::{ApprovalAction, Permission},
         friend::LookupMode,
         nostr::MAX_RELAYS,
+        profile::PublicIdFormat,
     },
     tui::{config::OverlayConfig, model::ContactView, theme::UiTheme},
 };
 use ratatui::{Frame, layout::Rect, style::Style};
+
+const DIRECT_LOOKUP: &str =
+    "Ask for a trusted Nostr ID or NIP-05 address. Press Esc, then f to enter it in Add friend.";
+const DEVICES_REQUIRED: &str = "A public profile alone cannot enable chat.";
 
 pub(crate) struct FriendProps<'a> {
     pub state: &'a FriendState,
@@ -39,7 +45,9 @@ pub(crate) fn render_friend(
         Page::Destinations(dest, _) => match dest.mode {
             LookupMode::ProfileOnly => " Check name once ",
             LookupMode::Candidate => " Check selected account ",
-            LookupMode::Direct => " Search destinations ",
+            LookupMode::Direct(PublicIdFormat::Npub) => " Direct lookup · npub ",
+            LookupMode::Direct(PublicIdFormat::Nprofile) => " Direct lookup · nprofile ",
+            LookupMode::Address => " Verify NIP-05 address ",
         },
         Page::Searching(_) | Page::SearchingNames => " Searching ",
         Page::Review { preview, .. } => match preview.action {
@@ -67,9 +75,9 @@ pub(crate) fn render_friend(
     };
     let mut allowed = true;
     let restoring = contact.is_none() && state.page.restores_inactive_contact();
-    let missing = state.page.target().is_some() && contact.is_none() && !restoring;
+    let missing = state.target().is_some() && contact.is_none() && !restoring;
     let hint = match &state.page {
-        _ if missing => {
+        _ if missing && !matches!(state.page, Page::Result(..)) => {
             doc.push("Contact changed. Start again.", warning);
             allowed = false;
             "Esc Close"
@@ -146,8 +154,13 @@ pub(crate) fn render_friend(
             doc.push("Press a number to allow one search, including DNS.", muted);
             for (index, relay) in choices.iter().enumerate() {
                 let mark = if selected.contains(relay) { "x" } else { " " };
+                let source = if relay.is_hint() {
+                    "Optional index"
+                } else {
+                    "Configured"
+                };
                 doc.push(
-                    &format!("{} [{mark}] {}", index + 1, relay.as_str()),
+                    &format!("{} [{mark}] {} · {source}", index + 1, relay.as_str()),
                     normal,
                 );
             }
@@ -171,6 +184,7 @@ pub(crate) fn render_friend(
             for source in sources {
                 doc.push(source, normal);
             }
+            doc.push(DIRECT_LOOKUP, muted);
             "Tab Move  Enter Preview  PgUp/Dn  Esc"
         }
         Page::Destinations(dest, selected) => {
@@ -199,6 +213,8 @@ pub(crate) fn render_friend(
             }
             if candidate {
                 doc.push("Profile and devices on search relays", normal.bold());
+            } else if !dest.configured.is_empty() {
+                doc.push("Configured search relays", normal.bold());
             }
             for relay in &dest.configured {
                 doc.push(relay.as_str(), normal);
@@ -226,7 +242,11 @@ pub(crate) fn render_friend(
             }
             let count = dest.configured.len() + selected.len();
             if candidate && dest.configured.is_empty() {
-                doc.push("Enable Search in Relays for the device lookup.", warning);
+                doc.push(DEVICES_REQUIRED, warning);
+                doc.push(
+                    "Enable Search in Relays → Nostr for a relay with the Rathole device list.",
+                    warning,
+                );
                 allowed = false;
                 "PgUp/Dn Read   Esc Cancel"
             } else if count == 0 {
@@ -317,7 +337,17 @@ pub(crate) fn render_friend(
                 warning,
             );
             let decision = match preview.action {
-                ApprovalAction::Add => "y Add friend   Esc Cancel",
+                ApprovalAction::Add => {
+                    doc.push("Optional private alias later.", normal);
+                    doc.push(
+                        &format!(
+                            "Select the new friend in Contacts, then d → {}",
+                            Control::Edit.label()
+                        ),
+                        normal,
+                    );
+                    "y Add friend   Esc Cancel"
+                }
                 ApprovalAction::Link(_) => "y Link contact   Esc Cancel",
                 ApprovalAction::Update(_) if restoring => "y Restore contact   Esc Cancel",
                 ApprovalAction::Update(_) => "y Update devices   Esc Cancel",
@@ -334,8 +364,21 @@ pub(crate) fn render_friend(
             }
         }
         Page::Committing => "Waiting for confirmation",
-        Page::Result(message, sources) => {
+        Page::Result(context, message, sources) => {
             doc.push(message, warning);
+            if let Some(row) = contact {
+                doc.push(&format!("Contact · {:?}", row.compact_label()), normal);
+            } else if let Some(id) = state.target() {
+                doc.push(&format!("Contact #{} no longer active", id.get()), muted);
+            }
+            match context {
+                ResultContext::General | ResultContext::Contact(_) => {}
+                ResultContext::NameSearch => doc.push(DIRECT_LOOKUP, normal),
+                ResultContext::DeviceListUnavailable => {
+                    doc.push(DEVICES_REQUIRED, normal);
+                    doc.push(&format!("Owner · Profile → {PUBLISH_PROFILE} → Device list. Enable Search on the same relay in Relays → Nostr, then try again."), normal);
+                }
+            }
             for source in sources {
                 doc.push(source, normal);
             }

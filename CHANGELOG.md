@@ -31,6 +31,9 @@
 
 ### Changed
 
+- **Save privately** is the default at first launch. **Publish profile** now covers first publication, updates and renewal, with guidance on choosing separate recipients for names and devices.
+- **Add friend** identifies the lookup method before sending and explains how to use a trusted ID or address when name search fails. A private alias is optional. Contact confirmations and name check notices use the same labels as chat.
+
 - The TUI now uses public Nostr accounts for adding friends and sharing IDs. Device menus show roles and local numbers. Existing device-only contacts remain available, but manual peer ID entry and copying have been removed.
 
 - **One-way upgrade to SQLite v5.** Clients limited to v4 or earlier cannot reopen the database. The offline upgrade preserves local display names, device list approvals, confirmations and remaining retries. It leaves public profile publication and background refresh off.
@@ -46,6 +49,9 @@
 - Preview settings with `rathole relays`. The TUI imports existing `relays.toml` v2 choices once, including empty and disabled lists. Older clients may use stale settings. Enabled rows control this device's home relay choices. A disabled relay may still be contacted to reach a peer.
 
 ### Fixed
+
+- A lookup of your own account now updates **Profile** if a newer or unsafe signed profile withdraws your name publication. Disabling publication on every previously approved relay prevents replay from the local cache alone.
+- Contact checks, reconnect requests and removal warnings identify the intended friend even after switching chats. Compact lists keep distinguishing labels readable alongside unread counts.
 
 - Relays now shows `n Nostr` in both compact and full hints. The `f` and `d` shortcuts apply only in Contacts. Nostr discovery offers `r Remove` only for user relays.
 - Applying a change returns to the updated Iroh or Nostr editor. The selected relay stays in focus if it still exists.

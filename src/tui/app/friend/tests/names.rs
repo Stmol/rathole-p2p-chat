@@ -65,6 +65,9 @@ fn name_search_is_one_shot_and_cancellable_until_key_dispatch() {
     let wide = frame(&mut app, 120, 26);
     assert!(wide.contains("Боб") && wide.contains("text and your IP"));
     assert!(wide.contains("1 [ ] wss://source") && wide.contains("2 [ ] wss://index"));
+    assert!(wide.contains("Search by public name"));
+    assert!(wide.contains("source.example.org/ · Configured"));
+    assert!(wide.contains("index.example.org/ · Optional index"));
     assert!(!format!("{app:?}").contains("Боб"));
     keys(
         &mut app,
@@ -86,6 +89,9 @@ fn name_search_is_one_shot_and_cancellable_until_key_dispatch() {
             );
         }
         assert!(text.contains("Partial coverage") && text.contains("Index unavailable"));
+        if width == 120 {
+            assert!(text.contains("trusted Nostr ID"));
+        }
     }
     keys(&mut app, &[Tab, Esc]);
     assert_eq!(intent(&mut app), FriendIntent::Cancel(next));
@@ -94,6 +100,58 @@ fn name_search_is_one_shot_and_cancellable_until_key_dispatch() {
         FriendUpdate::Destinations(next, destinations(None)),
     );
     assert!(!app.overlay_open() && app.data.contacts.is_empty());
+}
+
+#[test]
+fn name_outcomes_leave_direct_lookup_to_a_fresh_preview_and_consent() {
+    let mut app = TuiApp::demo();
+    for outcome in [
+        "No indexes available",
+        "name search unsupported",
+        "unavailable",
+        "No matching public names",
+    ] {
+        if outcome == "No indexes available" {
+            let id = prepare(&mut app, "Amy");
+            apply(&mut app, FriendUpdate::NoIndexes(id));
+        } else {
+            let id = indexes(&mut app);
+            keys(&mut app, &[Char('2'), PageDown, Enter]);
+            assert_eq!(
+                intent(&mut app),
+                FriendIntent::SearchNames(id, vec![index().relay().clone()])
+            );
+            let result = if outcome == "No matching public names" {
+                FriendUpdate::Finished(id, outcome.into(), vec![])
+            } else {
+                FriendUpdate::Failed(
+                    id,
+                    "No confirmed matches".into(),
+                    vec!["Partial coverage".into(), outcome.into()],
+                )
+            };
+            apply(&mut app, result);
+        }
+        for (width, height) in [(120, 26), (40, 12)] {
+            let text = frame(&mut app, width, height).replace('│', "");
+            assert!(
+                text.contains(outcome) && text.contains("trusted Nostr ID or NIP-05 address"),
+                "{text}"
+            );
+            assert!(text.contains("Esc, then f") && !text.contains("Enter Search"));
+        }
+        keys(&mut app, &[Enter, Char('v'), Char('y'), Esc]);
+        assert!(app.take_effect().is_none() && app.data.contacts.is_empty());
+    }
+    let id = prepare(&mut app, &account_id().npub());
+    apply(&mut app, FriendUpdate::Destinations(id, destinations(None)));
+    let view = frame(&mut app, 120, 26);
+    assert!(view.contains("wss://source.example.org/") && !view.contains(index().relay().as_str()));
+    assert!(app.take_effect().is_none());
+    keys(&mut app, &[PageDown, Enter]);
+    assert_eq!(intent(&mut app), FriendIntent::Search(id, vec![]));
+    keys(&mut app, &[Esc]);
+    assert_eq!(intent(&mut app), FriendIntent::Cancel(id));
 }
 
 #[test]
@@ -122,7 +180,7 @@ fn candidate_rejects_a_different_key_or_trusted_route_and_requires_device_source
         let (id, mut dest) = select(&mut app);
         match change {
             "account" => dest.account = Some(other_account()),
-            "route" => dest.mode = LookupMode::Direct,
+            "route" => dest.mode = LookupMode::Direct(PublicIdFormat::Npub),
             _ => {
                 app.data.profile.sources.clear();
                 dest.configured.clear();
@@ -140,8 +198,31 @@ fn candidate_rejects_a_different_key_or_trusted_route_and_requires_device_source
 }
 
 #[test]
+fn cancelling_after_key_comparison_preserves_the_original_chat_and_draft() {
+    let mut app = TuiApp::demo();
+    let original = contact(3);
+    app.apply_command(UiCommand::ContactsReplaced(vec![original.clone()]));
+    keys(&mut app, &[Tab, Char('i'), Char('A'), Esc]);
+    let (id, dest) = select(&mut app);
+    apply(&mut app, FriendUpdate::Destinations(id, dest));
+    keys(&mut app, &[PageDown, PageDown, Enter]);
+    assert_eq!(intent(&mut app), FriendIntent::Search(id, vec![]));
+    apply(
+        &mut app,
+        FriendUpdate::Review(id, preview(ApprovalAction::Add, None), vec![]),
+    );
+    keys(&mut app, &[PageDown, PageDown, Char('v'), Esc]);
+    assert_eq!(intent(&mut app), FriendIntent::Cancel(id));
+    assert_eq!(app.focus, crate::tui::action::Panel::Chat);
+    assert_eq!(app.chat_props().draft, "A");
+    assert_eq!(app.data.contacts, [original]);
+}
+
+#[test]
 fn only_the_current_fully_reviewed_account_can_be_compared_and_approved() {
     let mut app = TuiApp::demo();
+    let original = contact(3);
+    app.apply_command(UiCommand::ContactsReplaced(vec![original.clone()]));
     let (id, dest) = select(&mut app);
     apply(&mut app, FriendUpdate::Destinations(id, dest));
     let wide = frame(&mut app, 120, 26);
@@ -160,9 +241,23 @@ fn only_the_current_fully_reviewed_account_can_be_compared_and_approved() {
     let wide = frame(&mut app, 120, 26);
     assert!(wide.contains("Name changed") && wide.contains("Robert") && !wide.contains("Боб"));
     assert!(wide.contains(&account_id().npub()) && wide.contains("v I compared"));
+    assert!(
+        wide.contains("Optional private alias later.")
+            && wide.contains("Select the new friend in Contacts, then d → Edit alias"),
+        "{wide}"
+    );
+    let top = frame(&mut app, 40, 12).replace(['│', ' '], "");
+    assert!(top.contains(&account_id().npub()));
     keys(&mut app, &[Char('v'), PageDown, PageDown, Char('y')]);
     assert!(app.take_effect().is_none());
-    keys(&mut app, &[Char('v'), Char('y')]);
+    let bottom = frame(&mut app, 40, 12).replace('│', "");
+    assert!(bottom.contains("d → Edit alias") && bottom.contains("v I compared"));
+    keys(&mut app, &[Char('v')]);
+    let resized = frame(&mut app, 45, 13);
+    assert!(resized.contains("PgDn Read more") && !resized.contains("y Add friend"));
+    app.update(Action::ConfirmReview);
+    assert!(app.take_effect().is_none());
+    keys(&mut app, &[PageDown, PageDown, Char('y')]);
     assert_eq!(
         intent(&mut app),
         FriendIntent::Confirm(
@@ -171,6 +266,48 @@ fn only_the_current_fully_reviewed_account_can_be_compared_and_approved() {
             KeyConfirmation::Compared(account_id())
         )
     );
+    let row = |alias| {
+        approved(alias, None).with_profile(Some(Alias::new("Robert".into()).unwrap()), None)
+    };
+    let added = row(None);
+    let target = added.id();
+    app.apply_command(UiCommand::ContactsReplaced(vec![original.clone(), added]));
+    apply(
+        &mut app,
+        FriendUpdate::Finished(id, "Friend added".into(), vec![]),
+    );
+    assert_eq!(app.data.contacts[1].label(), "Robert");
+    assert_eq!(app.active_id(), Some(original.id()));
+    keys(&mut app, &[Esc, Down, Char('d'), Enter, Char('R'), Enter]);
+    let FriendIntent::Rename(rename, contact, Some(alias)) = intent(&mut app) else {
+        panic!("expected local edit")
+    };
+    assert_eq!(contact, target);
+    assert_eq!(alias.as_str(), "R");
+    app.apply_command(UiCommand::ContactsReplaced(vec![
+        original.clone(),
+        row(Some("R")),
+    ]));
+    apply(
+        &mut app,
+        FriendUpdate::Finished(rename, "Local alias updated".into(), vec![]),
+    );
+    assert_eq!(app.data.contacts[1].label(), "R");
+    keys(&mut app, &[Esc, Char('d'), Enter, Backspace, Enter]);
+    let FriendIntent::Rename(clear, contact, None) = intent(&mut app) else {
+        panic!("expected local alias removal")
+    };
+    assert_eq!(contact, target);
+    app.apply_command(UiCommand::ContactsReplaced(vec![
+        original.clone(),
+        row(None),
+    ]));
+    apply(
+        &mut app,
+        FriendUpdate::Finished(clear, "Local alias updated".into(), vec![]),
+    );
+    assert_eq!(app.data.contacts[0], original);
+    assert_eq!(app.data.contacts[1].label(), "Robert");
 }
 
 #[test]
@@ -192,19 +329,23 @@ fn expired_comparison_and_missing_roster_never_offer_access() {
     );
     keys(&mut app, &[Char('y'), Esc]);
     assert!(app.take_effect().is_none());
-    let (next, dest) = select(&mut app);
-    apply(&mut app, FriendUpdate::Destinations(next, dest));
-    keys(&mut app, &[PageDown, PageDown, Enter]);
-    assert_eq!(intent(&mut app), FriendIntent::Search(next, vec![]));
-    apply(
-        &mut app,
-        FriendUpdate::Review(id, preview(ApprovalAction::Add, None), vec![]),
-    );
-    apply(
-        &mut app,
-        FriendUpdate::Finished(next, "No usable device list".into(), vec![]),
-    );
-    assert!(frame(&mut app, 40, 12).contains("No usable device list"));
-    keys(&mut app, &[Char('v'), Char('y'), Esc]);
-    assert!(app.take_effect().is_none() && app.data.contacts.is_empty());
+    for reason in ["No confirmed device record", "Rathole device list expired"] {
+        let (next, dest) = select(&mut app);
+        apply(&mut app, FriendUpdate::Destinations(next, dest));
+        keys(&mut app, &[PageDown, PageDown, Enter]);
+        assert_eq!(intent(&mut app), FriendIntent::Search(next, vec![]));
+        apply(
+            &mut app,
+            FriendUpdate::Review(id, preview(ApprovalAction::Add, None), vec![]),
+        );
+        apply(
+            &mut app,
+            FriendUpdate::DeviceListUnavailable(next, reason.into(), vec![]),
+        );
+        let view = frame(&mut app, 40, 12).replace('│', "");
+        assert!(view.contains(reason) && view.contains("public profile alone"));
+        assert!(view.contains("Publish profile → Device list") && view.contains("Enable Search"));
+        keys(&mut app, &[Char('v'), Char('y'), Esc]);
+        assert!(app.take_effect().is_none() && app.data.contacts.is_empty());
+    }
 }

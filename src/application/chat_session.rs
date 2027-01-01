@@ -40,6 +40,12 @@ use crate::{
     tui::{DeliveryState, UiCommand, UiEffect},
 };
 
+/// Retain the grant owner until both the write and any cleanup are reported.
+enum Removal {
+    Contact(ContactId),
+    Device(Grant),
+}
+
 /// Background owner of the application's chat transport and UI bridge.
 ///
 /// Dropping this value does not synchronously tear down the transport; callers
@@ -380,15 +386,18 @@ impl<R: ContactRepository> SessionRuntime<R> {
             UiEffect::Friend(intent) => self.handle_friend(intent).await?,
             UiEffect::RemoveContact(id) => {
                 match self.contacts.check_removal(&self.client, id).await {
-                    Ok(()) => self.edit_contacts(ContactEdit::RemoveContact(id)).await?,
-                    Err(reason) => self.emit(UiCommand::ShowStatus(reason.into())),
+                    Ok(()) => self.remove(Removal::Contact(id)).await?,
+                    Err(reason) => self.emit(UiCommand::ContactStatus(id, reason.into())),
                 }
             }
             UiEffect::RemoveDevice(grant) => {
                 if self.contacts.verified_device(grant) {
-                    self.edit_contacts(ContactEdit::Remove(grant.id)).await?;
+                    self.remove(Removal::Device(grant)).await?;
                 } else {
-                    self.emit(UiCommand::ShowStatus("Device permission changed".into()));
+                    self.emit(UiCommand::ContactStatus(
+                        grant.contact,
+                        "Device permission changed".into(),
+                    ));
                 }
             }
             UiEffect::RetryContact(grant) => self.retry_contact(grant).await,
@@ -587,11 +596,17 @@ impl<R: ContactRepository> SessionRuntime<R> {
     /// report the outcome separately from acceptance of the request.
     async fn retry_contact(&self, grant: Grant) {
         let Some(peer_id) = self.contacts.peer(grant) else {
-            self.emit(UiCommand::ShowStatus("Device permission changed".into()));
+            self.emit(UiCommand::ContactStatus(
+                grant.contact,
+                "Device permission changed".into(),
+            ));
             return;
         };
         match self.client.request_dial(peer_id, grant).await {
-            Ok(()) => self.emit(UiCommand::ShowStatus("Reconnect requested".to_owned())),
+            Ok(()) => self.emit(UiCommand::ContactStatus(
+                grant.contact,
+                "Reconnect requested".to_owned(),
+            )),
             Err(error) => {
                 logging::log_warn(
                     "session",
@@ -603,16 +618,15 @@ impl<R: ContactRepository> SessionRuntime<R> {
                     DeliveryError::PeerNotConnected => "Contact session is not ready",
                     _ => "Could not start a reconnect",
                 };
-                self.emit(UiCommand::ShowStatus(message.to_owned()));
+                self.emit(UiCommand::ContactStatus(grant.contact, message.to_owned()));
             }
         }
     }
 
-    async fn edit_contacts(&mut self, edit: ContactEdit) -> Result<()> {
-        let target = match &edit {
-            ContactEdit::Remove(_) => "device",
-            ContactEdit::RemoveContact(_) => "contact",
-            _ => unreachable!("only removals use the contact removal path"),
+    async fn remove(&mut self, removal: Removal) -> Result<()> {
+        let (contact, edit, target) = match removal {
+            Removal::Device(grant) => (grant.contact, ContactEdit::Remove(grant.id), "device"),
+            Removal::Contact(id) => (id, ContactEdit::RemoveContact(id), "contact"),
         };
         match replace_contacts(
             &self.transport,
@@ -632,10 +646,10 @@ impl<R: ContactRepository> SessionRuntime<R> {
                     )
                 });
                 if !warnings.is_empty() {
-                    self.emit(UiCommand::ShowStatus(format!(
-                        "Contacts updated. {}",
-                        warnings.join(" ")
-                    )));
+                    self.emit(UiCommand::ContactStatus(
+                        contact,
+                        format!("Contacts updated. {}", warnings.join(" ")),
+                    ));
                 }
             }
             Err(PersistError::Unchanged(error)) => {
@@ -644,10 +658,10 @@ impl<R: ContactRepository> SessionRuntime<R> {
                     "contact_edit_failed",
                     LogFields::default().error(&error),
                 );
-                self.emit(UiCommand::ShowStatus(format!(
-                    "Could not remove {target}: {}",
-                    contact_write_error(&error)
-                )));
+                self.emit(UiCommand::ContactStatus(
+                    contact,
+                    format!("Could not remove {target}: {}", contact_write_error(&error)),
+                ));
             }
             Err(PersistError::Stop(error)) => return Err(error),
         }
@@ -800,7 +814,7 @@ fn log_ui_command(command: &UiCommand) {
             "ui_command_settings_error",
             LogFields::default().detail("message_bytes", message.len().to_string()),
         ),
-        UiCommand::ShowStatus(message) => (
+        UiCommand::ShowStatus(message) | UiCommand::ContactStatus(_, message) => (
             "ui_command_show_status",
             LogFields::default().detail("message_bytes", message.len().to_string()),
         ),
@@ -1827,7 +1841,7 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            matches!(pair.commands.try_recv(),Ok(UiCommand::ShowStatus(message)) if message.contains("while connecting"))
+            matches!(pair.commands.try_recv(),Ok(UiCommand::ContactStatus(id, message)) if id == grant().contact && message.contains("while connecting"))
         );
         assert_eq!(pair.alice.repository.contacts.lock().unwrap().len(), 1);
         assert_eq!(pair.alice.contacts.owner(&peer), Some(grant()));
@@ -1840,13 +1854,10 @@ mod tests {
         let peer = pair.alice.contacts.peer(grant()).unwrap().clone();
         *pair.alice.repository.fail_replace.lock().unwrap() = true;
         let before = pair.alice.contacts.clone();
-        pair.alice
-            .edit_contacts(ContactEdit::Remove(grant().id))
-            .await
-            .unwrap();
+        pair.alice.remove(Removal::Device(grant())).await.unwrap();
         assert!(
-            matches!(pair.commands.try_recv(),Ok(UiCommand::ShowStatus(message))
-            if message == "Could not remove device: storage write failed")
+            matches!(pair.commands.try_recv(),Ok(UiCommand::ContactStatus(id, message))
+            if id == grant().contact && message == "Could not remove device: storage write failed")
         );
         assert_eq!(pair.alice.contacts, before);
         pair.alice
@@ -1855,8 +1866,8 @@ mod tests {
             .unwrap();
         assert_eq!(pair.alice.contacts, before);
         assert!(
-            matches!(pair.commands.try_recv(),Ok(UiCommand::ShowStatus(message))
-                if message.contains("Could not remove contact: storage write failed") && !message.contains("simulated")
+            matches!(pair.commands.try_recv(),Ok(UiCommand::ContactStatus(id, message))
+                if id == grant().contact && message.contains("Could not remove contact: storage write failed") && !message.contains("simulated")
                     && !message.chars().any(char::is_control))
         );
         assert_eq!(
@@ -1874,7 +1885,7 @@ mod tests {
             UiCommand::ContactsReplaced(vec![])
         );
         assert!(
-            matches!(pair.commands.try_recv(),Ok(UiCommand::ShowStatus(message)) if message.contains("Verified saved change after write error") && !message.contains("simulated"))
+            matches!(pair.commands.try_recv(),Ok(UiCommand::ContactStatus(id, message)) if id == grant().contact && message.contains("Verified saved change after write error") && !message.contains("simulated"))
         );
         assert!(pair.alice.repository.contacts.lock().unwrap().is_empty());
         assert_eq!(pair.alice.contacts.len(), 0);
@@ -2054,7 +2065,7 @@ mod tests {
         ] {
             effects.send(effect).await.unwrap();
             assert!(
-                matches!(recv_non_connection_command(&commands).await,UiCommand::ShowStatus(message) if message.contains("permission changed"))
+                matches!(recv_non_connection_command(&commands).await,UiCommand::ContactStatus(id, message) if id == retired.contact && message.contains("permission changed"))
             );
         }
         effects
@@ -2115,7 +2126,7 @@ mod tests {
             UiCommand::ContactsReplaced(vec![])
         );
         assert!(
-            matches!(pair.commands.try_recv(), Ok(UiCommand::ShowStatus(message)) if message.contains("cleanup failed"))
+            matches!(pair.commands.try_recv(), Ok(UiCommand::ContactStatus(id, message)) if id == grant().contact && message.contains("cleanup failed"))
         );
         pair.alice
             .rebuild_transport(IrohPathMode::Auto)

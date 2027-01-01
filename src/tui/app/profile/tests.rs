@@ -8,7 +8,7 @@ use crate::{
             DevicePreview, Kind, MetadataPreview, ProfileUpdate::*, PublicationChoice,
             PublicationPreview, PublicationTargets,
         },
-        nostr::{Relay, RelayHint},
+        nostr::{MAX_RELAYS, Relay, RelayHint},
         profile::PublicProfile,
     },
     tui::{
@@ -31,6 +31,19 @@ fn intent(app: &mut TuiApp) -> ProfileIntent {
         panic!("expected profile effect")
     };
     intent
+}
+
+fn narrow_pages(app: &mut TuiApp) -> String {
+    let mut text = frame(app, 40, 12);
+    let mut page = app.profile_props().unwrap().state.viewport.unwrap();
+    while page.offset < page.max {
+        keys(app, &[PageDown]);
+        text.push_str(&frame(app, 40, 12));
+        let next = app.profile_props().unwrap().state.viewport.unwrap();
+        assert!(next.offset > page.offset, "PageDown stalled on {text}");
+        page = next;
+    }
+    text.replace('│', "")
 }
 
 fn preview(choice: PublicationChoice) -> PublicationPreview {
@@ -56,10 +69,26 @@ fn preview(choice: PublicationChoice) -> PublicationPreview {
 #[test]
 fn setup_skip_or_save_offline_and_do_not_echo_secret_paste() {
     let mut app = TuiApp::demo();
+    app.data.profile.targets = vec![Relay::saved("wss://public.example.org").unwrap()];
     app.offer_setup(false);
-    assert!(frame(&mut app, 40, 12).contains("Publication · Off"));
+    for (width, height) in [(120, 26), (40, 12)] {
+        let text = frame(&mut app, width, height);
+        for expected in [
+            "only on this device",
+            "Publication · Off",
+            "› Save privately",
+            "Esc Skip",
+            "Publish profile saves locally first",
+            "separate approval",
+        ] {
+            assert!(text.contains(expected), "{expected} missing from {text}");
+        }
+    }
     keys(&mut app, &[Esc]);
     assert!(!app.overlay_open());
+    keys(&mut app, &[Char('p')]);
+    assert!(frame(&mut app, 40, 12).contains("› Edit name"));
+    keys(&mut app, &[Esc]);
     assert_eq!(app.take_effect(), None);
     app.offer_setup(true);
     for text in [
@@ -99,6 +128,43 @@ fn setup_skip_or_save_offline_and_do_not_echo_secret_paste() {
     assert!(app.take_effect().is_none());
     app.offer_setup(false);
     assert!(!app.overlay_open());
+}
+
+#[test]
+fn linked_setup_and_profile_keep_the_owner_key_available_offline() {
+    let mut app = TuiApp::demo();
+    app.data.profile.role = ProfileRole::Linked;
+    app.data.profile.targets = vec![Relay::saved("wss://public.example.org").unwrap()];
+    app.offer_setup(true);
+    keys(&mut app, &[Tab]);
+    let welcome = frame(&mut app, 40, 12);
+    assert!(welcome.contains("› Save privately") && welcome.contains("Esc Skip"));
+    assert!(welcome.contains("Only the primary") && welcome.contains("unknown here"));
+    assert!(!welcome.contains("Publish profile") && !welcome.contains("Publication · Off"));
+    keys(&mut app, &[Char('A'), Enter]);
+    let ProfileIntent::Save(id, name) = intent(&mut app) else {
+        panic!("expected only a local save")
+    };
+    let mut view = app.data.profile.clone();
+    view.name = Some(name);
+    apply(&mut app, Snapshot(view));
+    apply(&mut app, Saved(id));
+    assert!(!app.overlay_open() && app.take_effect().is_none());
+    keys(&mut app, &[Char('p')]);
+    for (width, height) in [(120, 26), (40, 12)] {
+        let text = frame(&mut app, width, height);
+        assert!(text.contains("Linked device · Local · A") && text.contains("unknown here"));
+        assert!(text.replace(['│', ' '], "").contains(&account_id().npub()));
+        assert!(!text.contains("Publish profile") && !text.contains("Publication · Off"));
+        assert!(!text.contains("Stop publication"));
+    }
+    keys(&mut app, &[Tab, Enter]);
+    let ProfileIntent::Copy(id) = intent(&mut app) else {
+        panic!("expected a bare account ID copy")
+    };
+    apply(&mut app, Copied(id));
+    assert!(frame(&mut app, 40, 12).contains("Nostr ID copied"));
+    assert!(app.take_effect().is_none());
 }
 
 #[test]
@@ -226,10 +292,21 @@ fn optional_share_is_single_use_and_reopens_without_hints() {
 #[test]
 fn setup_opt_in_requires_separate_review_and_reflow_restarts_disclosure() {
     let mut app = TuiApp::demo();
-    let targets = vec![Relay::saved("wss://relay.example.org").unwrap()];
-    app.data.profile.targets = targets.clone();
+    app.data.profile.targets = (1..=MAX_RELAYS)
+        .map(|index| Relay::saved(&format!("wss://relay{index}.example.org")).unwrap())
+        .collect();
     app.offer_setup(false);
-    keys(&mut app, &[Char('A'), Tab, Enter]);
+    keys(&mut app, &[Char('A'), Tab]);
+    assert!(frame(&mut app, 40, 12).contains("› Publish profile"));
+    keys(&mut app, &[Enter]);
+    let ProfileIntent::Save(failed, _) = intent(&mut app) else {
+        panic!("expected local save before publication choices")
+    };
+    apply(&mut app, Failed(failed, "Save failed"));
+    let text = frame(&mut app, 40, 12);
+    assert!(text.contains("Save failed") && text.contains("Welcome to Rathole"));
+    assert!(!text.contains("[ ] Public name") && app.take_effect().is_none());
+    keys(&mut app, &[Enter]);
     let ProfileIntent::Save(id, _) = intent(&mut app) else {
         panic!()
     };
@@ -237,10 +314,21 @@ fn setup_opt_in_requires_separate_review_and_reflow_restarts_disclosure() {
     assert_eq!(app.take_effect(), None);
     let text = frame(&mut app, 40, 12);
     assert!(
-        text.contains("[ ] Public name") && text.contains("[ ] Device list"),
+        text.contains("Publish profile")
+            && text.contains("[ ] Public name")
+            && text.contains("[ ] Device list"),
         "{text}"
     );
-    keys(&mut app, &[Tab, Enter, Tab, Enter, Tab, Tab, Enter]);
+    keys(&mut app, &[Tab, Enter]);
+    for target in app.data.profile.targets.clone() {
+        keys(&mut app, &[Tab]);
+        let text = frame(&mut app, 40, 12).replace('│', "");
+        assert!(
+            text.contains(&format!("› [ ] Device list · {}", target.as_str())),
+            "{text}"
+        );
+    }
+    keys(&mut app, &[Enter, Tab, Tab, Enter]);
     let ProfileIntent::ReviewPublication(id, choice, sources) = intent(&mut app) else {
         panic!()
     };
@@ -249,7 +337,7 @@ fn setup_opt_in_requires_separate_review_and_reflow_restarts_disclosure() {
     assert_eq!(
         choice.devices,
         Some(PublicationTargets {
-            relays: targets,
+            relays: vec![app.data.profile.targets.last().unwrap().clone()],
             retry: Retry::Once
         })
     );
@@ -291,10 +379,25 @@ fn owner_checks_only_name_sources_and_approves_both_events_in_one_review() {
     app.data.profile.targets = vec![write.clone(), devices.clone()];
     app.data.profile.name = Some(Alias::new("Bob".into()).unwrap());
 
-    keys(&mut app, &[Char('p'), BackTab, Enter, BackTab, Enter]);
+    keys(&mut app, &[Char('p'), BackTab, Enter]);
+    let initial = frame(&mut app, 40, 12);
+    assert!(initial.contains("[ ] Public name") && initial.contains("[ ] Device list"));
+    assert!(initial.contains("Only final approval") && initial.contains("Relays → Nostr"));
+    assert!(app.take_effect().is_none());
+    keys(&mut app, &[BackTab, Enter]);
     assert!(frame(&mut app, 40, 12).contains("Select a public name or device list"));
     keys(&mut app, &[Tab, Enter, Tab, Enter, Tab, Char('!')]);
     assert!(frame(&mut app, 40, 12).contains("Public draft · Bob!"));
+    let choices = frame(&mut app, 120, 26);
+    for kind in ["Public name", "Device list"] {
+        for option in [write.as_str(), devices.as_str(), "Retry transient failures"] {
+            assert!(
+                choices.contains(&format!("[ ] {kind} · {option}")),
+                "{choices}"
+            );
+        }
+    }
+    assert!(choices.contains("cancels old device retries"));
     keys(
         &mut app,
         &[
@@ -304,6 +407,7 @@ fn owner_checks_only_name_sources_and_approves_both_events_in_one_review() {
     let text = frame(&mut app, 80, 24);
     assert!(text.contains(read.as_str()) && text.contains(write.as_str()));
     assert!(!text.contains(devices.as_str()) && text.contains("y Check profile"));
+    assert!(text.contains("your IP and public key") && text.contains("publishes nothing"));
     assert_eq!(intent(&mut app), ProfileIntent::HoldReview);
     keys(&mut app, &[Enter]);
     assert_eq!(app.take_effect(), None);
@@ -392,12 +496,10 @@ fn public_draft_rejects_key_material_and_discarded_checks_cannot_resume() {
     assert!(app.data.profile.name.is_none());
 }
 
-#[test]
-fn partial_preview_cannot_approve_a_subset_or_a_stale_request() {
-    let mut app = TuiApp::demo();
+fn prepare_both(app: &mut TuiApp) -> (PublishId, PublicationChoice) {
     app.data.profile.targets = vec![Relay::saved("wss://a.example.org").unwrap()];
     keys(
-        &mut app,
+        app,
         &[
             Char('p'),
             BackTab,
@@ -417,12 +519,19 @@ fn partial_preview_cannot_approve_a_subset_or_a_stale_request() {
             Enter,
         ],
     );
-    assert_eq!(intent(&mut app), ProfileIntent::HoldReview);
-    keys(&mut app, &[PageDown, Char('y')]);
-    let ProfileIntent::ReviewPublication(id, choice, _) = intent(&mut app) else {
+    assert_eq!(intent(app), ProfileIntent::HoldReview);
+    keys(app, &[PageDown, Char('y')]);
+    let ProfileIntent::ReviewPublication(id, choice, _) = intent(app) else {
         panic!()
     };
     assert!(choice.name.is_some() && choice.devices.is_some());
+    (id, choice)
+}
+
+#[test]
+fn partial_preview_cannot_approve_a_subset_or_a_stale_request() {
+    let mut app = TuiApp::demo();
+    let (id, choice) = prepare_both(&mut app);
     let mut incomplete = preview(choice);
     incomplete.metadata = None;
     apply(&mut app, PublicationReady(id, incomplete));
@@ -433,9 +542,42 @@ fn partial_preview_cannot_approve_a_subset_or_a_stale_request() {
 }
 
 #[test]
+fn failed_preparation_requires_a_fresh_choice_even_for_a_subset() {
+    let mut app = TuiApp::demo();
+    let (id, choice) = prepare_both(&mut app);
+    apply(&mut app, Failed(id.0, "Incomplete profile check."));
+    apply(&mut app, PublicationReady(id, preview(choice)));
+    for (width, height) in [(120, 26), (40, 12)] {
+        let text = frame(&mut app, width, height);
+        assert!(text.contains("Incomplete profile check.") && text.contains("No new approval"));
+        assert!(text.contains("Choose items again") && text.contains("Publish profile"));
+    }
+    keys(&mut app, &[Char('y'), BackTab, Enter]);
+    let text = frame(&mut app, 40, 12);
+    assert!(text.contains("[ ] Public name") && text.contains("[ ] Device list"));
+    assert!(app.take_effect().is_none());
+}
+
+#[test]
 fn no_targets_and_resize_prompt_cannot_prepare_or_confirm() {
     let mut app = TuiApp::demo();
     keys(&mut app, &[Char('p'), BackTab, Enter, Enter]);
+    for text in [frame(&mut app, 120, 26), narrow_pages(&mut app)] {
+        for expected in [
+            "No eligible publication relays",
+            "Relays → Nostr",
+            "enable Publish",
+            "accepts and indexes public profiles",
+            "friends can query by key",
+            "Share your Nostr ID",
+            "cannot guarantee indexing",
+            "replication or chat reachability",
+        ] {
+            assert!(text.contains(expected), "{expected} missing from {text}");
+        }
+        assert!(!text.contains("Enter") && !text.contains("Tab Move"));
+    }
+    keys(&mut app, &[PageUp, Char('y'), Enter]);
     assert!(frame(&mut app, 40, 12).contains("No eligible publication relays"));
     assert!(app.take_effect().is_none());
     let mut terminal = Terminal::new(TestBackend::new(39, 12)).unwrap();
@@ -459,7 +601,6 @@ fn name_status_and_stop_are_independent_of_the_device_list_on_the_same_relay() {
     use crate::domain::account_profile::{
         Coverage, MetadataStatus, Outcome, RelayStatus, Renewal, Status,
     };
-    let mut app = TuiApp::demo();
     let relay = Relay::saved("wss://both.example.org").unwrap();
     let accepted = RelayStatus {
         relay: relay.clone(),
@@ -468,52 +609,89 @@ fn name_status_and_stop_are_independent_of_the_device_list_on_the_same_relay() {
         outcome: Outcome::Accepted,
         due: None,
     };
-    app.data.profile.name = Some(Alias::new("Private".into()).unwrap());
-    app.data.profile.metadata = Some(MetadataStatus {
-        display_name: Some("Approved".into()),
-        event_id: "name-event".into(),
-        coverage: Coverage::Complete,
-        targets: vec![accepted.clone()],
-    });
-    app.data.profile.publication = Some(Status {
-        event_id: "device-event".into(),
-        renewal: Renewal::Due,
-        coverage: Coverage::Unconfirmed,
-        expires_at: 2_000_000_000,
-        targets: vec![RelayStatus {
-            outcome: Outcome::Failed,
-            ..accepted
-        }],
-    });
-    keys(&mut app, &[Char('p')]);
-    let text = frame(&mut app, 90, 30);
-    for expected in [
-        "Private",
-        "Approved",
-        "Public name · Complete",
-        "Device list · Unconfirmed",
-        "Accepted",
-        "Failed",
-        "Renewal due",
-    ] {
-        assert!(text.contains(expected), "{expected} missing from {text}");
-    }
-    assert_eq!(text.matches(relay.as_str()).count(), 2);
-    assert_eq!(text.matches("Expires").count(), 1);
-    keys(&mut app, &[BackTab, BackTab, Enter]);
-    assert!(frame(&mut app, 40, 12).contains("Public name · Stop"));
-    assert_eq!(intent(&mut app), ProfileIntent::HoldReview);
-    keys(&mut app, &[Char('y')]);
-    let ProfileIntent::Stop(id, Kind::Metadata) = intent(&mut app) else {
-        panic!()
+    let failed = RelayStatus {
+        outcome: Outcome::Failed,
+        due: Some(nostr::types::Timestamp::from_secs(1_999_999_000)),
+        ..accepted.clone()
     };
-    let mut updated = app.data.profile.clone();
-    updated.metadata = None;
-    apply(&mut app, Snapshot(updated));
-    apply(&mut app, Stopped(id));
-    let text = frame(&mut app, 90, 30);
-    assert!(text.contains("Public name · Off") && text.contains("Stop publication · Device list"));
-    assert!(!text.contains("Stop publication · Public name"));
+    for stop in [Kind::Metadata, Kind::Roster] {
+        let mut app = TuiApp::demo();
+        let (confirmed, pending, stop_keys) = match stop {
+            Kind::Metadata => ("Public name", "Device list", &[BackTab, BackTab, Enter][..]),
+            Kind::Roster => ("Device list", "Public name", &[BackTab, Enter][..]),
+        };
+        let result = |kind| {
+            if kind == stop {
+                (Coverage::Complete, vec![accepted.clone()])
+            } else {
+                (Coverage::Unconfirmed, vec![failed.clone()])
+            }
+        };
+        app.data.profile.name = Some(Alias::new("Private".into()).unwrap());
+        app.data.profile.targets = vec![relay.clone()];
+        let (coverage, targets) = result(Kind::Metadata);
+        app.data.profile.metadata = Some(MetadataStatus {
+            display_name: Some("Approved".into()),
+            event_id: "name-event".into(),
+            coverage,
+            targets,
+        });
+        let (coverage, targets) = result(Kind::Roster);
+        app.data.profile.publication = Some(Status {
+            event_id: "device-event".into(),
+            renewal: Renewal::Due,
+            coverage,
+            expires_at: 2_000_000_000,
+            targets,
+        });
+        keys(&mut app, &[Char('p')]);
+        let wide = frame(&mut app, 120, 26);
+        assert_eq!(wide.matches(relay.as_str()).count(), 2);
+        assert_eq!(wide.matches("Expires").count(), 1);
+        for text in [wide, narrow_pages(&mut app)] {
+            for expected in [
+                "Private",
+                "Approved",
+                &format!("{confirmed} · Complete"),
+                &format!("{pending} · Unconfirmed"),
+                "Accepted",
+                "Failed",
+                "Renewal due",
+                "Renew via Publish profile",
+                "Stop publication · Public name",
+                "Stop publication · Device list",
+                "Next retry 2033-05-18 03:16:40 UTC",
+            ] {
+                assert!(text.contains(expected), "{expected} missing from {text}");
+            }
+        }
+        keys(&mut app, &[BackTab, BackTab, BackTab, Enter]);
+        let reopened = frame(&mut app, 40, 12);
+        assert!(reopened.contains("[ ] Public name") && reopened.contains("[ ] Device list"));
+        keys(&mut app, &[Esc, Char('p')]);
+        assert!(app.take_effect().is_none());
+        keys(&mut app, stop_keys);
+        assert!(frame(&mut app, 40, 12).contains(&format!("{confirmed} · Stop")));
+        assert_eq!(intent(&mut app), ProfileIntent::HoldReview);
+        keys(&mut app, &[Char('y')]);
+        let ProfileIntent::Stop(id, kind) = intent(&mut app) else {
+            panic!("expected an independent stop")
+        };
+        assert_eq!(kind, stop);
+        let mut updated = app.data.profile.clone();
+        match kind {
+            Kind::Metadata => updated.metadata = None,
+            Kind::Roster => updated.publication = None,
+        }
+        apply(&mut app, Snapshot(updated));
+        apply(&mut app, Stopped(id));
+        let text = frame(&mut app, 120, 26);
+        assert!(text.contains(&format!("{confirmed} · Off")));
+        assert!(
+            text.contains(&format!("Stop publication · {pending}")) && text.contains("Next retry")
+        );
+        assert!(!text.contains(&format!("Stop publication · {confirmed}")));
+    }
 }
 
 #[test]
@@ -545,13 +723,13 @@ fn paused_publication_replaces_retry_schedule_and_keeps_stop_after_reopening() {
     keys(&mut app, &[Esc, Char('p')]);
     let text = frame(&mut app, 90, 28);
     assert!(text.contains("Paused until restart.") && text.contains("Interrupted"));
-    assert!(!text.contains("Next retry") && !text.contains("Refresh publication"));
+    assert!(!text.contains("Next retry") && !text.contains("Publish profile"));
     app.apply_command(UiCommand::SettingsBlocked("External change".into()));
     assert!(frame(&mut app, 90, 28).contains("External change"));
     keys(&mut app, &[Esc, Esc, Char('p')]);
     let text = frame(&mut app, 90, 28);
     assert!(text.contains("Settings blocked. Publication paused until restart."));
-    assert!(!text.contains("Next retry") && !text.contains("Refresh publication"));
+    assert!(!text.contains("Next retry") && !text.contains("Publish profile"));
     assert!(text.contains("Stop publication"));
     keys(&mut app, &[BackTab, Enter]);
     assert_eq!(intent(&mut app), ProfileIntent::HoldReview);

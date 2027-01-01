@@ -178,7 +178,7 @@ impl<R: ContactRepository> SessionRuntime<R> {
                 };
                 let options = preview.options();
                 if options.is_empty() {
-                    self.refuse(id, "No indexes available. Enable Search in Relays > Nostr.");
+                    self.notify_friend(FriendUpdate::NoIndexes(id));
                     return Ok(());
                 }
                 self.friend.active = Some((id, Phase::Indexes(preview)));
@@ -270,28 +270,7 @@ impl<R: ContactRepository> SessionRuntime<R> {
             );
             return;
         };
-        let configured = search.destinations().to_vec();
-        let hints = search
-            .hints()
-            .iter()
-            .filter(|hint| {
-                !configured
-                    .iter()
-                    .any(|relay| relay.url() == hint.relay().url())
-            })
-            .cloned()
-            .collect();
-        let view = Destinations {
-            mode: if search.candidate().is_some() {
-                LookupMode::Candidate
-            } else {
-                LookupMode::Direct
-            },
-            account: search.candidate().or_else(|| search.pinned_account()),
-            name: search.name().map(str::to_owned),
-            configured,
-            hints,
-        };
+        let view = search.preview();
         self.friend.active = Some((id, Phase::Preview(Box::new(search))));
         self.notify_friend(FriendUpdate::Destinations(id, view));
     }

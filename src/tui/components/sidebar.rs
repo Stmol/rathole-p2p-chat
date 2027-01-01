@@ -98,49 +98,71 @@ fn render_contacts(
         return;
     }
 
-    let columns = usize::from(area.width)
-        .saturating_sub(usize::from(has_scrollbar(area, props.contacts.len())));
-    let items: Vec<ListItem> = props
-        .contacts
-        .iter()
-        .map(|contact| {
-            let (glyph, color) = connection_marker(
-                contact.connection_state(),
-                props.connecting_frame,
-                config,
-                theme,
-            );
-            let marker = Span::styled(format!("{glyph} "), Style::new().fg(color));
-            let unread = if contact.unread_count == 0 {
-                String::new()
-            } else {
-                format!(" ({})", contact.unread_count)
-            };
-            let hint = contact
-                .account_id
-                .filter(|_| !contact.shows_key_suffix())
-                .map(|account| {
-                    let npub = account.npub();
-                    let prefix: String = npub
-                        .strip_prefix("npub1")
-                        .expect("canonical account npub")
-                        .chars()
-                        .take(config.account_prefix_length)
-                        .collect();
-                    format!(" @{prefix}")
-                })
-                .unwrap_or_default();
-            let available = columns.saturating_sub(marker.width() + unread.len() + hint.len());
-            let mut label = contact.fitted_label(available);
-            label.push_str(&unread);
-            ListItem::new(Line::from(vec![
-                marker,
-                Span::styled(label, Style::new().fg(theme.text)),
-                Span::styled(hint, Style::new().fg(theme.muted)),
-            ]))
-        })
-        .collect();
+    let rows = |scrollbar: bool| {
+        let columns = usize::from(area.width).saturating_sub(usize::from(scrollbar));
+        props
+            .contacts
+            .iter()
+            .map(|contact| {
+                let (glyph, color) = connection_marker(
+                    contact.connection_state(),
+                    props.connecting_frame,
+                    config,
+                    theme,
+                );
+                let marker = Span::styled(format!("{glyph} "), Style::new().fg(color));
+                // The compact label has already been checked for collisions.
+                // Compress the badge spacing first, then move larger badges to
+                // their own line instead of shortening that label a second time.
+                let label = contact.compact_label();
+                let remaining = columns.saturating_sub(marker.width() + Span::raw(&label).width());
+                let mut unread = if contact.unread_count == 0 {
+                    String::new()
+                } else {
+                    format!(" ({})", contact.unread_count)
+                };
+                if unread.len() > remaining {
+                    unread = format!(" {}", contact.unread_count);
+                }
+                let mut line = Line::from(vec![
+                    marker,
+                    Span::styled(label, Style::new().fg(theme.text)),
+                ]);
+                if unread.len() > remaining {
+                    return ListItem::new(vec![
+                        line,
+                        Line::styled(unread, Style::new().fg(theme.amber)),
+                    ]);
+                }
+                let available = remaining - unread.len();
+                line.push_span(Span::styled(unread, Style::new().fg(theme.amber)));
+                let hint = contact
+                    .account_id
+                    .filter(|_| {
+                        !contact.shows_key_suffix() && 2 + config.account_prefix_length <= available
+                    })
+                    .map(|account| {
+                        let npub = account.npub();
+                        let prefix: String = npub
+                            .strip_prefix("npub1")
+                            .expect("canonical account npub")
+                            .chars()
+                            .take(config.account_prefix_length)
+                            .collect();
+                        format!(" @{prefix}")
+                    })
+                    .unwrap_or_default();
+                line.push_span(Span::styled(hint, Style::new().fg(theme.muted)));
+                ListItem::new(line)
+            })
+            .collect::<Vec<_>>()
+    };
 
+    let scrollbar = has_scrollbar(area, props.contacts.len());
+    let mut items = rows(scrollbar);
+    if !scrollbar && has_scrollbar(area, items.iter().map(ListItem::height).sum()) {
+        items = rows(true);
+    }
     render_selectable_list(frame, area, items, props.selected, theme)
 }
 
@@ -241,6 +263,7 @@ fn render_selectable_list(
     theme: &UiTheme,
 ) {
     let item_count = items.len();
+    let total_rows = items.iter().map(ListItem::height).sum();
     let list = List::new(items)
         .style(Style::new().fg(theme.text).bg(theme.panel))
         .highlight_style(
@@ -252,7 +275,7 @@ fn render_selectable_list(
     let mut state = ListState::default().with_selected(Some(selected));
     frame.render_stateful_widget(list, area, &mut state);
 
-    if has_scrollbar(area, item_count) {
+    if has_scrollbar(area, total_rows) {
         let mut scrollbar_state = ScrollbarState::new(item_count)
             .position(selected)
             .viewport_content_length(area.height as usize);
@@ -289,7 +312,7 @@ pub(crate) fn compact_relay_host(url: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use ratatui::{Terminal, backend::TestBackend, style::Color};
+    use ratatui::{Terminal, backend::TestBackend, buffer::CellWidth, style::Color};
 
     use super::*;
     use crate::{
@@ -451,7 +474,7 @@ mod tests {
     }
 
     #[test]
-    fn unread_device_rows_reserve_the_account_hint_and_scrollbar() {
+    fn unread_rows_keep_the_compact_label_ahead_of_the_optional_hint() {
         let config = UiConfig::default();
         let mut contacts: Vec<_> = (1..=12).map(contact).collect();
         use crate::domain::contact::Alias;
@@ -464,7 +487,102 @@ mod tests {
             false,
         );
         contacts[0].unread_count = 1;
-        for (count, peer_width) in [(1, 14), (12, 13)] {
+        for (width, count, show_hint) in [(30, 1, false), (30, 12, false), (32, 12, true)] {
+            let text = render_sidebar_props(
+                SidebarProps {
+                    focused: true,
+                    tab: SidebarTab::Contacts,
+                    contacts: &contacts[..count],
+                    transport_mode: TransportMode::Saved(crate::network::chat::IrohPathMode::Auto),
+                    relays: &[],
+                    selected: 0,
+                    connecting_frame: 0,
+                },
+                &config.sidebar,
+                &config.theme,
+                width,
+                12,
+            );
+            let peer = contacts[0].compact_label();
+            assert!(text.contains(&format!("{peer} (1)")), "{text}");
+            assert_eq!(text.contains("@uy8jwk"), show_hint, "{text}");
+        }
+    }
+
+    #[test]
+    fn different_names_that_shorten_identically_keep_both_suffixes_and_unread_counts() {
+        use crate::domain::contact::Alias;
+        use crate::tui::{
+            ContactView,
+            tests::{other_account, verified_contact},
+        };
+
+        let config = UiConfig::compact();
+        let first = verified_contact(1)
+            .with_profile(Some(Alias::new("共通のA-1-1234567".into()).unwrap()), None);
+        let row = verified_contact(2);
+        let second = ContactView::new(
+            row.id(),
+            Some(Alias::new("共通のA-2-1234567".into()).unwrap()),
+            Some(other_account()),
+            row.devices,
+            false,
+        );
+        assert_ne!(first.label(), second.label());
+        assert_eq!(first.compact_label(), second.compact_label());
+        let mut contacts = [first, second];
+        ContactView::distinguish(&mut contacts);
+        contacts[1].unread_count = 3;
+        let text = render_sidebar_props(
+            SidebarProps {
+                focused: true,
+                tab: SidebarTab::Contacts,
+                contacts: &contacts,
+                transport_mode: TransportMode::Saved(crate::network::chat::IrohPathMode::Auto),
+                relays: &[],
+                selected: 0,
+                connecting_frame: 0,
+            },
+            &config.sidebar,
+            &config.theme,
+            config.layout.sidebar_width,
+            12,
+        );
+        assert_ne!(contacts[0].compact_label(), contacts[1].compact_label());
+        assert!(text.contains(&contacts[0].compact_label()), "{text}");
+        assert!(
+            text.contains(&format!("{} (3)", contacts[1].compact_label())),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn unread_badges_never_reintroduce_a_collision_in_the_compact_sidebar() {
+        use crate::domain::contact::Alias;
+        use crate::tui::{
+            ContactView,
+            tests::{account_id, other_account, verified_contact},
+        };
+        let config = UiConfig::compact();
+        let mut contacts = vec![];
+        for (index, account, label) in [
+            (1, account_id(), "ABCDEFGx1234567"),
+            (2, other_account(), "ABCDEFGy1234567"),
+        ] {
+            let row = verified_contact(index);
+            contacts.push(ContactView::new(
+                row.id(),
+                Some(Alias::new(label.into()).unwrap()),
+                Some(account),
+                row.devices,
+                false,
+            ));
+        }
+        contacts.extend((3..=12).map(contact));
+        ContactView::distinguish(&mut contacts);
+        for (count, unread) in [(2, 100), (12, 100), (12, 98765)] {
+            contacts[0].unread_count = unread;
+            contacts[1].unread_count = unread;
             let text = render_sidebar_props(
                 SidebarProps {
                     focused: true,
@@ -480,8 +598,11 @@ mod tests {
                 config.layout.sidebar_width,
                 12,
             );
-            let peer = contacts[0].fitted_label(peer_width);
-            assert!(text.contains(&format!("{peer} (1) @uy8jwk")), "{text}");
+            assert!(
+                text.contains("ABCDEFGx1234567") && text.contains("ABCDEFGy1234567"),
+                "{text}"
+            );
+            assert_eq!(text.matches(&unread.to_string()).count(), 2, "{text}");
         }
     }
 
@@ -621,8 +742,11 @@ mod tests {
     fn buffer_to_string(buffer: &ratatui::buffer::Buffer) -> String {
         let mut out = String::new();
         for y in 0..buffer.area.height {
-            for x in 0..buffer.area.width {
-                out.push_str(buffer[(x, y)].symbol());
+            let mut x = 0;
+            while x < buffer.area.width {
+                let cell = &buffer[(x, y)];
+                out.push_str(cell.symbol());
+                x += cell.cell_width().max(1);
             }
             out.push('\n');
         }

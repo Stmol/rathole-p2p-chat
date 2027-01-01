@@ -69,6 +69,13 @@ Confirmation checks the current request, search policy, account, signed roster, 
 
 Each active local contact has one sidebar row, draft, unread count and transcript keyed by ContactId. The application groups the verified active grants and their individual connection diagnostics under that identity. Equal labels do not merge contacts. Inspecting a device changes neither routing nor authority. A confirmed contact removal revokes every grant together, including reconnecting account devices. For an independent device the application rechecks the live connection state and refuses removal while connecting.
 
+Contact notices and destructive confirmations identify their target by
+`ContactId` or the exact grant. The TUI resolves the current display label
+from the committed row independently of selection. A local alias takes
+precedence over the signed name and current address. Compact labels can
+include key suffixes to distinguish namesakes. The full npub remains
+available in Friend details for independent comparison.
+
 Removing an approved device disables just that endpoint, even during a connection attempt. The highest revision remains recorded. Replaying a removed revision fails. Explicit approval of a newer roster authorises all current devices, including previously removed ones. Signed withdrawals take effect only for the corresponding account on clients accepting the update.
 
 The application can also remove all grants for one contact in a single decision. Transport admission waits while chat commits, reconciles and publishes the allowlist. After a write error chat reopens the store under the profile lock. If the old permissions remain, the edit fails. If the proposed permissions are present, chat applies them and reports the error. An unverifiable or unexpected result clears access and stops chat. Cleanup runs after publication. A cleanup error cannot reinstate a grant for a connected or reconnecting device.

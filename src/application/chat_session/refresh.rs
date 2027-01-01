@@ -189,15 +189,16 @@ impl<R: ContactRepository> SessionRuntime<R> {
                             "Could not save name check cleanly. Verify storage and restart.";
                         self.publish_contacts();
                         if let Some(id) = running.manual {
-                            self.emit(UiCommand::Friend(FriendUpdate::Failed(
+                            self.emit(UiCommand::Friend(FriendUpdate::ContactResult(
                                 id,
+                                contact,
                                 warning.into(),
                                 vec![],
                             )));
                         } else {
                             self.refresh.pause(warning);
                             self.refresh_profile()?;
-                            self.emit(UiCommand::ShowStatus(warning.into()));
+                            self.emit(UiCommand::ContactStatus(contact, warning.into()));
                         }
                         return Ok(());
                     }
@@ -213,11 +214,7 @@ impl<R: ContactRepository> SessionRuntime<R> {
                 };
                 if let Some(id) = running.manual {
                     let coverage = super::friend::report::coverage(&report.sources);
-                    let update = if report.result == RefreshResult::Failure {
-                        FriendUpdate::Failed(id, summary.into(), coverage)
-                    } else {
-                        FriendUpdate::Finished(id, summary.into(), coverage)
-                    };
+                    let update = FriendUpdate::ContactResult(id, contact, summary.into(), coverage);
                     self.emit(UiCommand::Friend(update));
                 } else if report.result == RefreshResult::Failure
                     || report
@@ -230,10 +227,7 @@ impl<R: ContactRepository> SessionRuntime<R> {
                     } else {
                         summary
                     };
-                    self.emit(UiCommand::ShowStatus(format!(
-                        "Contact #{} · {message}",
-                        contact.get()
-                    )));
+                    self.emit(UiCommand::ContactStatus(contact, message.into()));
                 }
                 Ok(())
             }

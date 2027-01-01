@@ -10,7 +10,7 @@ use crate::{
     tui::components::{
         form::Viewport,
         friend::FriendProps,
-        state::friend::{Control, FriendState, Page},
+        state::friend::{Control, FriendState, Page, ResultContext},
     },
 };
 
@@ -27,10 +27,7 @@ impl TuiApp {
         if state.hidden || self.overlay.settings_error.is_some() {
             return None;
         }
-        let contact = state
-            .page
-            .target()
-            .and_then(|id| self.data.contacts.iter().find(|row| row.id() == id));
+        let contact = state.target().and_then(|id| self.contact(id));
         Some(FriendProps { state, contact })
     }
 
@@ -90,7 +87,6 @@ impl TuiApp {
             return;
         }
         let contact = state
-            .page
             .target()
             .and_then(|target| self.data.contacts.iter().find(|row| row.id() == target));
         let frame = state.viewport;
@@ -155,6 +151,7 @@ impl TuiApp {
                             || editor.text().chars().any(char::is_control)
                         {
                             state.show(Page::Result(
+                                ResultContext::General,
                                 "Invalid or unsafe input discarded".into(),
                                 vec![],
                             ));
@@ -163,6 +160,7 @@ impl TuiApp {
                     Page::Alias(_, editor, notice) => match profile::edit_name(editor, action) {
                         Ok(message) => *notice = message,
                         Err(_) => state.show(Page::Result(
+                            ResultContext::General,
                             "Invalid or unsafe alias discarded".into(),
                             vec![],
                         )),
@@ -239,7 +237,13 @@ impl TuiApp {
                 Action::ComparedKey,
             ) if confirmation.is_none() => {
                 *confirmation = Some(KeyConfirmation::Compared(preview.account));
-                state.viewport = None;
+                // Require a new frame for y, retaining the dimensions so a
+                // resize between comparison and confirmation restarts review.
+                state
+                    .viewport
+                    .as_mut()
+                    .expect("displayed comparison")
+                    .enabled = false;
                 return;
             }
             (
@@ -269,6 +273,11 @@ impl TuiApp {
             return;
         };
         let next = match (update, &state.page) {
+            (FriendUpdate::NoIndexes(_), Page::Preparing) => Page::Result(
+                ResultContext::NameSearch,
+                "No indexes available. Enable Search in Relays → Nostr.".into(),
+                vec![],
+            ),
             (FriendUpdate::Indexes(_, query, choices), Page::Preparing) => Page::Indexes {
                 query,
                 choices,
@@ -295,7 +304,7 @@ impl TuiApp {
                 Page::Destinations(dest, vec![])
             }
             (FriendUpdate::Destinations(_, dest), Page::Preparing)
-                if dest.mode == LookupMode::Direct =>
+                if matches!(dest.mode, LookupMode::Direct(_) | LookupMode::Address) =>
             {
                 Page::Destinations(dest, vec![])
             }
@@ -305,6 +314,7 @@ impl TuiApp {
             ) => {
                 self.pending_effect = Some(UiEffect::Friend(FriendIntent::Cancel(state.id)));
                 Page::Result(
+                    ResultContext::General,
                     "Account or destinations changed. Start again.".into(),
                     vec![],
                 )
@@ -318,26 +328,41 @@ impl TuiApp {
                 {
                     self.pending_effect = Some(UiEffect::Friend(FriendIntent::Cancel(state.id)));
                     Page::Result(
+                        ResultContext::General,
                         "Unexpected account or address. Search again.".into(),
                         sources,
                     )
                 } else {
                     Page::Review {
-                        confirmation: (dest.mode == LookupMode::Direct && dest.account.is_some())
-                            .then_some(KeyConfirmation::Pinned),
+                        confirmation: (matches!(
+                            dest.mode,
+                            LookupMode::Direct(_) | LookupMode::Address
+                        ) && dest.account.is_some())
+                        .then_some(KeyConfirmation::Pinned),
                         preview,
                         sources,
                     }
                 }
             }
+            (FriendUpdate::DeviceListUnavailable(_, message, sources), Page::Searching(_)) => {
+                Page::Result(ResultContext::DeviceListUnavailable, message, sources)
+            }
+            (FriendUpdate::ContactResult(_, contact, message, sources), Page::Searching(_)) => {
+                Page::Result(ResultContext::Contact(contact), message, sources)
+            }
+            (
+                FriendUpdate::Finished(_, message, sources)
+                | FriendUpdate::Failed(_, message, sources),
+                Page::SearchingNames,
+            ) => Page::Result(ResultContext::NameSearch, message, sources),
             (
                 FriendUpdate::Finished(_, message, sources),
-                Page::Searching(_) | Page::SearchingNames | Page::Committing,
-            ) => Page::Result(message, sources),
+                Page::Searching(_) | Page::Committing,
+            ) => Page::Result(ResultContext::General, message, sources),
             (FriendUpdate::Failed(_, message, sources), _)
                 if state.needs_cancel() || state.committing() =>
             {
-                Page::Result(message, sources)
+                Page::Result(ResultContext::General, message, sources)
             }
             _ => return,
         };

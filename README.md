@@ -43,15 +43,18 @@ them, or link them to an account after reviewing a signed device list.
 
 ### Profile and sharing (unreleased)
 
-An unnamed profile opens **Welcome to Rathole**. Type a display name and
-press `Enter` to save it offline, or press `Esc` to skip this session.
-Saving a name keeps it local. It never enters chat messages or invitations
-and does not create a verified address. You can use it as the starting
-point for a separate public draft.
-When publication is available, **Save and review discovery** saves the name
-before opening a separate review. It grants no permission to publish.
+An unnamed profile opens **Welcome to Rathole**. Enter a display name and
+press `Enter` for **Save privately**, or `Esc` to skip this session. Your
+name stays on this device. It never enters chat messages or invitations
+and does not create a verified address. Public sharing starts off.
+On a primary device with an eligible relay, `Tab` then `Enter` on
+**Publish profile** saves the local name first and opens a separate
+public draft. Nothing is selected or sent until you choose and approve it.
 
 Press `p` in normal mode or choose **Profile** from the Contacts menu.
+Check your full Nostr ID and device role here. A linked device can
+inspect and share the account ID and edit its own local name. Only
+the primary can inspect its publication results or approve a send.
 Use `Tab` and `Shift+Tab` or the up and down arrows to select controls,
 `Enter` to activate them and `PgUp` and `PgDn` to read long text.
 `Esc` closes Profile and discards unconfirmed changes. Your chat draft stays intact.
@@ -67,7 +70,8 @@ Sharing never publishes a device list.
 
 In normal mode, press `1` for Contacts, then `f`. Type or paste a public
 identifier or name. Input stays hidden until you press `Enter` for an
-offline preview. Never enter private keys. Use `PgUp` and `PgDn` to read
+offline preview of the detected method and recipients. Never enter
+private keys. Use `PgUp` and `PgDn` to read
 each preview to the end. Press `Esc` to cancel.
 
 **If you know the ID or address**, enter a trusted `npub`, `nprofile`
@@ -101,6 +105,9 @@ Public searches on Ditto found existing Latin and Cyrillic names.
 In a local two-relay test, the second relay found new names after
 the owner published the profiles there. A receipt elsewhere cannot
 guarantee indexing, replication or visibility on Ditto.
+If search is unavailable or your friend is missing from those results,
+ask them for their Nostr ID or address. Press `Esc`, then `f` to look it
+up directly. Rathole never resends your query to a different index on its own.
 
 **Look up the key and review access**
 
@@ -111,6 +118,8 @@ guarantee indexing, replication or visibility on Ditto.
    a matching signed profile.
    A name may have changed since indexing or remain unconfirmed.
    Without a usable signed Rathole device list you cannot approve access.
+   Ask the primary device owner to publish or renew **Device list** on
+   a relay where you have enabled **Search**.
    Press `f` to chat while waiting. In Contacts, press `f` again to see the result.
    Press `Esc` in the search or review screen to cancel. Check each
    source's result. Even a successful relay can omit a newer record.
@@ -127,13 +136,18 @@ guarantee indexing, replication or visibility on Ditto.
    requires a newer signed roster.
    For two-way chat, your friend must also approve you.
 
-Select a contact and press `d` for **Friend details**. Use `Tab` then
-`Enter` to choose an action. **Edit alias** sets a private label. Save
-an empty value to clear it. Without an alias, Rathole shows the public
+You can add a friend without an alias. Adding another friend keeps
+your previous selection. To set a private label, close the result with
+`Esc`, select the new friend in Contacts and press `d` for **Friend details**.
+Choose **Edit alias** with `Enter`. Save an empty value to clear it.
+Without an alias, Rathole shows the public
 `display_name`, then `name`, then a currently verified address, then
-the shortened `npub`. Matching friend names include a key suffix.
+the shortened `npub`. The same label appears in the list, chat, details,
+name check notices and contact confirmations. Matching friend names
+include a distinguishing key suffix.
 Device-only contacts without aliases keep their local contact numbers.
-**Copy Nostr ID** copies the selected friend's full `npub`.
+Use `PgUp` and `PgDn` in **Friend details** to inspect the full `npub`
+on a narrow screen. `Tab` then `Enter` on **Copy Nostr ID** copies it.
 
 **Refresh name and devices** searches by the pinned key after you review
 the destinations. Existing friends' names can change as soon as a search
@@ -302,11 +316,17 @@ moves to the next row or the previous one at the end of the list.
 Saving Nostr preferences performs no lookup, reachability check or
 publication. Sharing a URL as a hint requires a separate choice in Profile.
 
-In **Profile**, choose **Publish profile** or **Refresh publication**.
+In **Profile**, choose **Publish profile** to start, update or renew.
 
 1. Use `Enter` to select **Public name**, **Device list** or both.
    Both start unchecked. Edit the public draft independently of your
    local name. Choose destinations and retries separately for each item.
+   To try name search, choose a relay that accepts and indexes profiles
+   for **Public name**. For **Device list**, choose a relay your friend
+   can query by key. These can be different operators. Add any missing
+   destination under **Relays → Nostr** and enable **Publish** before
+   returning to this review. A one-time index choice in **Add friend**
+   grants no publication permission.
 2. For a public name, choose **Review lookup destinations**. The search
    relays and selected name recipients will learn your IP and public key.
    Press `y` to check the latest signed profile. Creating a first profile
@@ -331,8 +351,7 @@ none did. A receipt does not establish search visibility. Only the device
 list has a seven-day import window. Renewal is due in the final 24 hours.
 Expiry leaves existing chat permissions intact. Confirm a stop with `y`
 to cancel pending work for that item. Remote copies and independent search
-permissions can remain. Linked devices can share the public account ID but
-cannot control or observe the primary's publication.
+permissions can remain.
 
 ```sh
 rathole discover publish --relay "$relay"

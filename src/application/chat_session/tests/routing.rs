@@ -86,7 +86,7 @@ async fn retired_events_keep_the_original_conversation_through_ownership_changes
         ] {
             pair.alice.handle_effect(action).await.unwrap();
             assert!(
-                matches!(pair.commands.try_recv(),Ok(UiCommand::ShowStatus(message)) if message=="Device permission changed")
+                matches!(pair.commands.try_recv(),Ok(UiCommand::ContactStatus(id, message)) if id == original.contact && message=="Device permission changed")
             );
         }
         assert_eq!(pair.alice.contacts, before);

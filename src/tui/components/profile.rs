@@ -4,7 +4,7 @@ mod publication;
 
 use super::{
     form::{Document, Viewport},
-    state::profile::{Control, Page, ProfileState},
+    state::profile::{Control, Notice, Page, ProfileState},
 };
 use crate::{
     domain::account_profile::{ProfileIntent, ProfileRole, ProfileView, Retry},
@@ -12,6 +12,8 @@ use crate::{
 };
 use publication::label;
 use ratatui::{Frame, layout::Rect, style::Style};
+
+pub(super) const PUBLISH_PROFILE: &str = "Publish profile";
 
 pub(crate) struct ProfileProps<'a> {
     pub view: &'a ProfileView,
@@ -45,6 +47,7 @@ pub(crate) fn render_profile(
     let normal = Style::new().fg(theme.text);
     let warning = Style::new().fg(theme.amber);
     let muted = Style::new().fg(theme.muted);
+    let controls = state.controls(view);
     let role = if view.role == ProfileRole::Primary {
         "Primary"
     } else {
@@ -64,9 +67,16 @@ pub(crate) fn render_profile(
             doc.push(&view.account.npub(), normal);
         }
         Page::Name { .. } => {
-            doc.push("Display name · local to this device", normal.bold());
-            doc.push("Saving here keeps your name private.", muted);
-            doc.push("Publishing requires separate approval.", muted);
+            doc.push("Display name · only on this device", normal.bold());
+            if controls.contains(&Control::Publish) {
+                doc.push(&format!("{PUBLISH_PROFILE} saves locally first."), muted);
+                doc.push("Public drafts need separate approval.", muted);
+            } else if view.role == ProfileRole::Primary {
+                doc.push(
+                    &format!("Approve a separate public draft in\nProfile → {PUBLISH_PROFILE}."),
+                    muted,
+                );
+            }
         }
         Page::Share(_) => {
             doc.push(&view.account.npub(), normal);
@@ -119,15 +129,20 @@ pub(crate) fn render_profile(
         Page::Publish(draft) => {
             if view.targets.is_empty() {
                 doc.push("No eligible publication relays.", warning);
-                doc.push("Enable Publish in Relays → Nostr.", normal);
             } else {
-                doc.push("Select what to publish. Review before sending.", normal);
-                if draft.name.is_some() {
-                    doc.push("Editing this draft keeps your local name unchanged.", muted);
-                }
-                if draft.devices.is_some() {
-                    doc.push("Preparing a newer list cancels old device retries even if you leave review.", warning);
-                }
+                doc.push("Only final approval publishes.", normal);
+            }
+            if draft.name.is_none() && draft.devices.is_none() {
+                publication::routes(&mut doc, normal, muted);
+            }
+            if draft.name.is_some() {
+                doc.push("Editing this draft keeps your local name unchanged.", muted);
+            }
+            if draft.devices.is_some() {
+                doc.push(
+                    "Preparing a newer list cancels old device retries even if you leave review.",
+                    warning,
+                );
             }
         }
         Page::Sources(choice) => {
@@ -177,7 +192,7 @@ pub(crate) fn render_profile(
         }
     }
     let mut selection = None;
-    for (index, control) in state.controls(view).into_iter().enumerate() {
+    for (index, control) in controls.iter().copied().enumerate() {
         let selected = state.selected == index;
         let label = control_label(control, state, view);
         let style = if selected {
@@ -197,6 +212,10 @@ pub(crate) fn render_profile(
     if matches!(state.page, Page::Home) && view.role == ProfileRole::Primary {
         publication::details(&mut doc, view, normal, muted);
     }
+    if matches!(state.page, Page::Publish(_)) {
+        doc.push("Skip name search. Share your Nostr ID.", normal);
+        doc.push(publication::RECEIPTS, muted);
+    }
     if matches!(state.page, Page::Home) {
         if let Some(reason) = view.refresh_pause {
             doc.push(reason, warning);
@@ -212,11 +231,17 @@ pub(crate) fn render_profile(
             doc.push(relay.as_str(), muted);
         }
     }
-    if let Some(message) = state.notice
+    if let Some(Notice::Message(message) | Notice::PreparationFailed(message)) = state.notice
         && view.publication_pause != Some(message)
         && view.refresh_pause != Some(message)
     {
         doc.push(message, warning);
+    }
+    if matches!(state.notice, Some(Notice::PreparationFailed(_)))
+        && controls.contains(&Control::Publish)
+    {
+        doc.push("No new approval. Choose items again", warning);
+        doc.push(&format!("in {PUBLISH_PROFILE} for a new review."), warning);
     }
     if state.committing() {
         let progress = match state.pending {
@@ -257,7 +282,17 @@ pub(crate) fn render_profile(
             }
         }
     } else if matches!(state.page, Page::Name { welcome: true, .. }) {
-        "Tab Choose  Enter Save  Esc Skip"
+        if controls.contains(&Control::Publish) {
+            "Tab Choose  Enter Save  Esc Skip"
+        } else {
+            "Enter Save privately  Esc Skip"
+        }
+    } else if controls.is_empty() {
+        if max > 0 {
+            "PgUp/Dn Read  Esc Close"
+        } else {
+            "Esc Close"
+        }
     } else if max > 0 {
         "Tab Move  Enter  PgUp/Dn  Esc Close"
     } else {
@@ -281,10 +316,7 @@ fn control_label(control: Control, state: &ProfileState, view: &ProfileView) -> 
             format!("{} {}", mark(selected.contains(relay)), relay.as_str())
         }
         (ReviewDaily, _) => "Review daily checks".into(),
-        (Publish, _) if view.publication.is_some() || view.metadata.is_some() => {
-            "Refresh publication".into()
-        }
-        (Publish, _) => "Publish profile".into(),
+        (Publish, _) => PUBLISH_PROFILE.into(),
         (Stop(kind), _) => format!("Stop publication · {}", label(kind)),
         (Save, Page::Name { editor, .. }) => {
             let value = if state.editing(view) {
@@ -292,9 +324,8 @@ fn control_label(control: Control, state: &ProfileState, view: &ProfileView) -> 
             } else {
                 editor.text().to_owned()
             };
-            format!("Save name · {value}")
+            format!("Save privately · {value}")
         }
-        (SaveAndPublish, _) => "Save and review discovery".into(),
         (Hint(index), Page::Share(hints)) => {
             let hint = &view.hints[index];
             format!("{} {}", mark(hints.contains(hint)), hint.relay().as_str())
@@ -432,7 +463,7 @@ mod tests {
         for expected in [
             "Partial",
             "Renewal due",
-            "Refresh publication",
+            "Publish profile",
             "Stop publication",
             "wss://a.example.org/",
             "Accepted",

@@ -115,7 +115,6 @@ pub(crate) enum Control {
     Publish,
     Stop(Kind),
     Save,
-    SaveAndPublish,
     Hint(usize),
     Toggle(Kind),
     DraftName,
@@ -125,12 +124,25 @@ pub(crate) enum Control {
     ReviewPublication,
 }
 
+/// Keep session errors separate from guidance about the next local action.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Notice {
+    Message(&'static str),
+    PreparationFailed(&'static str),
+}
+
+impl From<&'static str> for Notice {
+    fn from(message: &'static str) -> Self {
+        Self::Message(message)
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct ProfileState {
     pub page: Page,
     pub selected: usize,
     pub pending: Option<ProfileIntent>,
-    pub notice: Option<&'static str>,
+    pub notice: Option<Notice>,
     pub viewport: Option<Viewport>,
     pub scroll: Option<usize>,
 }
@@ -201,7 +213,7 @@ impl ProfileState {
                     && view.metadata.is_none()
                     && !view.targets.is_empty()
                 {
-                    controls.push(SaveAndPublish);
+                    controls.push(Publish);
                 }
             }
             Page::Share(_) => {

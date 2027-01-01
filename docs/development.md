@@ -332,9 +332,12 @@ advance the revision. Clock rollback fails visibly.
 
 ### Public name search
 
-Add friend masks input until submission. Public keys, nprofiles and
-addresses use their direct parsers. Invalid identifiers never fall back
-to text search. A name must meet the public label restrictions below.
+In Contacts, `f` opens Add friend or resumes the current search.
+The single field masks input until submission. The offline preview
+identifies the validated method even for an nprofile with no extra hints.
+Public keys, nprofiles and addresses use their direct parsers. Invalid
+identifiers never fall back to text search. A name must meet the public
+label restrictions below.
 The preview shows the text and all available recipients. Select one to
 eight explicitly before dispatch. All choices start unchecked on each
 request. Index operators learn the query and the connecting IP address.
@@ -354,7 +357,9 @@ stale versions against local evidence and matches the literal query in
 The first
 20 matches in public key order stay in memory. An empty result says
 nothing about other relays. Publication to one operator gives no assurance
-that a separate index will receive the profile.
+that a separate index will receive the profile. To bypass the index,
+close the result and reopen Add friend with a trusted ID or address.
+Each request needs its own review.
 
 Select a candidate to review a second request by key. Ordinary search
 relays receive profile and device requests. A separate index can receive
@@ -460,12 +465,26 @@ requires the profile recovery procedure above.
 
 ### Publication and recovery
 
+An unnamed installation offers **Save privately** or `Esc` to skip.
+The optional **Publish profile** route from setup starts with a local
+save and opens the same choices as **Publish profile** in Profile.
+Use that action for initial sends, edits and renewal. Linked installations
+can inspect their local name and owner npub offline. They cannot see the
+primary's publication state.
+
 The primary can review a public name, the device list or both. Each starts
 unchecked with its own destination selection and retries off. The local
 name can seed a separate public draft. Saving a local name, issuing a
 private invitation or changing membership never queues a publication.
 Others can retain copies of anything sent, including active and withdrawn
 device IDs disclosed by the roster.
+
+To exercise separate destinations, enable publication eligibility for
+two local relays. Select a relay supporting profile writes and name
+search for **Public name**, and the friend's ordinary lookup relay for
+**Device list**. Check signed writes independently from profile reads.
+An index can serve existing names while rejecting writes. Neither a
+successful read nor a write receipt proves that a new name is indexed.
 
 Before signing a name, Profile shows which operators will learn the
 account key. The check queries the union of configured search relays and
@@ -484,7 +503,11 @@ or competing version containing possible key material stops older name
 retries without saving the unsafe body.
 
 After Stop or withdrawal, the local cache cannot authorise replay by
-itself. Enable search on an authorised relay holding the latest safe
+itself. Disabling Publish for every approved recipient withdraws this
+permission. Re-enabling a relay cannot restore it. A lookup of your own
+account also updates Profile if newer or unsafe signed evidence withdraws
+the previous approval, even when the lookup fails.
+Enable search on an authorised relay holding the latest safe
 profile and review again. If no relay received that event, Rathole
 cannot recover it from the cache alone. Publish a newer complete safe
 profile with another owner client before retrying.

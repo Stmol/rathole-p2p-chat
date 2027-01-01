@@ -119,19 +119,25 @@ The account command SHALL report write and flush errors without panicking or rep
 
 ### Requirement: Private TUI setup
 
-The first TUI launch without a local name SHALL offer offline name entry and a path to chat without publication. A local name SHALL convey neither a verified address nor searchability and SHALL stay out of public events, sharing and chat frames.
+The first TUI launch without a local name SHALL offer offline name entry with private continuation as the default and a visible way to skip. A local name SHALL convey neither a verified address nor searchability and SHALL stay out of public events, sharing and chat frames. Setup SHALL explain that publishing a separate public draft requires explicit approval in Publish profile.
 
 #### Scenario: Clean launch offline
 
 - **WHEN** a new owner starts the TUI with Nostr unavailable
-- **THEN** setup offers a display name with public discovery off and explains the name is local
+- **THEN** setup offers a display name with public discovery off and explains the name stays on this device
 - **AND** continuing privately saves the name, uses no Nostr service and retains the account and name on restart
 
 #### Scenario: Skip or opt in
 
 - **WHEN** a user dismisses setup on an unnamed profile
 - **THEN** chat remains accessible and Profile offers name entry without changing permissions or publication decisions
-- **AND** a primary choosing discovery during setup proceeds to separate publication review with no implied consent
+- **AND** a primary choosing publication review during setup proceeds after a successful local save to the same Publish profile choices available from Profile with no implied consent
+
+#### Scenario: Linked setup
+
+- **WHEN** a linked user saves a local name or skips setup and opens Profile
+- **THEN** the user can inspect the role, local name and full account key offline under Accessible account profile
+- **AND** setup and Profile explain who can publish without presenting owner controls or implying that publication is off on the primary
 
 #### Scenario: Invalid edit or persistence failure
 
@@ -162,7 +168,7 @@ The interactive client SHALL keep local and remote Iroh identities, including sh
 
 - **WHEN** a user navigates setup, Profile, friends, chat, details, settings, menus, prompts or help at normal or narrow widths
 - **THEN** no frame, footer, notification or overlay presents an endpoint identifier or offers manual peer entry or device identity copying
-- **AND** Add friend accepts only supported public account identifiers and rejects an endpoint without echoing it or changing permissions
+- **AND** Add friend accepts supported public account identifiers and safe public name queries under Private friend input classification, rejecting endpoint input without echo, network dispatch or permission changes
 
 #### Scenario: Copy and share
 

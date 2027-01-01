@@ -18,12 +18,13 @@ use crate::tui::{
     action::{Panel, SidebarTab},
     components::{
         details::render_document,
+        form::wrapped_notice,
         props::OverlayProps,
-        relay_policy::{HOME_RELAYS, mode_notice, notice},
+        relay_policy::{HOME_RELAYS, mode_notice},
         state::SettingsError,
     },
     config::OverlayConfig,
-    model::TransportMode,
+    model::{ContactView, TransportMode},
     theme::UiTheme,
 };
 
@@ -108,7 +109,15 @@ pub fn render_overlay(
         Some(Overlay::Confirm {
             action,
             confirm_selected,
-        }) => render_confirm(frame, area, action, *confirm_selected, config, theme),
+        }) => render_confirm(
+            frame,
+            area,
+            action,
+            props.contact,
+            *confirm_selected,
+            config,
+            theme,
+        ),
         None => {}
     }
 }
@@ -234,7 +243,7 @@ fn render_context(
         } else {
             HOME_RELAYS.to_owned()
         };
-        let (notice, rows) = notice(&text, width.saturating_sub(2).max(1));
+        let (notice, rows) = wrapped_notice(Line::from(text), width.saturating_sub(2).max(1));
         let height = count + rows + 2;
         let gap = config
             .vertical_padding
@@ -283,6 +292,7 @@ fn render_confirm(
     frame: &mut Frame,
     area: Rect,
     action: &MenuAction,
+    contact: Option<&ContactView>,
     confirm_selected: bool,
     config: &OverlayConfig,
     theme: &UiTheme,
@@ -309,24 +319,26 @@ fn render_confirm(
         .border_style(Style::new().fg(theme.blue));
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
+    let mut lines = vec![Line::from(prompt)];
+    if let Some(row) = contact {
+        let label = if row.account_id.is_some() || row.alias.is_some() {
+            format!("#{} · {}", row.id().get(), row.compact_label())
+        } else {
+            row.compact_label()
+        };
+        lines.push(Line::styled(label, theme.amber));
+    }
+    if let MenuAction::RemoveDevice(_, label) = action {
+        lines.push(Line::from(label.as_str()));
+    }
+    lines.push(Line::from(vec![
+        Span::raw(" "),
+        confirm_choice_span("Confirm", confirm_selected, true, theme),
+        Span::raw("   "),
+        confirm_choice_span("Cancel", !confirm_selected, false, theme),
+    ]));
     frame.render_widget(
-        Paragraph::new(vec![
-            Line::from(prompt),
-            Line::from(match action {
-                MenuAction::RemoveDevice(_, label) => label.clone(),
-                MenuAction::RemoveContact(id) | MenuAction::ClearChat(id) => {
-                    format!("Contact #{}", id.get())
-                }
-                _ => String::new(),
-            }),
-            Line::from(vec![
-                Span::raw(" "),
-                confirm_choice_span("Confirm", confirm_selected, true, theme),
-                Span::raw("   "),
-                confirm_choice_span("Cancel", !confirm_selected, false, theme),
-            ]),
-        ])
-        .style(Style::new().bg(theme.panel)),
+        Paragraph::new(lines).style(Style::new().bg(theme.panel)),
         inner,
     );
 }
@@ -430,6 +442,7 @@ mod tests {
                 });
                 let text = render_overlay_text(
                     OverlayProps {
+                        contact: None,
                         focus: Panel::List,
                         sidebar_tab: SidebarTab::Relays,
                         transport_mode,
@@ -509,6 +522,7 @@ mod tests {
         });
         let text = render_overlay_text(
             OverlayProps {
+                contact: None,
                 focus: Panel::List,
                 sidebar_tab: SidebarTab::Relays,
                 transport_mode: TransportMode::Saved(IrohPathMode::DirectOnly),
@@ -526,7 +540,8 @@ mod tests {
     #[test]
     fn confirm_modal_highlights_only_the_selected_choice() {
         let theme = UiTheme::default();
-        let id = ContactId::new(21).unwrap();
+        let contact = crate::tui::tests::contact(21);
+        let id = contact.id();
 
         let cancel_selected = Overlay::Confirm {
             action: MenuAction::RemoveContact(id),
@@ -534,6 +549,7 @@ mod tests {
         };
         let cancel_styles = choice_styles(&render_overlay_buffer(
             OverlayProps {
+                contact: Some(&contact),
                 focus: Panel::List,
                 sidebar_tab: SidebarTab::Contacts,
                 transport_mode: TransportMode::Saved(IrohPathMode::Auto),
@@ -558,6 +574,7 @@ mod tests {
         };
         let confirm_styles = choice_styles(&render_overlay_buffer(
             OverlayProps {
+                contact: Some(&contact),
                 focus: Panel::List,
                 sidebar_tab: SidebarTab::Contacts,
                 transport_mode: TransportMode::Saved(IrohPathMode::Auto),

@@ -9,15 +9,21 @@ use crate::{
 };
 
 impl Recheck {
-    fn reassignment(&self) -> String {
-        format!(
+    fn reassignment(&self, id: FriendId, lines: Vec<String>) -> FriendUpdate {
+        let warning = format!(
             "Warning: {} was reassigned and removed from contact #{}. Original key and permissions unchanged.",
             self.name,
             self.contact.get()
-        )
+        );
+        FriendUpdate::ContactResult(id, self.contact, warning, lines)
     }
 
-    fn reconciled(&self, snapshot: &Snapshot, error: &anyhow::Error) -> Option<String> {
+    fn reconciled(
+        &self,
+        id: FriendId,
+        snapshot: &Snapshot,
+        error: &anyhow::Error,
+    ) -> Option<FriendUpdate> {
         let failed = error.downcast_ref::<UncertainCommit>()?;
         (&failed.proposed == snapshot
             && !snapshot
@@ -25,12 +31,7 @@ impl Recheck {
                 .evidence
                 .bindings
                 .contains_key(&self.contact))
-        .then(|| {
-            format!(
-                "{} Removal verified after write error.",
-                self.reassignment()
-            )
-        })
+        .then(|| self.reassignment(id, vec!["Removal verified after write error.".into()]))
     }
 }
 
@@ -62,35 +63,52 @@ pub(in crate::application::chat_session) fn coverage(sources: &[Source]) -> Vec<
     lines
 }
 
-fn reason(error: &anyhow::Error, sources: &[Source]) -> String {
+fn search_failure(
+    id: FriendId,
+    error: &anyhow::Error,
+    sources: &[Source],
+    lines: Vec<String>,
+) -> FriendUpdate {
     if error.is::<Expired>() {
-        return "Publication expired. Ask the owner to renew it".into();
+        return FriendUpdate::DeviceListUnavailable(
+            id,
+            "Rathole device list expired. Ask the owner to renew it.".into(),
+            lines,
+        );
     }
-    if let Some(reason) = error.downcast_ref::<SelectionFailure>() {
-        return match reason {
-            SelectionFailure::IncompleteProfile | SelectionFailure::IncompleteRoster => {
+    let message = if let Some(reason) = error.downcast_ref::<SelectionFailure>() {
+        match reason {
+            SelectionFailure::IncompleteProfile => {
                 "Incomplete evidence. Latest signed record not confirmed"
             }
+            SelectionFailure::IncompleteRoster => "Incomplete evidence. Latest device list not confirmed. Retry the lookup.",
             SelectionFailure::Missing
                 if sources
                     .iter()
+                    .filter(|s| s.kind == KIND)
                     .all(|s| matches!(s.status, SourceStatus::Unavailable(_))) =>
             {
-                "Search relays unavailable"
+                "Device search relays unavailable. Try again or enable another search relay."
             }
-            SelectionFailure::Missing => "No confirmed device record on selected relays",
+            SelectionFailure::Missing => return FriendUpdate::DeviceListUnavailable(
+                id,
+                "No confirmed device record on selected relays. Ask the owner where they publish devices.".into(),
+                lines,
+            ),
             SelectionFailure::Conflict => {
                 "Conflicting signed records. Ask the owner for a newer publication"
             }
         }
-        .into();
-    }
-    match ApprovalRefusal::classify(error) {
-        ApprovalRefusal::Other => {
-            "Invalid or missing signed evidence. Check the identifier with your friend".into()
+        .into()
+    } else {
+        match ApprovalRefusal::classify(error) {
+            ApprovalRefusal::Other => {
+                "Invalid or missing signed evidence. Check the identifier with your friend".into()
+            }
+            refusal => refusal.to_string(),
         }
-        refusal => refusal.to_string(),
-    }
+    };
+    FriendUpdate::Failed(id, message, lines)
 }
 
 impl<R: ContactRepository> SessionRuntime<R> {
@@ -158,8 +176,18 @@ impl<R: ContactRepository> SessionRuntime<R> {
             }
             Reply::Account(account) => account,
         };
+        use crate::domain::account_profile::Kind;
+        let has_name_publication =
+            |snapshot: &Snapshot| snapshot.discovery.publication(Kind::Metadata).is_some();
         let book = self.repository.book();
+        let had_name_publication = has_name_publication(book.current()?);
         let result = completion.apply(book);
+        // A self lookup can withdraw an obsolete name even when an unsafe
+        // successor is rejected. Refresh both the UI and the retry schedule.
+        if had_name_publication && !has_name_publication(book.current()?) {
+            self.refresh_profile()?;
+        }
+        let book = self.repository.book();
         let snapshot = book.current()?;
         // A reconciled write can have committed a profile or binding even
         // when the overall operation reports an error.
@@ -167,11 +195,13 @@ impl<R: ContactRepository> SessionRuntime<R> {
         let report = match result {
             Ok(report) => report,
             Err(error) => {
-                let warning = refresh.and_then(|target| target.reconciled(snapshot, &error));
+                let warning = refresh.and_then(|target| target.reconciled(id, snapshot, &error));
                 self.publish_contacts();
-                self.refuse(id, warning.as_deref().unwrap_or(
-                "Could not apply search. Check settings and stored evidence, then search again"
-            ));
+                if let Some(update) = warning {
+                    self.notify_friend(update);
+                } else {
+                    self.refuse(id, "Could not apply search. Check settings and stored evidence, then search again");
+                }
                 return Ok(());
             }
         };
@@ -187,33 +217,34 @@ impl<R: ContactRepository> SessionRuntime<R> {
             Outcome::Search(result) => match result.and_then(|review| review.decision()) {
                 Ok(decision) => {
                     let preview = decision.preview();
-                    if matches!(preview.action, ApprovalAction::AlreadyAdded(_))
+                    if let ApprovalAction::AlreadyAdded(contact) = preview.action
                         && preview.name.is_none()
                     {
-                        FriendUpdate::Finished(id, "Already added".into(), lines)
+                        FriendUpdate::ContactResult(id, contact, "Already added".into(), lines)
                     } else {
                         let preview = preview.clone();
                         self.friend.active = Some((id, Phase::Review(Box::new(decision))));
                         FriendUpdate::Review(id, preview, lines)
                     }
                 }
-                Err(error) => FriendUpdate::Failed(id, reason(&error, &report.sources), lines),
+                Err(error) => search_failure(id, &error, &report.sources, lines),
             },
             Outcome::Verified(contact) => {
                 let name = book.bound_name(contact)?.expect("just verified address");
                 self.contacts
                     .address(contact, Some(Address::Verified(name.into())));
-                FriendUpdate::Finished(id, "Address verified".into(), lines)
+                FriendUpdate::ContactResult(id, contact, "Address verified".into(), lines)
             }
-            Outcome::Unavailable(_, _) => FriendUpdate::Failed(
+            Outcome::Unavailable(contact, _) => FriendUpdate::ContactResult(
                 id,
+                contact,
                 "Verification unavailable. Address retained without verification".into(),
                 lines,
             ),
             Outcome::Reassigned(contact) => {
                 let target = refresh.expect("reassignment requires a pinned address");
                 assert_eq!(contact, target.contact);
-                FriendUpdate::Finished(id, target.reassignment(), lines)
+                target.reassignment(id, lines)
             }
         };
         self.publish_contacts();
@@ -274,8 +305,18 @@ fn only_verified_removal_after_commit_error_names_the_original_address_and_conta
             .into())
         })
         .unwrap_err();
-    assert!(target.reconciled(&before, &error).is_none());
-    let warning = target.reconciled(book.current().unwrap(), &error).unwrap();
+    let id = FriendId(7);
+    assert!(target.reconciled(id, &before, &error).is_none());
+    let Some(FriendUpdate::ContactResult(request, affected, warning, lines)) =
+        target.reconciled(id, book.current().unwrap(), &error)
+    else {
+        panic!("missing reconciled reassignment")
+    };
+    assert_eq!((request, affected), (id, contact));
     assert!(warning.contains(name) && warning.contains(&format!("contact #{}", contact.get())));
-    assert!(warning.contains("verified after write error"));
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("verified after write error"))
+    );
 }

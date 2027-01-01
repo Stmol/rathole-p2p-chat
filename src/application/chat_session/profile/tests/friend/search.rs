@@ -2,6 +2,7 @@ use super::*;
 use crate::domain::{
     friend::{LookupMode, NameQuery},
     nostr::NostrEdit,
+    profile::PublicIdFormat,
 };
 use futures_util::SinkExt;
 use nostr::event::Event;
@@ -126,6 +127,71 @@ async fn unicode_simple_folding_keeps_metacharacters_literal() {
 }
 
 #[tokio::test]
+async fn offline_previews_keep_the_input_format_when_all_hints_are_filtered() {
+    use nostr::nips::nip19::{Nip19Profile, ToBech32};
+    let home = tempfile::tempdir().unwrap();
+    let public = Keys::generate().public_key();
+    let key = AccountId::from_public_key(public).unwrap();
+    let (mut book, server, local) = setup(&home, key).await;
+    let saved = Relay::saved("wss://saved.example.org/").unwrap();
+    let rows = [&local, &saved]
+        .into_iter()
+        .map(|r| NostrRow::new(r.as_str(), RelaySource::User, true, false).unwrap())
+        .collect();
+    book.save_nostr_policy(NostrPolicy::new(1, rows).unwrap())
+        .unwrap();
+    let with_hint = PublicProfile::selected(key, &[RelayHint::parse(saved.as_str()).unwrap()])
+        .unwrap()
+        .encode()
+        .unwrap();
+    let bare_profile = Nip19Profile::new(public, []).to_bech32().unwrap();
+    let configured = [local, saved];
+    let mut app = Fixture::start(book).await;
+    let original = app.session.repository.current().unwrap().clone();
+    for (number, text, mode) in [
+        (1, key.npub(), LookupMode::Direct(PublicIdFormat::Npub)),
+        (
+            2,
+            bare_profile,
+            LookupMode::Direct(PublicIdFormat::Nprofile),
+        ),
+        (3, with_hint, LookupMode::Direct(PublicIdFormat::Nprofile)),
+        (4, "amy@example.org".into(), LookupMode::Address),
+    ] {
+        let id = FriendId(number);
+        app.friend(input(id, &text)).await;
+        let Update::Destinations(request, view) = app.result() else {
+            panic!("missing direct preview")
+        };
+        assert_eq!(request, id);
+        assert_eq!(view.mode, mode);
+        assert_eq!(view.account, (mode != LookupMode::Address).then_some(key));
+        assert_eq!(view.name, (mode == LookupMode::Address).then_some(text));
+        assert_eq!(view.configured, configured);
+        assert!(view.hints.is_empty());
+        assert!(!app.session.friend.reading_profile());
+        app.friend(Intent::Cancel(id)).await;
+    }
+    let id = FriendId(5);
+    app.friend(input(id, "Amy")).await;
+    let Update::Indexes(_, query, options) = app.result() else {
+        panic!("missing name preview")
+    };
+    assert_eq!(query.as_str(), "Amy");
+    assert_eq!(&options[1..], configured);
+    assert!(options[0].is_hint());
+    assert!(!app.session.friend.reading_profile());
+    app.friend(Intent::Cancel(id)).await;
+    assert_eq!(app.session.repository.current().unwrap(), &original);
+    assert!(
+        timeout(Duration::from_millis(40), server.listener.accept())
+            .await
+            .is_err()
+    );
+    app.close().await;
+}
+
+#[tokio::test]
 async fn unsafe_friend_input_never_reaches_a_search_preview_or_network() {
     let home = tempfile::tempdir().unwrap();
     let peer = iroh::SecretKey::generate().public();
@@ -203,7 +269,8 @@ async fn disabled_index_cannot_be_reintroduced_by_a_stale_or_forged_selection() 
     app.friend(Intent::SearchNames(id, choices.clone())).await;
     assert!(matches!(app.result(), Update::Failed(..)));
     app.friend(input(FriendId(2), "Bob")).await;
-    assert!(matches!(app.result(), Update::Failed(..)));
+    assert_eq!(app.result(), Update::NoIndexes(FriendId(2)));
+    assert!(!app.session.friend.busy());
     app.nostr(NostrEdit::Search {
         index: 0,
         enabled: true,
@@ -216,6 +283,74 @@ async fn disabled_index_cannot_be_reintroduced_by_a_stale_or_forged_selection() 
     );
     app.friend(Intent::SearchNames(id, choices)).await;
     assert!(matches!(app.result(), Update::Failed(..)));
+    app.close().await;
+}
+
+#[tokio::test]
+async fn empty_or_unsupported_indexes_leave_the_direct_route_idle_until_confirmed() {
+    let home = tempfile::tempdir().unwrap();
+    let key = AccountId::from_public_key(Keys::generate().public_key()).unwrap();
+    let (book, server, relay) = setup(&home, key).await;
+    let mut app = Fixture::start(book).await;
+    let before = app.session.repository.current().unwrap().clone();
+    for (number, supported) in [(1, true), (2, false)] {
+        let id = FriendId(number);
+        app.friend(input(id, "Bob")).await;
+        assert!(matches!(app.result(), Update::Indexes(..)));
+        app.friend(Intent::SearchNames(id, vec![relay.clone()]))
+            .await;
+        let respond = async {
+            if supported {
+                reply(&server, "Bob", &[]).await;
+            } else {
+                let (mut socket, req) = server.request().await;
+                assert_eq!(req[2]["search"], "Bob");
+                socket
+                    .send(Message::text(
+                        json!(["NOTICE", "Search not supported"]).to_string(),
+                    ))
+                    .await
+                    .unwrap();
+            }
+        };
+        timeout(LIMIT, async { tokio::join!(app.collect(), respond) })
+            .await
+            .unwrap();
+        match app.result() {
+            Update::Finished(_, text, _) if supported => {
+                assert!(text.contains("No matching public names"))
+            }
+            Update::Failed(_, text, lines) if !supported => {
+                assert!(text.contains("No confirmed matches"));
+                assert!(
+                    lines
+                        .iter()
+                        .any(|line| line.contains("name search unsupported"))
+                );
+            }
+            _ => panic!("unexpected index result"),
+        }
+        assert!(!app.session.friend.busy());
+        assert_eq!(app.session.repository.current().unwrap(), &before);
+    }
+    let id = FriendId(3);
+    app.friend(input(id, &key.npub())).await;
+    assert!(
+        matches!(app.result(), Update::Destinations(_, view) if view.configured == [relay] && view.hints.is_empty())
+    );
+    assert!(
+        timeout(Duration::from_millis(40), server.listener.accept())
+            .await
+            .is_err()
+    );
+    app.friend(Intent::Search(id, vec![])).await;
+    timeout(LIMIT, async {
+        tokio::join!(app.collect(), server.friend(None, None))
+    })
+    .await
+    .unwrap();
+    assert!(matches!(app.result(), Update::DeviceListUnavailable(..)));
+    assert!(app.session.contacts.views().is_empty());
     app.close().await;
 }
 
@@ -297,7 +432,7 @@ async fn browsing_two_namesakes_requires_fresh_lookup_and_matching_independent_c
         .unwrap();
         let Some(confirmation) = confirmation else {
             assert!(
-                matches!(app.result(),Update::Failed(_, reason, _) if reason.contains("device record"))
+                matches!(app.result(),Update::DeviceListUnavailable(_, reason, _) if reason.contains("device record"))
             );
             continue;
         };
@@ -328,4 +463,65 @@ async fn browsing_two_namesakes_requires_fresh_lookup_and_matching_independent_c
             .id(),
         renamed.id
     );
+}
+
+#[tokio::test]
+async fn self_lookup_refreshes_profile_after_withdrawal_even_when_the_lookup_fails() {
+    use crate::storage::sqlite::profiles::metadata::Metadata;
+
+    for (content, unsafe_body) in [
+        (r#"{"display_name":"New"}"#, false),
+        (r#"{"extra":"nsec1blocked"}"#, true),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let mut book = open(&home);
+        let (identity, _) = account::bootstrap(PROFILE, &book.lock).unwrap();
+        let key = identity.account_id;
+        let (server, relay) = LocalRelay::start(key).await;
+        let row = NostrRow::new(relay.as_str(), RelaySource::User, true, true).unwrap();
+        book.save_nostr_policy(NostrPolicy::new(1, vec![row]).unwrap())
+            .unwrap();
+        let signed = |body, seconds| {
+            EventBuilder::new(Kind::Metadata, body)
+                .custom_created_at(Timestamp::from_secs(seconds))
+                .finalize(identity.authority.signer().unwrap())
+                .unwrap()
+        };
+        let prior = signed(r#"{"display_name":"Old"}"#, 100);
+        let prior = Metadata::parse(key, &serde_json::to_string(&prior).unwrap()).unwrap();
+        let targets = PublicationTargets {
+            relays: vec![relay],
+            retry: Retry::RetryTransient,
+        };
+        book.offline(|db, snapshot| {
+            db.approve_review(snapshot, None, Some((&prior, &targets)), Timestamp::now())
+        })
+        .unwrap();
+        let newer = signed(content, 101);
+        let mut app = Fixture::start(book).await;
+        assert!(app.view().metadata.is_some() && app.session.profile.wake.is_some());
+        app.start_search(input(FriendId(1), &key.npub())).await;
+        timeout(LIMIT, async {
+            tokio::join!(app.collect(), server.friend(None, Some(&newer)))
+        })
+        .await
+        .unwrap();
+        assert!(app.view().metadata.is_none());
+        let snapshot = app
+            .commands
+            .try_iter()
+            .find_map(|command| match command {
+                UiCommand::Profile(Snapshot(view)) => Some(view),
+                _ => None,
+            })
+            .expect("withdrawal must reach the TUI before the lookup result");
+        assert_eq!(snapshot, app.view());
+        assert!(app.session.profile.wake.is_none());
+        match app.result() {
+            Update::Failed(_, message, _) if unsafe_body => assert!(!message.contains("blocked")),
+            Update::DeviceListUnavailable(..) if !unsafe_body => {}
+            _ => panic!("unexpected self lookup result"),
+        }
+        app.close().await;
+    }
 }

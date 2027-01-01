@@ -63,11 +63,18 @@ pub(super) fn render(frame: &mut Frame, app: &TuiApp) -> RenderedFrame {
         Block::new().style(Style::new().bg(config.theme.canvas)),
         frame.area(),
     );
-    let layout = calculate_layout_with_spec(frame.area(), app.focus, &config.layout);
+    let mut spec = config.layout;
+    let footer = app.footer_props();
+    if frame.area().width >= spec.min_width {
+        spec.footer_height = spec
+            .footer_height
+            .max(footer.contact_notice_height(frame.area().width, &config.theme));
+    }
+    let layout = calculate_layout_with_spec(frame.area(), app.focus, &spec);
     if layout.mode == LayoutMode::TooSmall {
         frame.render_widget(
             Paragraph::new(format!(
-                "Terminal too small — resize to at least {}×{}\nCtrl+C or q to quit",
+                "Terminal too small\nResize to at least {}×{}\nCtrl+C or q to quit",
                 config.layout.min_width, config.layout.min_height
             ))
             .style(Style::new().fg(config.theme.text).bg(config.theme.canvas))
@@ -125,13 +132,7 @@ pub(super) fn render(frame: &mut Frame, app: &TuiApp) -> RenderedFrame {
         )
     });
     if let Some(area) = layout.footer {
-        render_footer(
-            frame,
-            area,
-            app.footer_props(),
-            &config.footer,
-            &config.theme,
-        );
+        render_footer(frame, area, footer, &config.footer, &config.theme);
     }
     if let Some(error) = app.settings_error() {
         return RenderedFrame::Interactive {
@@ -420,9 +421,11 @@ mod tests {
 
     #[test]
     fn tiny_render_contains_only_resize_guidance() {
-        let text = render_text(&sample_app(), 39, 11);
-        assert!(text.contains("Terminal too small"));
-        assert!(!text.contains("Contact details"));
+        for (width, height) in [(39, 11), (30, 8)] {
+            let text = render_text(&sample_app(), width, height);
+            assert!(text.contains("Terminal too small") && text.contains("40×12"));
+            assert!(!text.contains("Contact details"));
+        }
     }
 
     #[test]

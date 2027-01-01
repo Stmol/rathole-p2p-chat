@@ -9,10 +9,34 @@ use ratatui::{
 
 use crate::tui::{
     action::{ChatMode, Panel, SidebarTab},
-    components::props::FooterProps,
+    components::{form::wrapped_notice, props::FooterProps},
     config::FooterConfig,
     theme::UiTheme,
 };
+
+impl FooterProps<'_> {
+    fn notice(&self, theme: &UiTheme) -> Option<Line<'static>> {
+        let mut line = Line::default();
+        let status = self.status?;
+        if let Some(label) = &self.contact_label {
+            line.push_span(Span::styled(label.clone(), Style::new().fg(theme.text)));
+            line.push_span(Span::styled(" · ", Style::new().fg(theme.muted)));
+        }
+        line.push_span(Span::styled(
+            status.to_owned(),
+            Style::new().fg(theme.amber),
+        ));
+        Some(line)
+    }
+
+    pub(crate) fn contact_notice_height(&self, width: u16, theme: &UiTheme) -> u16 {
+        if self.contact_label.is_some() {
+            let line = self.notice(theme).expect("contact notice has a message");
+            return wrapped_notice(line, width).1;
+        }
+        0
+    }
+}
 
 /// Renders the current status message or a width-appropriate key hint.
 pub fn render_footer(
@@ -23,18 +47,13 @@ pub fn render_footer(
     theme: &UiTheme,
 ) {
     let line = props
-        .status
-        .map(|status| {
-            Line::from(Span::styled(
-                status.to_owned(),
-                Style::new().fg(theme.amber),
-            ))
-        })
+        .notice(theme)
         .unwrap_or_else(|| footer_hint(&props, area.width, config, theme));
-    frame.render_widget(
-        Paragraph::new(line).style(Style::new().bg(theme.canvas)),
-        area,
-    );
+    let mut paragraph = Paragraph::new(line).style(Style::new().bg(theme.canvas));
+    if props.contact_label.is_some() {
+        paragraph = paragraph.wrap(ratatui::widgets::Wrap { trim: true });
+    }
+    frame.render_widget(paragraph, area);
 }
 
 /// Builds the full, compact, or hidden footer hint for the available width.
@@ -86,6 +105,7 @@ mod tests {
             let mut terminal = Terminal::new(TestBackend::new(width, 1)).unwrap();
             for focus in [Panel::List, Panel::Chat, Panel::Details] {
                 let props = FooterProps {
+                    contact_label: None,
                     sidebar_tab: SidebarTab::Relays,
                     focus,
                     chat_mode: ChatMode::Normal,

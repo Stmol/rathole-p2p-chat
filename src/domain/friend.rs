@@ -4,7 +4,7 @@ use super::{
     contact::{Alias, ApprovalAction, ApprovalPreview, ContactId, KeyConfirmation},
     identity::AccountId,
     nostr::{Relay, RelayHint},
-    profile::{contains_encoded_key, public_name},
+    profile::{PublicIdFormat, contains_encoded_key, public_name},
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -73,7 +73,8 @@ pub(crate) struct Candidate {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum LookupMode {
-    Direct,
+    Direct(PublicIdFormat),
+    Address,
     ProfileOnly,
     Candidate,
 }
@@ -141,10 +142,13 @@ impl FriendIntent {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum FriendUpdate {
+    NoIndexes(FriendId),
     Indexes(FriendId, NameQuery, Vec<Relay>),
     Candidates(FriendId, Vec<Candidate>, Vec<String>),
     Destinations(FriendId, Destinations),
     Review(FriendId, ApprovalPreview, Vec<String>),
+    DeviceListUnavailable(FriendId, String, Vec<String>),
+    ContactResult(FriendId, ContactId, String, Vec<String>),
     Finished(FriendId, String, Vec<String>),
     Failed(FriendId, String, Vec<String>),
 }
@@ -153,9 +157,12 @@ impl FriendUpdate {
     pub fn id(&self) -> FriendId {
         match self {
             Self::Destinations(id, _)
+            | Self::NoIndexes(id)
             | Self::Indexes(id, ..)
             | Self::Candidates(id, ..)
             | Self::Review(id, ..)
+            | Self::DeviceListUnavailable(id, ..)
+            | Self::ContactResult(id, ..)
             | Self::Finished(id, ..)
             | Self::Failed(id, ..) => *id,
         }

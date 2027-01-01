@@ -6,11 +6,38 @@ use crate::tui::{
 };
 use ratatui::{
     Frame,
+    buffer::Buffer,
     layout::{Constraint, Layout, Rect},
     style::Style,
     text::{Line, Span},
-    widgets::Paragraph,
+    widgets::{Paragraph, Widget, Wrap},
 };
+
+/// Measure bounded single-line notices with the same word wrapping used to
+/// draw them. Ratatui's line_count API is behind an unstable feature.
+pub(super) fn wrapped_notice(line: Line<'_>, width: u16) -> (Paragraph<'_>, u16) {
+    let columns = line.width();
+    let paragraph = Paragraph::new(line).wrap(Wrap { trim: true });
+    if columns <= usize::from(width) {
+        return (paragraph, 1);
+    }
+    let mut buffer = Buffer::empty(Rect::new(
+        0,
+        0,
+        width,
+        u16::try_from(columns).expect("bounded notice"),
+    ));
+    (&paragraph).render(buffer.area, &mut buffer);
+    let rows = buffer
+        .content()
+        .chunks(usize::from(width))
+        .take_while(|row| row.iter().any(|cell| cell.symbol() != " "))
+        .count();
+    (
+        paragraph,
+        u16::try_from(rows).expect("bounded by notice height"),
+    )
+}
 
 /// Only a rendered frame can enable an action. Reflow restarts long reviews.
 #[derive(Clone, Copy, Debug)]

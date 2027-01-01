@@ -174,7 +174,9 @@ async fn manual_profile_only_preserves_verified_friend_and_requires_explicit_add
         }
         let reply = app.receive(&server, Some(event)).await;
         app.session.handle_refresh(reply).unwrap();
-        assert!(matches!(app.result(), Update::Finished(..)));
+        assert!(
+            matches!(app.result(), Update::ContactResult(_, target, text, _) if target == id && text.contains("Public profile checked"))
+        );
         let row = &app.session.contacts.views()[0];
         assert_eq!(row.address, Some(Address::Unavailable(name.into())));
         assert_eq!(row.public_name.as_ref().map(Alias::as_str), label);
@@ -196,7 +198,9 @@ async fn manual_profile_only_preserves_verified_friend_and_requires_explicit_add
     })
     .await
     .unwrap();
-    assert!(matches!(app.result(), Update::Finished(..)));
+    assert!(
+        matches!(app.result(), Update::ContactResult(_, target, text, _) if target == id && text.contains("Address verified"))
+    );
     assert_eq!(
         app.session.contacts.views()[0].address,
         Some(Address::Verified(name.into()))
@@ -204,7 +208,9 @@ async fn manual_profile_only_preserves_verified_friend_and_requires_explicit_add
     app.start_search(preview(7)).await;
     let reply = app.receive(&server, None).await;
     app.session.handle_refresh(reply).unwrap();
-    assert!(matches!(app.result(), Update::Finished(FriendId(7), _, _)));
+    assert!(
+        matches!(app.result(), Update::ContactResult(FriendId(7), target, text, _) if target == id && text.contains("No profile returned"))
+    );
     app.friend(Intent::Rename(
         FriendId(8),
         id,
@@ -476,7 +482,7 @@ async fn partial_coverage_and_database_contention_do_not_resume_an_uncommitted_c
     app.session.handle_refresh_at(reply, now).unwrap();
     assert_eq!(app.check(id).result, RefreshResult::Success);
     assert!(app.commands.try_iter().any(
-        |c| matches!(c,UiCommand::ShowStatus(message) if message.contains("partial coverage"))
+        |c| matches!(c,UiCommand::ContactStatus(contact, message) if contact == id && message.contains("partial coverage"))
     ));
     let due = app.check(id).next_eligible();
     app.wake(due).await;
@@ -491,6 +497,9 @@ async fn partial_coverage_and_database_contention_do_not_resume_an_uncommitted_c
     app.session.handle_refresh_at(reply, due).unwrap();
     db.execute_batch("ROLLBACK").unwrap();
     assert!(app.session.refresh.paused.is_some());
+    assert!(app.commands.try_iter().any(
+        |c| matches!(c,UiCommand::ContactStatus(contact, message) if contact == id && message.contains("Verify storage"))
+    ));
     app.session.schedule_refresh().unwrap();
     assert!(
         timeout(Duration::from_millis(50), app.session.refresh.next())
@@ -736,7 +745,9 @@ async fn safe_successor_below_an_unsafe_winner_still_blocks_replay_after_restart
             other.read(Kind::Metadata, None)
         );
         app.session.handle_refresh(replay).unwrap();
-        assert!(matches!(app.result(), Update::Failed(..)));
+        assert!(
+            matches!(app.result(), Update::ContactResult(FriendId(3), target, text, _) if target == id && !text.contains("Public profile checked"))
+        );
         app.close().await;
     }
 }

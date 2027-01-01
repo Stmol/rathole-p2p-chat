@@ -22,6 +22,11 @@ impl ContactView {
         };
         let room = width.saturating_sub(suffix.len() + 2);
         if room == 0 {
+            // The first character of a minimal suffix distinguishes keys
+            // sharing the rest. A lone ellipsis would hide that difference.
+            if width == 1 {
+                return suffix[..1].to_owned();
+            }
             return fit_label(suffix, width);
         }
         format!("{} ·{suffix}", fit_label(self.label(), room))
@@ -128,6 +133,20 @@ fn fit_label(value: &str, width: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn narrow_titles_keep_the_difference_before_a_long_shared_key_ending() {
+        let mut first = crate::tui::tests::verified_contact(1);
+        let mut second = crate::tui::tests::verified_contact(2);
+        first.key_suffix = Some("q23456789acdefgh".into());
+        second.key_suffix = Some("p23456789acdefgh".into());
+        for width in 1..=COMPACT_WIDTH {
+            let left = first.fitted_label(width);
+            let right = second.fitted_label(width);
+            assert_ne!(left, right);
+            assert!(Span::raw(left).width() <= width && Span::raw(right).width() <= width);
+        }
+    }
 
     #[test]
     fn fit_label_uses_available_width() {

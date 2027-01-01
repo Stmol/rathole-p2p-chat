@@ -14,6 +14,7 @@ use crate::{
             ApprovalAction, ApprovalPreview, ApprovalRefusal, ContactId, KeyConfirmation,
             Permission, ReviewedDevice,
         },
+        friend::{Destinations, LookupMode},
         identity::AccountId,
         nostr::{Relay, RelayHint, SearchRelays},
         profile::{PublicProfile, contains_encoded_key, contains_secret},
@@ -171,9 +172,6 @@ impl Search {
             Target::Name(_) | Target::Candidate(_) => None,
         }
     }
-    pub(crate) fn name(&self) -> Option<&str> {
-        self.identifier().map(Identifier::as_str)
-    }
     fn identifier(&self) -> Option<&Identifier> {
         match &self.target {
             Target::Public(_) | Target::Candidate(_) => None,
@@ -191,10 +189,32 @@ impl Search {
             &self.relays
         }
     }
-    pub(crate) fn candidate(&self) -> Option<AccountId> {
-        match &self.target {
-            Target::Candidate(selected) => Some(selected.account),
-            _ => None,
+    pub(crate) fn preview(&self) -> Destinations {
+        let mode = match &self.target {
+            Target::Public(profile) => LookupMode::Direct(profile.format()),
+            Target::Name(_) | Target::Refresh(..) => LookupMode::Address,
+            Target::Candidate(_) => LookupMode::Candidate,
+        };
+        let configured = self.destinations().to_vec();
+        let hints = self
+            .hints()
+            .iter()
+            .filter(|hint| {
+                !configured
+                    .iter()
+                    .any(|relay| relay.url() == hint.relay().url())
+            })
+            .cloned()
+            .collect();
+        Destinations {
+            mode,
+            account: match &self.target {
+                Target::Candidate(selected) => Some(selected.account),
+                _ => self.pinned_account(),
+            },
+            name: self.identifier().map(|name| name.as_str().to_owned()),
+            configured,
+            hints,
         }
     }
     pub fn hints(&self) -> &[RelayHint] {

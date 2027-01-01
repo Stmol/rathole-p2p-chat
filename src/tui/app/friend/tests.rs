@@ -4,13 +4,13 @@ use crate::{
         contact::{ApprovalAction, ApprovalPreview, Permission, ReviewedDevice},
         friend::{Address, Destinations},
         nostr::{Relay, RelayHint},
-        profile::PublicProfile,
+        profile::{PublicIdFormat, PublicProfile},
     },
     tui::{
         ContactView, UiCommand,
         app::form_tests::{frame, keys},
         input::action_for_event,
-        tests::{account_id, contact},
+        tests::{account_id, contact, other_account},
     },
 };
 use crossterm::event::{Event, KeyCode::*, KeyEvent, KeyModifiers};
@@ -44,7 +44,11 @@ fn prepare(app: &mut TuiApp, text: &str) -> FriendId {
 }
 fn destinations(name: Option<&str>) -> Destinations {
     Destinations {
-        mode: LookupMode::Direct,
+        mode: if name.is_some() {
+            LookupMode::Address
+        } else {
+            LookupMode::Direct(PublicIdFormat::Npub)
+        },
         account: name.is_none().then(account_id),
         name: name.map(String::from),
         configured: vec![Relay::saved("wss://source.example.org").unwrap()],
@@ -102,6 +106,36 @@ fn unsafe_entry_is_masked_and_discarded_until_reopened() {
 }
 
 #[test]
+fn direct_previews_name_the_supplied_format_even_without_extra_relay_choices() {
+    use nostr::nips::nip19::{Nip19Profile, ToBech32};
+    let mut app = TuiApp::demo();
+    let key = account_id();
+    let public = nostr::key::PublicKey::from_hex(&key.hex()).unwrap();
+    let bare = Nip19Profile::new(public, []).to_bech32().unwrap();
+    for (input, format, title) in [
+        (key.npub(), PublicIdFormat::Npub, "Direct lookup · npub"),
+        (bare, PublicIdFormat::Nprofile, "Direct lookup · nprofile"),
+    ] {
+        let id = prepare(&mut app, &input);
+        let mut dest = destinations(None);
+        dest.mode = LookupMode::Direct(format);
+        apply(&mut app, FriendUpdate::Destinations(id, dest));
+        for (width, height) in [(120, 26), (40, 12)] {
+            let view = frame(&mut app, width, height);
+            assert!(view.contains(title) && !view.contains("Extra hints"));
+            assert!(view.replace(['│', ' '], "").contains(&key.npub()));
+        }
+        keys(&mut app, &[PageDown]);
+        let view = frame(&mut app, 40, 12);
+        assert!(view.contains("Configured search relays"));
+        assert!(view.contains("wss://source.example.org/") && view.contains("Enter Search"));
+        assert!(app.take_effect().is_none());
+        keys(&mut app, &[Esc]);
+        assert_eq!(intent(&mut app), FriendIntent::Cancel(id));
+    }
+}
+
+#[test]
 fn hints_start_unchecked_and_a_cancelled_search_cannot_replace_the_new_one() {
     let mut app = TuiApp::demo();
     let hint = RelayHint::parse("wss://extra.example.org/").unwrap();
@@ -111,6 +145,7 @@ fn hints_start_unchecked_and_a_cancelled_search_cannot_replace_the_new_one() {
         .unwrap();
     let id = prepare(&mut app, &profile);
     let mut dest = destinations(None);
+    dest.mode = LookupMode::Direct(PublicIdFormat::Nprofile);
     dest.hints.push(hint.clone());
     dest.configured.clear();
     apply(&mut app, FriendUpdate::Destinations(id, dest.clone()));
@@ -194,6 +229,9 @@ fn independent_name_check_is_explicit_and_never_reused_after_expiry() {
         );
         assert!(frame(&mut app, 40, 12).contains("HTTPS · amy@example.org"));
         let destinations = frame(&mut app, 120, 26);
+        assert!(destinations.contains("Verify NIP-05 address"));
+        assert!(destinations.contains("address domain receives the local name"));
+        assert!(destinations.contains("wss://source.example.org/"));
         assert!(destinations.contains("public name and devices"));
         assert!(destinations.contains("without device approval"));
         keys(&mut app, &[PageDown, Enter]);
@@ -269,7 +307,9 @@ fn public_key_review_binds_link_or_update_to_the_existing_row() {
         app.apply_command(UiCommand::ContactsReplaced(vec![row]));
         let id = prepare(&mut app, &input);
         let mut dest = destinations(None);
-        dest.hints = PublicProfile::parse(&input).unwrap().hints().to_vec();
+        let parsed = PublicProfile::parse(&input).unwrap();
+        dest.mode = LookupMode::Direct(parsed.format());
+        dest.hints = parsed.hints().to_vec();
         apply(&mut app, FriendUpdate::Destinations(id, dest));
         keys(&mut app, &[PageDown, Enter]);
         assert_eq!(intent(&mut app), FriendIntent::Search(id, vec![]));
@@ -420,12 +460,77 @@ fn one_time_name_check_previews_only_the_pinned_key_and_search_relays() {
             assert_eq!(intent(&mut app), FriendIntent::Search(id, vec![]));
             apply(
                 &mut app,
-                FriendUpdate::Finished(id, "Name checked".into(), vec![]),
+                FriendUpdate::ContactResult(id, target, "Name checked".into(), vec![]),
             );
             assert!(frame(&mut app, 40, 12).contains("Name checked"));
         }
     }
     assert!(app.data.profile.refresh_relays.is_empty());
+}
+
+#[test]
+fn background_checks_keep_the_request_contact_until_the_result_closes() {
+    let mut app = TuiApp::demo();
+    let row = approved(Some("Original"), None);
+    let target = row.id();
+    let mut dest = destinations(None);
+    dest.mode = LookupMode::ProfileOnly;
+    app.data.profile.sources = dest.configured.clone();
+    for (index, summary) in [
+        "Public profile checked",
+        "Profile check failed",
+        "Settings changed",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        app.apply_command(UiCommand::ContactsReplaced(vec![row.clone()]));
+        app.apply_command(UiCommand::ContactsReplaced(vec![row.clone(), contact(3)]));
+        keys(&mut app, &[Char('d'), BackTab, Enter]);
+        let FriendIntent::RefreshName(id, requested, _) = intent(&mut app) else {
+            panic!()
+        };
+        assert_eq!(requested, target);
+        apply(&mut app, FriendUpdate::Destinations(id, dest.clone()));
+        keys(&mut app, &[PageDown, Enter, Char('f'), Down]);
+        assert_eq!(intent(&mut app), FriendIntent::Search(id, vec![]));
+        assert_eq!(app.active_id(), Some(contact(3).id()));
+        app.apply_command(UiCommand::ContactsReplaced(vec![
+            contact(3),
+            approved(Some("Renamed"), None),
+        ]));
+        let update = if index == 2 {
+            FriendUpdate::Failed(id, summary.into(), vec![])
+        } else {
+            FriendUpdate::ContactResult(id, target, summary.into(), vec![])
+        };
+        apply(&mut app, update.clone());
+        keys(&mut app, &[Char('f')]);
+        let result = frame(&mut app, 40, 12);
+        assert!(
+            result.contains(summary) && result.contains("Contact · \"Renamed\""),
+            "{result}"
+        );
+        app.apply_command(UiCommand::ContactsReplaced(vec![contact(3)]));
+        let result = frame(&mut app, 120, 26);
+        assert!(
+            result.contains("Contact #2 no longer active") && !result.contains("Contact 3"),
+            "{result}"
+        );
+        keys(&mut app, &[Esc]);
+        let next = prepare(&mut app, &other_account().npub());
+        apply(&mut app, update);
+        apply(
+            &mut app,
+            FriendUpdate::Failed(next, "Search unavailable".into(), vec![]),
+        );
+        let result = frame(&mut app, 40, 12);
+        assert!(
+            result.contains("Search unavailable") && !result.contains("Contact #2"),
+            "{result}"
+        );
+        keys(&mut app, &[Esc]);
+    }
 }
 
 #[test]
@@ -459,16 +564,6 @@ fn name_status_distinguishes_stale_and_confirmed_results_under_a_local_alias() {
     app.apply_command(UiCommand::ContactsReplaced(vec![contact(2)]));
     keys(&mut app, &[Char('d')]);
     assert!(!frame(&mut app, 120, 26).contains("Check name once"));
-}
-
-fn other_account() -> crate::domain::identity::AccountId {
-    crate::domain::identity::AccountId::from_public_key(
-        nostr::key::PublicKey::from_hex(
-            "3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d",
-        )
-        .unwrap(),
-    )
-    .unwrap()
 }
 
 #[test]
@@ -599,16 +694,37 @@ fn alias_and_address_status_do_not_change_unread_or_copy_target() {
     apply(&mut app, FriendUpdate::Destinations(id, dest));
     keys(&mut app, &[PageDown, Enter]);
     assert_eq!(intent(&mut app), FriendIntent::Search(id, vec![]));
+    keys(&mut app, &[Char('f'), Up]);
+    assert_eq!(app.active_id(), Some(contact(3).id()));
     app.apply_command(UiCommand::ContactsReplaced(vec![
         contact(3),
-        approved(None, None),
+        approved(Some("Amy"), None),
     ]));
     apply(
         &mut app,
-        FriendUpdate::Finished(id, "Warning: address reassigned".into(), vec![]),
+        FriendUpdate::ContactResult(
+            id,
+            contact_id,
+            "amy@example.org reassigned from contact #2".into(),
+            vec!["Removal verified after write error.".into()],
+        ),
     );
-    assert!(frame(&mut app, 40, 12).contains("address reassigned"));
-    assert_eq!(app.data.contacts[1].label(), account_id().npub());
+    keys(&mut app, &[Char('f')]);
+    let warning = frame(&mut app, 40, 12).replace('│', "");
+    assert!(warning.contains("amy@example.org reassigned from contact #2"));
+    assert!(
+        warning.contains("Contact · \"Amy\"") && warning.contains("verified after write error")
+    );
+    assert!(!warning.contains("Contact 3"));
+    app.apply_command(UiCommand::ContactsReplaced(vec![
+        contact(3),
+        approved(Some("Renamed"), None),
+    ]));
+    assert!(frame(&mut app, 120, 26).contains("Contact · \"Renamed\""));
+    app.apply_command(UiCommand::ContactsReplaced(vec![contact(3)]));
+    let warning = frame(&mut app, 40, 12).replace('│', "");
+    assert!(warning.contains("amy@example.org reassigned from contact #2"));
+    assert!(!warning.contains("Contact ·") && !warning.contains("Contact 3"));
 }
 
 #[test]

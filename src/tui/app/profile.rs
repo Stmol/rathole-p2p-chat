@@ -10,7 +10,7 @@ use crate::{
     tui::components::{
         form::Viewport,
         profile::ProfileProps,
-        state::profile::{Control, Page, ProfileState, PublicationDraft},
+        state::profile::{Control, Notice, Page, ProfileState, PublicationDraft},
     },
 };
 
@@ -106,7 +106,7 @@ impl TuiApp {
                         _ => unreachable!("only name editors accept text"),
                     };
                     match result {
-                        Ok(notice) => state.notice = notice,
+                        Ok(notice) => state.notice = notice.map(Notice::Message),
                         Err(SecretInput) => *state = ProfileState::new(Page::UnsafeName),
                     }
                 }
@@ -161,7 +161,7 @@ impl TuiApp {
             }
             (Page::Daily(relays), Some(ReviewDaily)) => {
                 if relays.is_empty() {
-                    state.notice = Some("Select a search relay first.");
+                    state.notice = Some("Select a search relay first.".into());
                     return;
                 }
                 ProfileIntent::ReviewRefresh(RefreshId(next()), relays.clone())
@@ -179,9 +179,9 @@ impl TuiApp {
                 ProfileIntent::HoldReview
             }
             (Page::Home | Page::Share(_), Some(Copy)) => ProfileIntent::Copy(next()),
-            (Page::Name { editor, .. }, Some(Save | SaveAndPublish)) => {
+            (Page::Name { editor, .. }, Some(Save | Publish)) => {
                 let Ok(name) = Alias::new(editor.text().into()) else {
-                    state.notice = Some("Enter a nonblank local name");
+                    state.notice = Some("Enter a nonblank local name".into());
                     return;
                 };
                 ProfileIntent::Save(next(), name)
@@ -193,7 +193,7 @@ impl TuiApp {
             }
             (Page::Share(hints), Some(ReviewShare)) => {
                 if hints.is_empty() {
-                    state.notice = Some("Select a public hint first");
+                    state.notice = Some("Select a public hint first".into());
                     return;
                 }
                 ProfileIntent::ReviewShare(ShareId(next()), hints.clone())
@@ -227,7 +227,7 @@ impl TuiApp {
                 let choice = match draft.choice() {
                     Ok(choice) => choice,
                     Err(message) => {
-                        state.notice = Some(message);
+                        state.notice = Some(message.into());
                         state.scroll = None;
                         return;
                     }
@@ -298,7 +298,7 @@ impl TuiApp {
                     }
                     *state = ProfileState::new(Page::Home);
                     if !blocked {
-                        state.notice = Some("Profile changed. Review again.");
+                        state.notice = Some("Profile changed. Review again.".into());
                     }
                 } else if matches!(state.page, Page::Home | Page::Name { .. }) {
                     state.selected = state
@@ -313,7 +313,7 @@ impl TuiApp {
         };
         if let ReviewUnavailable(message) = update {
             *state = ProfileState::new(Page::Home);
-            state.notice = Some(message);
+            state.notice = Some(message.into());
             return;
         }
         // A completed preview remains revocable while awaiting the user,
@@ -326,11 +326,15 @@ impl TuiApp {
                 _ => state.pending.as_ref().and_then(ProfileIntent::request_id),
             };
             if current == Some(id) {
+                if matches!(state.pending, Some(ProfileIntent::ReviewPublication(..))) {
+                    *state = preparation_failed(message);
+                    return;
+                }
                 if state.page.review() {
                     *state = ProfileState::new(Page::Home);
                 }
                 state.pending = None;
-                state.notice = Some(message);
+                state.notice = Some(message.into());
             }
             return;
         }
@@ -340,7 +344,10 @@ impl TuiApp {
         let notice = match (update, pending) {
             (Saved(id), ProfileIntent::Save(expected, name)) if id == *expected => {
                 if matches!(state.page, Page::Name { welcome: true, .. }) {
-                    self.overlay.profile = (state.selected == 1).then(|| publication(Some(name)));
+                    let controls = state.controls(&self.data.profile);
+                    self.overlay.profile = (controls.get(state.selected)
+                        == Some(&Control::Publish))
+                    .then(|| publication(Some(name)));
                     return;
                 }
                 "Local name saved"
@@ -360,7 +367,7 @@ impl TuiApp {
             {
                 if &relays != selected {
                     *state = ProfileState::new(Page::Home);
-                    state.notice = Some("Destinations changed. Review again.");
+                    state.notice = Some("Destinations changed. Review again.".into());
                     self.pending_effect = Some(UiEffect::Profile(ProfileIntent::Cancel));
                     return;
                 }
@@ -394,8 +401,7 @@ impl TuiApp {
                         .map(|profile| profile.display_name.as_str())
                         != choice.name.as_ref().map(|(name, _)| name.as_str())
                 {
-                    *state = ProfileState::new(Page::Home);
-                    state.notice = Some("Publication changed. Review again.");
+                    *state = preparation_failed("Publication changed.");
                     self.pending_effect = Some(UiEffect::Profile(ProfileIntent::Cancel));
                     return;
                 }
@@ -405,8 +411,14 @@ impl TuiApp {
             _ => return,
         };
         *state = ProfileState::new(Page::Home);
-        state.notice = Some(notice);
+        state.notice = Some(notice.into());
     }
+}
+
+fn preparation_failed(reason: &'static str) -> ProfileState {
+    let mut state = ProfileState::new(Page::Home);
+    state.notice = Some(Notice::PreparationFailed(reason));
+    state
 }
 
 fn publication(name: Option<&Alias>) -> ProfileState {

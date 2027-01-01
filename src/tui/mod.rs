@@ -278,9 +278,15 @@ fn queue_failure(effect: UiEffect, full: bool) -> UiCommand {
             contact_id,
             message: failure!("Send").into(),
         },
-        UiEffect::RemoveContact(_) => UiCommand::ShowStatus(failure!("Remove contact").into()),
-        UiEffect::RemoveDevice(_) => UiCommand::ShowStatus(failure!("Remove device").into()),
-        UiEffect::RetryContact(_) => UiCommand::ShowStatus(failure!("Reconnect").into()),
+        UiEffect::RemoveContact(id) => {
+            UiCommand::ContactStatus(id, failure!("Remove contact").into())
+        }
+        UiEffect::RemoveDevice(grant) => {
+            UiCommand::ContactStatus(grant.contact, failure!("Remove device").into())
+        }
+        UiEffect::RetryContact(grant) => {
+            UiCommand::ContactStatus(grant.contact, failure!("Reconnect").into())
+        }
     }
 }
 
@@ -299,6 +305,16 @@ mod tests {
             "npub1uy8jwk0rr09dmnx3p5fnx7ggkq0ks59kh83j0nl4zlgzkq7uz8fs08laer",
         )
         .expect("valid demo account")
+    }
+
+    pub(super) fn other_account() -> crate::domain::identity::AccountId {
+        crate::domain::identity::AccountId::from_public_key(
+            nostr::key::PublicKey::from_hex(
+                "3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d",
+            )
+            .unwrap(),
+        )
+        .unwrap()
     }
 
     pub(super) fn profile() -> crate::domain::account_profile::ProfileView {

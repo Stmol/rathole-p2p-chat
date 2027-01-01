@@ -353,7 +353,9 @@ async fn named_approval_loses_its_badge_on_restart_or_outage_and_never_follows_r
         })
         .await
         .unwrap();
-        assert!(matches!(app.result(), Update::Finished(..)));
+        assert!(
+            matches!(app.result(), Update::ContactResult(_, target, _, _) if target == grant.contact)
+        );
         let rows = app.session.contacts.views();
         assert_eq!(rows[0].public_name.as_ref().map(Alias::as_str), expected);
         assert_eq!(rows[0].address, unavailable);
@@ -386,7 +388,9 @@ async fn named_approval_loses_its_badge_on_restart_or_outage_and_never_follows_r
     assert!(app.commands.try_recv().is_err());
     app.start_search(Intent::Refresh(FriendId(1), id)).await;
     app.answer(&server, &roster).await;
-    assert!(matches!(app.result(), Update::Finished(_, text, _) if text.contains("Already added")));
+    assert!(
+        matches!(app.result(), Update::ContactResult(_, target, text, _) if target == id && text.contains("Already added"))
+    );
     assert_eq!(app.session.contacts.views()[0].address, unavailable);
     for attempt in [2, 4] {
         app.session.friend.resolver = Some(FixtureResolver::Mapping(key));
@@ -395,7 +399,9 @@ async fn named_approval_loses_its_badge_on_restart_or_outage_and_never_follows_r
         timeout(LIMIT, async { tokio::join!(app.collect(), serve()) })
             .await
             .unwrap();
-        assert!(matches!(app.result(), Update::Finished(..)));
+        assert!(
+            matches!(app.result(), Update::ContactResult(_, target, text, _) if target == id && text.contains("Address verified"))
+        );
         assert_eq!(app.session.contacts.views()[0].address, verified);
         if attempt == 2 {
             app.session.friend.resolver = Some(FixtureResolver::Timeout);
@@ -403,7 +409,9 @@ async fn named_approval_loses_its_badge_on_restart_or_outage_and_never_follows_r
             tokio::time::pause();
             app.collect().await;
             tokio::time::resume();
-            assert!(matches!(app.result(), Update::Failed(..)));
+            assert!(
+                matches!(app.result(), Update::ContactResult(_, target, text, _) if target == id && text.contains("Verification unavailable"))
+            );
             assert_eq!(app.session.contacts.views()[0].address, unavailable);
         }
     }
@@ -447,9 +455,11 @@ async fn named_approval_loses_its_badge_on_restart_or_outage_and_never_follows_r
             _ = server.listener.accept() => panic!("followed changed mapping"),
             result = timeout(LIMIT, app.collect()) => result.unwrap(),
         }
-        let Update::Finished(_, text, _) = app.result() else {
+        let Update::ContactResult(active, affected, text, _) = app.result() else {
             panic!("missing reassignment warning")
         };
+        assert_eq!((active, affected), (FriendId(request), id));
+        assert!(!text.contains("Amy"));
         assert!(
             text.contains("reassigned")
                 && text.contains(name)
@@ -492,7 +502,7 @@ async fn source_failures_report_partial_coverage_and_never_grant_access() {
         })
         .await
         .unwrap();
-        let Update::Failed(_, message, lines) = app.result() else {
+        let Update::DeviceListUnavailable(_, message, lines) = app.result() else {
             panic!("unexpected approval")
         };
         assert!(lines.iter().any(|line| line.contains(status)));

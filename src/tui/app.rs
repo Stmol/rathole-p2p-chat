@@ -93,6 +93,8 @@ pub(crate) enum UiCommand {
     ClearChat(ContactId),
     /// Shows a transient status message in the footer.
     ShowStatus(String),
+    /// Resolve the label from committed rows, independently of selection.
+    ContactStatus(ContactId, String),
     /// An unsuccessful edit requiring explicit dismissal.
     SettingsError(String),
     /// The saved policy is no longer known and cannot be edited in this session.
@@ -128,6 +130,21 @@ pub(crate) enum UiCommand {
     },
 }
 
+#[derive(Debug)]
+struct Status {
+    contact: Option<ContactId>,
+    message: String,
+}
+
+impl From<&str> for Status {
+    fn from(message: &str) -> Self {
+        Self {
+            contact: None,
+            message: message.to_owned(),
+        }
+    }
+}
+
 /// Mutable TUI application state and the component composition boundary.
 ///
 /// Holds both the shared application data and the local presentation state that
@@ -143,7 +160,7 @@ pub struct TuiApp {
     /// Immutable presentation preset used by every renderer.
     config: UiConfig,
     /// Transient footer status text.
-    status: Option<String>,
+    status: Option<Status>,
     /// One effect waiting to be dispatched by the outer TUI loop.
     pending_effect: Option<UiEffect>,
     /// Sidebar-local selection and animation state.
@@ -193,9 +210,8 @@ impl TuiApp {
         &self.config
     }
 
-    #[cfg(test)]
     pub(crate) fn status(&self) -> Option<&str> {
-        self.status.as_deref()
+        self.status.as_ref().map(|status| status.message.as_str())
     }
 
     pub(crate) fn take_effect(&mut self) -> Option<UiEffect> {
@@ -325,9 +341,18 @@ impl TuiApp {
             sidebar_tab: self.sidebar.tab,
             focus: self.focus,
             chat_mode: self.chat.mode,
-            status: self
+            contact_label: self
                 .status
-                .as_deref()
+                .as_ref()
+                .and_then(|status| status.contact)
+                .map(|id| {
+                    self.contact(id).map_or_else(
+                        || format!("Contact #{}", id.get()),
+                        ContactView::compact_label,
+                    )
+                }),
+            status: self
+                .status()
                 .or_else(draft_hint)
                 .or(self
                     .overlay
@@ -349,11 +374,21 @@ impl TuiApp {
     }
 
     pub(crate) fn overlay_props(&self) -> OverlayProps<'_> {
+        let overlay = self.overlay.overlay.as_ref();
+        let contact = match overlay {
+            Some(Overlay::Confirm { action, .. }) => match action {
+                MenuAction::RemoveContact(id) | MenuAction::ClearChat(id) => self.contact(*id),
+                MenuAction::RemoveDevice(grant, _) => self.contact(grant.contact),
+                _ => None,
+            },
+            _ => None,
+        };
         OverlayProps {
             focus: self.focus,
             sidebar_tab: self.sidebar.tab,
             transport_mode: self.data.transport_mode,
-            overlay: self.overlay.overlay.as_ref(),
+            overlay,
+            contact,
         }
     }
 
@@ -524,6 +559,10 @@ impl TuiApp {
 
     fn active_contact(&self) -> Option<&ContactView> {
         props::selected_contact(&self.data, self.sidebar.contact_index)
+    }
+
+    fn contact(&self, id: ContactId) -> Option<&ContactView> {
+        self.data.contacts.iter().find(|row| row.id() == id)
     }
 
     fn active_relay(&self) -> Option<&super::model::RelayView> {
@@ -866,7 +905,18 @@ impl TuiApp {
         match command {
             UiCommand::Profile(update) => self.apply_profile(update),
             UiCommand::Friend(update) => self.apply_friend(update),
-            UiCommand::ShowStatus(message) => self.status = Some(message),
+            UiCommand::ShowStatus(message) => {
+                self.status = Some(Status {
+                    contact: None,
+                    message,
+                })
+            }
+            UiCommand::ContactStatus(id, message) => {
+                self.status = Some(Status {
+                    contact: Some(id),
+                    message,
+                });
+            }
             UiCommand::SettingsBlocked(message) => {
                 self.data.transport_mode =
                     TransportMode::Blocked(self.data.transport_mode.active());
@@ -911,7 +961,10 @@ impl TuiApp {
                     } else {
                         "Saved"
                     };
-                    self.status = Some(format!("{scope}: {}", transport_mode.active().as_str()));
+                    self.status = Some(Status {
+                        contact: None,
+                        message: format!("{scope}: {}", transport_mode.active().as_str()),
+                    });
                 }
                 self.data.transport_mode = transport_mode;
                 self.clamp_relay_selection();
@@ -958,8 +1011,9 @@ impl TuiApp {
                     drafts.rejected();
                     drafts.has_saved()
                 });
-                self.status = Some(
-                    if saved
+                self.status = Some(Status {
+                    contact: Some(contact_id),
+                    message: if saved
                         && self.focus == Panel::Chat
                         && self.chat.mode == ChatMode::Insert
                         && self.active_id() == Some(contact_id)
@@ -968,7 +1022,7 @@ impl TuiApp {
                     } else {
                         message
                     },
-                );
+                });
             }
             UiCommand::IncomingMessage {
                 contact_id,
@@ -1125,11 +1179,11 @@ impl TuiApp {
         }
         match state {
             ContactConnectionState::Connecting => {
-                self.status = Some("Checking device connections".to_owned());
+                self.status = Some("Checking device connections".into());
                 return;
             }
             ContactConnectionState::NotConnected => {
-                self.status = Some("No device is connected".to_owned());
+                self.status = Some("No device is connected".into());
                 return;
             }
             ContactConnectionState::Connected => {}
@@ -1159,7 +1213,7 @@ fn log_ui_command_applied(command: &UiCommand) {
         UiCommand::ClearChat(contact_id) => {
             ("ui_command_clear_chat_applied", contact_log(*contact_id))
         }
-        UiCommand::ShowStatus(message) => (
+        UiCommand::ShowStatus(message) | UiCommand::ContactStatus(_, message) => (
             "ui_command_show_status_applied",
             LogFields::default().detail("message_bytes", message.len().to_string()),
         ),

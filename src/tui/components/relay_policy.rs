@@ -1,11 +1,5 @@
 //! Policy explanations shared by relay details and the action menu.
 
-use ratatui::{
-    buffer::Buffer,
-    layout::Rect,
-    widgets::{Paragraph, Widget, Wrap},
-};
-
 use crate::{network::chat::IrohPathMode, tui::model::TransportMode};
 
 pub(super) const HOME_RELAYS: &str = "Enabled rows are home relay choices for this device. It may still contact a disabled relay if it is a peer's home relay.";
@@ -27,27 +21,5 @@ pub(super) fn mode_notice(mode: TransportMode) -> String {
     };
     format!(
         "{DIRECT_LIMITS} LAN multicast shares your public peer ID, local addresses and UDP port. {restart}"
-    )
-}
-
-/// Reserve the actual wrapped rows before giving the remaining space to
-/// the scrolling list. Ratatui's line_count API is behind an unstable feature.
-pub(super) fn notice(text: &str, width: u16) -> (Paragraph<'_>, u16) {
-    let paragraph = Paragraph::new(text).wrap(Wrap { trim: true });
-    let mut buffer = Buffer::empty(Rect::new(
-        0,
-        0,
-        width,
-        u16::try_from(text.split_whitespace().count()).expect("static policy notice"),
-    ));
-    (&paragraph).render(buffer.area, &mut buffer);
-    let rows = buffer
-        .content()
-        .chunks(usize::from(width))
-        .take_while(|row| row.iter().any(|cell| cell.symbol() != " "))
-        .count();
-    (
-        paragraph,
-        u16::try_from(rows).expect("bounded by notice height"),
     )
 }

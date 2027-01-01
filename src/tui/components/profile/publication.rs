@@ -1,4 +1,5 @@
 //! Read-only publication documents. Only a device list has an import window.
+use super::PUBLISH_PROFILE;
 use crate::{
     domain::account_profile::{
         Kind, ProfileView, PublicationPreview, PublicationTargets, RelayStatus, Renewal, Retry,
@@ -6,6 +7,24 @@ use crate::{
     tui::components::form::{Document, date},
 };
 use ratatui::style::Style;
+
+pub(super) const RECEIPTS: &str =
+    "Receipts cannot guarantee indexing,\nreplication or chat reachability.";
+
+pub(super) fn routes(doc: &mut Document, normal: Style, muted: Style) {
+    doc.push(
+        "Relays → Nostr · Add a relay if needed\nand enable Publish for that relay.",
+        muted,
+    );
+    doc.push(
+        "Public name · Choose a relay that\naccepts and indexes public profiles.",
+        normal,
+    );
+    doc.push(
+        "Device list · Separately pick a relay\nfriends can query by key.",
+        normal,
+    );
+}
 
 pub(super) fn label(kind: Kind) -> &'static str {
     match kind {
@@ -119,6 +138,9 @@ pub(super) fn summary(doc: &mut Document, view: &ProfileView, warning: Style, mu
             ),
             warning,
         );
+        if status.renewal != Renewal::Current && view.publication_pause.is_none() {
+            doc.push(&format!("Renew via {PUBLISH_PROFILE}."), muted);
+        }
     } else {
         doc.push("Device list · Off", muted);
     }
@@ -129,7 +151,8 @@ pub(super) fn details(doc: &mut Document, view: &ProfileView, normal: Style, mut
         return;
     }
     let paused = view.publication_pause.is_some();
-    doc.push("Relay receipts do not guarantee search visibility.", muted);
+    doc.push(RECEIPTS, muted);
+    doc.push("Closing Profile keeps approvals.", muted);
     if let Some(status) = &view.metadata {
         doc.push(label(Kind::Metadata), normal.bold());
         status_rows(doc, &status.targets, paused, normal, muted);

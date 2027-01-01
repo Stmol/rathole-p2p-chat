@@ -19,6 +19,13 @@ pub(crate) struct CandidateRow {
     pub label: String,
 }
 
+pub(crate) enum ResultContext {
+    General,
+    NameSearch,
+    DeviceListUnavailable,
+    Contact(ContactId),
+}
+
 pub(crate) enum Page {
     Input(TextEditor),
     Details(ContactId),
@@ -41,7 +48,7 @@ pub(crate) enum Page {
         confirmation: Option<KeyConfirmation>,
     },
     Committing,
-    Result(String, Vec<String>),
+    Result(ResultContext, String, Vec<String>),
 }
 impl Page {
     pub fn candidates(rows: Vec<Candidate>, sources: Vec<String>) -> Self {
@@ -78,7 +85,9 @@ impl Page {
 
     pub fn target(&self) -> Option<ContactId> {
         match self {
-            Self::Details(id) | Self::Alias(id, ..) => Some(*id),
+            Self::Details(id)
+            | Self::Alias(id, ..)
+            | Self::Result(ResultContext::Contact(id), ..) => Some(*id),
             Self::Review { preview, .. } => match preview.action {
                 ApprovalAction::Add => None,
                 ApprovalAction::Link(id)
@@ -123,6 +132,9 @@ impl Control {
 
 pub(crate) struct FriendState {
     pub id: FriendId,
+    /// A generic failure can arrive after the initiating page closed or
+    /// while the user is chatting with another friend.
+    request_contact: Option<ContactId>,
     pub page: Page,
     pub selected: usize,
     pub hidden: bool,
@@ -140,6 +152,7 @@ impl FriendState {
     pub fn new(id: FriendId, page: Page) -> Self {
         Self {
             id,
+            request_contact: page.target(),
             page,
             selected: 0,
             hidden: false,
@@ -149,10 +162,19 @@ impl FriendState {
     }
 
     pub fn show(&mut self, page: Page) {
+        self.request_contact = page.target().or(self.request_contact);
         self.page = page;
         self.selected = 0;
         self.viewport = None;
         self.scroll = None;
+    }
+
+    pub fn target(&self) -> Option<ContactId> {
+        if matches!(self.page, Page::Result(..)) {
+            self.request_contact
+        } else {
+            self.page.target()
+        }
     }
 
     pub fn editing(&self) -> bool {

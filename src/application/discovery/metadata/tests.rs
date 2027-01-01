@@ -300,6 +300,69 @@ async fn interactive_first_blocks_minimal_cli_publication_after_stop_and_restart
 }
 
 #[tokio::test]
+async fn withdrawn_destinations_cannot_authorise_replay_after_reopening() {
+    use crate::domain::{
+        nostr::{NostrPolicy, NostrRow},
+        relay::RelaySource,
+    };
+
+    let mut owner = Owner::new();
+    let account = owner.identity.account_id;
+    let (a, first) = LocalRelay::start(account).await;
+    let (b, second) = LocalRelay::start(account).await;
+    let at = Timestamp::from_secs(100);
+    let approved = owner.signed(r#"{"name":"old","display_name":"Боб"}"#, at);
+    let profile = Metadata::parse(account, &serde_json::to_string(&approved).unwrap()).unwrap();
+    let targets = PublicationTargets {
+        relays: vec![first.clone()],
+        retry: Retry::Once,
+    };
+    let initial = owner.repository.load().unwrap();
+    let approved_state = owner
+        .repository
+        .approve_review(&initial, None, Some((&profile, &targets)), at)
+        .unwrap();
+    let attempted = owner
+        .repository
+        .reserve(&approved_state, PublicationKind::Metadata, &first, at)
+        .unwrap();
+    let policy = |publish_first| {
+        NostrPolicy::new(
+            1,
+            vec![
+                NostrRow::new(first.as_str(), RelaySource::User, true, publish_first).unwrap(),
+                NostrRow::new(second.as_str(), RelaySource::User, true, true).unwrap(),
+            ],
+        )
+        .unwrap()
+    };
+    let disabled = owner
+        .repository
+        .restrict_discovery(&attempted, &policy(true), &policy(false))
+        .unwrap();
+    owner
+        .repository
+        .restrict_discovery(&disabled, &policy(false), &policy(true))
+        .unwrap();
+    owner.repository = account::reopen(&owner.lock).unwrap();
+    let sources = [first, second];
+    let (empty, (), ()) = tokio::join!(
+        owner.review(&sources),
+        a.read(Kind::Metadata, None),
+        b.read(Kind::Metadata, None),
+    );
+    assert!(
+        matches!(empty.result, Err(error) if error.to_string().contains("No complete response"))
+    );
+    let (confirmed, (), ()) = tokio::join!(
+        owner.review(&sources),
+        a.read(Kind::Metadata, None),
+        b.read(Kind::Metadata, Some(&approved)),
+    );
+    assert!(matches!(confirmed.result, Ok(Candidate::Replace { .. })));
+}
+
+#[tokio::test]
 async fn failed_cli_binding_still_prevents_overwrite_on_an_empty_relay() {
     let mut owner = Owner::new();
     let (server, relay) = LocalRelay::start(owner.identity.account_id).await;

@@ -69,8 +69,16 @@ pub(crate) fn contains_encoded_key(text: &str) -> bool {
             })
 }
 
+/// A canonical nprofile can contain just the public key.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PublicIdFormat {
+    Npub,
+    Nprofile,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PublicProfile {
+    format: PublicIdFormat,
     account: AccountId,
     hints: Vec<RelayHint>,
 }
@@ -82,10 +90,7 @@ impl PublicProfile {
             "public profile exceeds {MAX_PROFILE_BYTES} bytes"
         );
         if text.starts_with("npub1") {
-            return Ok(Self {
-                account: AccountId::parse_npub(text)?,
-                hints: vec![],
-            });
+            return Ok(Self::npub(AccountId::parse_npub(text)?));
         }
         ensure!(
             text.starts_with("nprofile1"),
@@ -108,7 +113,11 @@ impl PublicProfile {
             .iter()
             .map(|url| RelayHint::parse(url.as_str()))
             .collect::<Result<Vec<_>>>()?;
-        Self::selected(AccountId::from_public_key(profile.public_key)?, &hints)
+        Self::nprofile(AccountId::from_public_key(profile.public_key)?, hints)
+    }
+
+    pub(crate) fn format(&self) -> PublicIdFormat {
+        self.format
     }
 
     pub fn account(&self) -> AccountId {
@@ -119,6 +128,21 @@ impl PublicProfile {
     }
 
     pub(crate) fn selected(account: AccountId, hints: &[RelayHint]) -> Result<Self> {
+        if hints.is_empty() {
+            return Ok(Self::npub(account));
+        }
+        Self::nprofile(account, hints.to_vec())
+    }
+
+    fn npub(account: AccountId) -> Self {
+        Self {
+            format: PublicIdFormat::Npub,
+            account,
+            hints: vec![],
+        }
+    }
+
+    fn nprofile(account: AccountId, hints: Vec<RelayHint>) -> Result<Self> {
         ensure!(hints.len() <= MAX_RELAYS, "too many nprofile hints");
         for (index, hint) in hints.iter().enumerate() {
             ensure!(
@@ -127,13 +151,14 @@ impl PublicProfile {
             );
         }
         Ok(Self {
+            format: PublicIdFormat::Nprofile,
             account,
-            hints: hints.to_vec(),
+            hints,
         })
     }
 
     pub(crate) fn encode(&self) -> Result<String> {
-        if self.hints.is_empty() {
+        if self.format == PublicIdFormat::Npub {
             return Ok(self.account.npub());
         }
         let relays = self

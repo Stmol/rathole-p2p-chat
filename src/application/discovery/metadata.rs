@@ -255,7 +255,10 @@ async fn candidate(
         && snapshot
             .discovery
             .publication(PublicationKind::Metadata)
-            .is_some_and(|job| job.event_json() == cache.metadata().json())
+            .is_some_and(|job| {
+                job.targets.iter().any(|target| target.enabled)
+                    && job.event_json() == cache.metadata().json()
+            })
         && barriers
             .iter()
             .any(|e| e.event().id == cache.metadata().id())

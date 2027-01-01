@@ -74,6 +74,8 @@ pub(crate) struct DetailsProps<'a> {
 
 /// Data required to render the footer hint or status line.
 pub(crate) struct FooterProps<'a> {
+    /// Identifies the subject of a notice even while another chat has focus.
+    pub contact_label: Option<String>,
     pub sidebar_tab: SidebarTab,
     /// Current panel focus.
     pub focus: Panel,
@@ -85,6 +87,8 @@ pub(crate) struct FooterProps<'a> {
 
 /// Data required to render an overlay above the current frame.
 pub(crate) struct OverlayProps<'a> {
+    /// Contact bound to the pending confirmation.
+    pub contact: Option<&'a ContactView>,
     /// Panel that opened the overlay.
     pub focus: Panel,
     /// Sidebar tab, which selects the menu label set.
