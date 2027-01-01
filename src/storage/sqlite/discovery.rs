@@ -1,7 +1,6 @@
 //! Discovery evidence cannot grant chat permission or authorise publication.
 //! Each kind retains its own generation after opt-out. An active approval
 //! pins the exact signed bytes, independently of any editable profile cache.
-//! Only the roster can be dispatched by the current application.
 
 mod records;
 #[cfg(test)]
@@ -10,7 +9,7 @@ mod writes;
 
 use super::{Repository, Role, Snapshot, evidence, profiles::metadata::Metadata, seconds};
 use crate::{
-    domain::account_profile::Outcome,
+    domain::account_profile::{Kind, Outcome},
     domain::nostr::{MAX_RELAYS, Relay},
     invitation::VerifiedInvitation,
 };
@@ -19,13 +18,6 @@ use nostr::{event::EventId, types::Timestamp};
 use rusqlite::{Connection, params};
 use sha2::{Digest, Sha256};
 use std::time::Duration;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u16)]
-pub(crate) enum Kind {
-    Metadata = nostr::event::Kind::Metadata.as_u16(),
-    Roster = crate::invitation::KIND.as_u16(),
-}
 
 const KINDS: [Kind; 2] = [Kind::Roster, Kind::Metadata];
 
@@ -43,6 +35,12 @@ struct Slot {
 }
 
 impl State {
+    pub(crate) fn has_publication(&self) -> bool {
+        KINDS
+            .into_iter()
+            .any(|kind| self.publication(kind).is_some())
+    }
+
     fn slot(&self, kind: Kind) -> &Slot {
         match kind {
             Kind::Roster => &self.roster,
@@ -245,6 +243,10 @@ pub(crate) struct Reservation {
 }
 
 impl Reservation {
+    pub(crate) fn kind(&self) -> Kind {
+        self.scope.kind
+    }
+
     pub(crate) fn relay(&self) -> &Relay {
         &self.relay
     }
@@ -259,6 +261,10 @@ impl Reservation {
 }
 
 impl Publication {
+    pub(crate) fn event_json(&self) -> &str {
+        &self.event
+    }
+
     pub(crate) fn reservation(&self, relay: &Relay) -> Result<Reservation> {
         let target = self
             .targets

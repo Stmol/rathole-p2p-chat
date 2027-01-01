@@ -216,7 +216,7 @@ impl TuiApp {
                     .overlay
                     .profile
                     .as_ref()
-                    .is_some_and(|state| state.editing())
+                    .is_some_and(|state| state.editing(&self.data.profile))
                     || self
                         .overlay
                         .settings

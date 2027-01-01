@@ -343,7 +343,14 @@ impl Completion {
             .get(&key)
             .map_or(&[][..], Vec::as_slice);
         let selection = observations.select(local, history, name.as_ref(), Timestamp::now())?;
-        book.offline(|db, snapshot| db.remember(snapshot, key, &selection.barriers))?;
+        if key == current.local.account()
+            && let super::metadata::Preflight::Withdraw =
+                super::metadata::check_history(current, &selection.barriers)?
+        {
+            book.stop_publication(crate::domain::account_profile::Kind::Metadata)?;
+            bail!(super::metadata::UNSAFE);
+        }
+        book.remember_history(key, &selection.barriers)?;
         let binding = name
             .map(|name| -> Result<Binding> {
                 let Profile::Matching(proof) = selection.profile? else {

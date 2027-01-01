@@ -10,6 +10,7 @@ use super::{
 };
 use crate::{
     domain::{
+        account_profile::Kind,
         contact::{Alias, ApprovalAction, ApprovalRefusal, ContactKind},
         identity::{AccountId, PeerId},
     },
@@ -221,7 +222,7 @@ impl Repository {
                 }
             }
             // A pending device cannot inherit the prior owner's profile or consent.
-            discovery::invalidate(db, discovery::Kind::Metadata)?;
+            discovery::invalidate(db, Kind::Metadata)?;
             db.execute("DELETE FROM profiles", [])?;
             db.execute("DELETE FROM refresh_relays", [])?;
             db.execute("UPDATE local SET display_name=NULL WHERE id=1", [])?;
@@ -284,7 +285,7 @@ impl Repository {
                 event.ensure_successor(&prior)?;
             }
             // A new signed roster never inherits a previous release decision.
-            discovery::invalidate(db, discovery::Kind::Roster)?;
+            discovery::invalidate(db, Kind::Roster)?;
             schema::save_identity(db, &next)
         })
         .map(drop)

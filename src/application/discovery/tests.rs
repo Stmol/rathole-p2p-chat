@@ -5,7 +5,7 @@ use crate::{
     storage::{ProfileLock, StorageProfile, account},
 };
 use futures_util::{SinkExt, StreamExt};
-use nostr::event::Event;
+use nostr::event::{Event, EventBuilder, FinalizeEvent, Kind};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio_tungstenite::{accept_async, tungstenite::Message};

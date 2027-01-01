@@ -1,4 +1,4 @@
-//! Strict public subset of NIP-19. Parsing does no I/O and authorises no
+//! Public names and a strict subset of NIP-19. Parsing does no I/O and authorises no
 //! lookup. A hint is never a substitute for an authenticated account.
 
 use anyhow::{Result, anyhow, ensure};
@@ -8,6 +8,7 @@ use nostr::{
 };
 
 use super::{
+    contact::Alias,
     identity::AccountId,
     nostr::{MAX_RELAYS, RelayHint},
 };
@@ -27,6 +28,21 @@ pub fn has_secret_prefix(text: &str) -> bool {
 pub fn contains_secret(text: &str) -> bool {
     text.char_indices()
         .any(|(index, _)| has_secret_prefix(&text[index..]))
+}
+
+/// A public label can neither disclose pasted key material nor impersonate
+/// the hexadecimal transport identity hidden by the application.
+pub(crate) fn public_name(value: String) -> Result<Alias> {
+    let label = Alias::new(value)?;
+    let text = label.as_str();
+    ensure!(
+        !contains_secret(text)
+            && !text
+                .split(|c: char| !c.is_ascii_hexdigit())
+                .any(|run| run.len() >= 64),
+        "public names cannot contain keys"
+    );
+    Ok(label)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

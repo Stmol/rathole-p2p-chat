@@ -4,7 +4,10 @@ use super::*;
 use crate::tui::app::form_tests::{frame, keys};
 use crate::{
     domain::{
-        account_profile::{ProfileUpdate::*, PublicationPreview},
+        account_profile::{
+            DevicePreview, Kind, MetadataPreview, ProfileUpdate::*, PublicationChoice,
+            PublicationPreview, PublicationTargets,
+        },
         nostr::{Relay, RelayHint},
         profile::PublicProfile,
     },
@@ -26,6 +29,26 @@ fn intent(app: &mut TuiApp) -> ProfileIntent {
         panic!("expected profile effect")
     };
     intent
+}
+
+fn preview(choice: PublicationChoice) -> PublicationPreview {
+    PublicationPreview {
+        npub: account_id().npub(),
+        devices: choice.devices.as_ref().map(|_| DevicePreview {
+            active: 2,
+            withdrawn: 1,
+            revision: 7,
+            expires_at: 2_000_000_000,
+        }),
+        metadata: choice.name.as_ref().map(|(name, _)| MetadataPreview {
+            name: Some("existing".into()),
+            display_name: name.as_str().into(),
+            previous_display_name: Some("Original".into()),
+            incomplete: vec![Relay::saved("wss://read.example.org").unwrap()],
+            preserved: "about, nip05, 2 tags".into(),
+        }),
+        choice,
+    }
 }
 
 #[test]
@@ -134,16 +157,13 @@ fn background_revocation_dismisses_only_the_matching_ready_review() {
     let id = RequestId(7);
     let hint = RelayHint::parse("wss://public.example.org/").unwrap();
     let share = PublicProfile::selected(account_id(), &[hint]).unwrap();
-    let publication = PublicationPreview {
-        npub: account_id().npub(),
-        active: 1,
-        withdrawn: 0,
-        revision: 1,
-        expires_at: 2_000_000_000,
-        relays: vec![Relay::saved("wss://relay.example.org").unwrap()],
-        retry: Retry::Once,
-        disclosure: "Public roster",
-    };
+    let publication = preview(PublicationChoice {
+        name: None,
+        devices: Some(PublicationTargets {
+            relays: vec![Relay::saved("wss://relay.example.org").unwrap()],
+            retry: Retry::Once,
+        }),
+    });
     for (page, confirm) in [
         (Page::ShareReview(ShareId(id), share), "y Copy nprofile"),
         (Page::PublishReview(PublishId(id), publication), "y Publish"),
@@ -213,22 +233,25 @@ fn setup_opt_in_requires_separate_review_and_reflow_restarts_disclosure() {
     };
     apply(&mut app, Saved(id));
     assert_eq!(app.take_effect(), None);
-    keys(&mut app, &[Enter, Tab, Tab, Enter]);
-    let ProfileIntent::ReviewPublication(id, relays, Retry::Once) = intent(&mut app) else {
+    let text = frame(&mut app, 40, 12);
+    assert!(
+        text.contains("[ ] Public name") && text.contains("[ ] Device list"),
+        "{text}"
+    );
+    keys(&mut app, &[Tab, Enter, Tab, Enter, Tab, Tab, Enter]);
+    let ProfileIntent::ReviewPublication(id, choice, sources) = intent(&mut app) else {
         panic!()
     };
-    assert_eq!(relays, targets);
-    let preview = PublicationPreview {
-        npub: account_id().npub(),
-        active: 2,
-        withdrawn: 1,
-        revision: 7,
-        expires_at: 2_000_000_000,
-        relays,
-        retry: Retry::Once,
-        disclosure: "Publishing links current and withdrawn device identifiers to this account. Stopping publication cannot delete retained copies.",
-    };
-    apply(&mut app, PublicationReady(id, preview));
+    assert!(sources.is_empty());
+    assert!(choice.name.is_none());
+    assert_eq!(
+        choice.devices,
+        Some(PublicationTargets {
+            relays: targets,
+            retry: Retry::Once
+        })
+    );
+    apply(&mut app, PublicationReady(id, preview(choice.clone())));
     keys(&mut app, &[Char('y')]);
     assert_eq!(app.take_effect(), None);
     keys(&mut app, &[PageDown]);
@@ -252,8 +275,162 @@ fn setup_opt_in_requires_separate_review_and_reflow_restarts_disclosure() {
     keys(&mut app, &[Char('y')]);
     assert_eq!(
         intent(&mut app),
-        ProfileIntent::ConfirmPublication(id, targets, Retry::Once)
+        ProfileIntent::ConfirmPublication(id, choice)
     );
+}
+
+#[test]
+fn owner_checks_only_name_sources_and_approves_both_events_in_one_review() {
+    let mut app = TuiApp::demo();
+    let read = Relay::saved("wss://read.example.org").unwrap();
+    let write = Relay::saved("wss://name.example.org").unwrap();
+    let devices = Relay::saved("wss://devices.example.org").unwrap();
+    app.data.profile.sources = vec![read.clone()];
+    app.data.profile.targets = vec![write.clone(), devices.clone()];
+    app.data.profile.name = Some(Alias::new("Bob".into()).unwrap());
+
+    keys(&mut app, &[Char('p'), BackTab, Enter, BackTab, Enter]);
+    assert!(frame(&mut app, 40, 12).contains("Select a public name or device list"));
+    keys(&mut app, &[Tab, Enter, Tab, Enter, Tab, Char('!')]);
+    assert!(frame(&mut app, 40, 12).contains("Public draft · Bob!"));
+    keys(
+        &mut app,
+        &[
+            Enter, Enter, Tab, Tab, Enter, Tab, Tab, Enter, Tab, Tab, Enter,
+        ],
+    );
+    let text = frame(&mut app, 80, 24);
+    assert!(text.contains(read.as_str()) && text.contains(write.as_str()));
+    assert!(!text.contains(devices.as_str()) && text.contains("y Check profile"));
+    keys(&mut app, &[Enter]);
+    assert_eq!(app.take_effect(), None);
+    keys(&mut app, &[PageDown, Char('y')]);
+    let ProfileIntent::ReviewPublication(id, choice, sources) = intent(&mut app) else {
+        panic!()
+    };
+    assert_eq!(sources, [read.clone(), write.clone()]);
+    assert_eq!(
+        choice.name,
+        Some((
+            Alias::new("Bob!".into()).unwrap(),
+            PublicationTargets {
+                relays: vec![write.clone()],
+                retry: Retry::RetryTransient,
+            }
+        ))
+    );
+    assert_eq!(
+        choice.devices,
+        Some(PublicationTargets {
+            relays: vec![devices.clone()],
+            retry: Retry::Once,
+        })
+    );
+    assert_eq!(app.data.profile.name.as_ref().unwrap().as_str(), "Bob");
+    apply(&mut app, PublicationReady(id, preview(choice.clone())));
+    let text = frame(&mut app, 90, 40);
+    for expected in [
+        "Previous display_name · \"Original\"",
+        "display_name · \"Bob!\"",
+        "name · \"existing\"",
+        "about, nip05, 2 tags",
+        "Incomplete checks",
+        read.as_str(),
+        write.as_str(),
+        "two transient retries",
+        "Active 2 · Withdrawn 1",
+        devices.as_str(),
+        "No retries",
+    ] {
+        assert!(text.contains(expected), "{expected} missing from {text}");
+    }
+    keys(&mut app, &[Char('y'), PageDown, Char('y')]);
+    assert_eq!(app.take_effect(), None);
+    keys(&mut app, &[PageDown, PageDown, PageDown, Enter]);
+    assert_eq!(app.take_effect(), None);
+    keys(&mut app, &[Char('y'), Char('y')]);
+    assert_eq!(
+        intent(&mut app),
+        ProfileIntent::ConfirmPublication(id, choice)
+    );
+}
+
+#[test]
+fn public_draft_rejects_key_material_and_discarded_checks_cannot_resume() {
+    let mut app = TuiApp::demo();
+    app.data.profile.targets = vec![Relay::saved("wss://name.example.org").unwrap()];
+    let edit = [Char('p'), BackTab, Enter, Enter, Tab, Tab];
+    for input in ["embedded:NSEC1example", crate::tui::tests::ENDPOINT] {
+        keys(&mut app, &edit);
+        app.update(Action::Paste(input.into()));
+        let text = frame(&mut app, 40, 12);
+        assert!(text.contains("Name entry blocked") && !text.contains(input));
+        keys(&mut app, &[Tab, Enter, Char('y'), Esc]);
+        assert_eq!(app.take_effect(), None);
+    }
+    keys(&mut app, &edit);
+    keys(
+        &mut app,
+        &[
+            Char('Ю'),
+            Enter,
+            Enter,
+            Tab,
+            Tab,
+            Enter,
+            PageDown,
+            Char('y'),
+        ],
+    );
+    let ProfileIntent::ReviewPublication(id, choice, _) = intent(&mut app) else {
+        panic!()
+    };
+    assert!(choice.devices.is_none());
+    keys(&mut app, &[Esc]);
+    assert_eq!(intent(&mut app), ProfileIntent::Cancel);
+    apply(&mut app, PublicationReady(id, preview(choice)));
+    assert!(!app.overlay_open());
+    assert!(app.data.profile.name.is_none());
+}
+
+#[test]
+fn partial_preview_cannot_approve_a_subset_or_a_stale_request() {
+    let mut app = TuiApp::demo();
+    app.data.profile.targets = vec![Relay::saved("wss://a.example.org").unwrap()];
+    keys(
+        &mut app,
+        &[
+            Char('p'),
+            BackTab,
+            Enter,
+            Enter,
+            Tab,
+            Enter,
+            Tab,
+            Char('A'),
+            Enter,
+            Enter,
+            Tab,
+            Tab,
+            Enter,
+            Tab,
+            Tab,
+            Enter,
+            PageDown,
+            Char('y'),
+        ],
+    );
+    let ProfileIntent::ReviewPublication(id, choice, _) = intent(&mut app) else {
+        panic!()
+    };
+    assert!(choice.name.is_some() && choice.devices.is_some());
+    let mut incomplete = preview(choice);
+    incomplete.metadata = None;
+    apply(&mut app, PublicationReady(id, incomplete));
+    assert_eq!(intent(&mut app), ProfileIntent::Cancel);
+    assert!(frame(&mut app, 40, 12).contains("Publication changed"));
+    keys(&mut app, &[PageDown, Char('y')]);
+    assert_eq!(app.take_effect(), None);
 }
 
 #[test]
@@ -276,6 +453,67 @@ fn no_targets_and_resize_prompt_cannot_prepare_or_confirm() {
         ),
         Action::Noop
     );
+}
+
+#[test]
+fn name_status_and_stop_are_independent_of_the_device_list_on_the_same_relay() {
+    use crate::domain::account_profile::{
+        Coverage, MetadataStatus, Outcome, RelayStatus, Renewal, Status,
+    };
+    let mut app = TuiApp::demo();
+    let relay = Relay::saved("wss://both.example.org").unwrap();
+    let accepted = RelayStatus {
+        relay: relay.clone(),
+        enabled: true,
+        attempts: 1,
+        outcome: Outcome::Accepted,
+        due: None,
+    };
+    app.data.profile.name = Some(Alias::new("Private".into()).unwrap());
+    app.data.profile.metadata = Some(MetadataStatus {
+        display_name: Some("Approved".into()),
+        event_id: "name-event".into(),
+        coverage: Coverage::Complete,
+        targets: vec![accepted.clone()],
+    });
+    app.data.profile.publication = Some(Status {
+        event_id: "device-event".into(),
+        renewal: Renewal::Due,
+        coverage: Coverage::Unconfirmed,
+        expires_at: 2_000_000_000,
+        targets: vec![RelayStatus {
+            outcome: Outcome::Failed,
+            ..accepted
+        }],
+    });
+    keys(&mut app, &[Char('p')]);
+    let text = frame(&mut app, 90, 30);
+    for expected in [
+        "Private",
+        "Approved",
+        "Public name · Complete",
+        "Device list · Unconfirmed",
+        "Accepted",
+        "Failed",
+        "Renewal due",
+    ] {
+        assert!(text.contains(expected), "{expected} missing from {text}");
+    }
+    assert_eq!(text.matches(relay.as_str()).count(), 2);
+    assert_eq!(text.matches("Expires").count(), 1);
+    keys(&mut app, &[BackTab, BackTab, Enter]);
+    assert!(frame(&mut app, 40, 12).contains("Public name · Stop"));
+    keys(&mut app, &[Char('y')]);
+    let ProfileIntent::Stop(id, Kind::Metadata) = intent(&mut app) else {
+        panic!()
+    };
+    let mut updated = app.data.profile.clone();
+    updated.metadata = None;
+    apply(&mut app, Snapshot(updated));
+    apply(&mut app, Stopped(id));
+    let text = frame(&mut app, 90, 30);
+    assert!(text.contains("Public name · Off") && text.contains("Stop publication · Device list"));
+    assert!(!text.contains("Stop publication · Public name"));
 }
 
 #[test]
@@ -316,7 +554,10 @@ fn paused_publication_replaces_retry_schedule_and_keeps_stop_after_reopening() {
     assert!(!text.contains("Next retry") && !text.contains("Refresh publication"));
     assert!(text.contains("Stop publication"));
     keys(&mut app, &[BackTab, Enter, Char('y')]);
-    assert!(matches!(intent(&mut app), ProfileIntent::Stop(_)));
+    assert!(matches!(
+        intent(&mut app),
+        ProfileIntent::Stop(_, Kind::Roster)
+    ));
 }
 
 #[test]
@@ -339,6 +580,9 @@ fn refresh_requires_current_targets_and_stop_requires_explicit_confirmation() {
             BackTab,
             BackTab,
             Enter,
+            Tab,
+            Enter,
+            Tab,
             Enter,
             Tab,
             Enter,
@@ -346,36 +590,26 @@ fn refresh_requires_current_targets_and_stop_requires_explicit_confirmation() {
             Enter,
         ],
     );
-    let ProfileIntent::ReviewPublication(id, relays, Retry::RetryTransient) = intent(&mut app)
-    else {
+    let ProfileIntent::ReviewPublication(id, choice, _) = intent(&mut app) else {
         panic!()
     };
-    assert_eq!(relays, [relay]);
+    assert_eq!(
+        choice.devices,
+        Some(PublicationTargets {
+            relays: vec![relay],
+            retry: Retry::RetryTransient
+        })
+    );
     let mut changed = app.data.profile.clone();
     changed.targets.clear();
     apply(&mut app, Snapshot(changed));
-    apply(
-        &mut app,
-        PublicationReady(
-            id,
-            PublicationPreview {
-                npub: account_id().npub(),
-                active: 1,
-                withdrawn: 1,
-                revision: 8,
-                expires_at: 2_000_000_000,
-                relays,
-                retry: Retry::RetryTransient,
-                disclosure: "Obsolete preview",
-            },
-        ),
-    );
-    assert!(!frame(&mut app, 80, 24).contains("Obsolete preview"));
+    apply(&mut app, PublicationReady(id, preview(choice)));
+    assert!(!frame(&mut app, 80, 24).contains("Review publication"));
     keys(&mut app, &[Char('y'), BackTab, Enter, Enter]);
     assert!(app.take_effect().is_none());
     assert!(frame(&mut app, 40, 12).contains("Remote copies can remain"));
     keys(&mut app, &[Char('y')]);
-    let ProfileIntent::Stop(id) = intent(&mut app) else {
+    let ProfileIntent::Stop(id, Kind::Roster) = intent(&mut app) else {
         panic!("stop expected")
     };
     let interrupt = Event::Key(KeyEvent::new(Char('c'), KeyModifiers::CONTROL));

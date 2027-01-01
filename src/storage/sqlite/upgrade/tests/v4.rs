@@ -46,12 +46,7 @@ fn each_role_preserves_ownership_without_authorising_publication() {
         assert_eq!(actual, expected);
         assert_eq!(actual.profiles, Default::default());
         assert!(actual.discovery.publication(Roster).is_none());
-        assert!(
-            actual
-                .discovery
-                .publication(discovery::Kind::Metadata)
-                .is_none()
-        );
+        assert!(actual.discovery.publication(Metadata).is_none());
         for (peer, grant) in expected.grants() {
             assert_eq!(actual.owner(peer), Some(grant));
         }

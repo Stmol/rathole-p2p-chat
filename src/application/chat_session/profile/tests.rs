@@ -8,7 +8,9 @@ use super::*;
 use crate::{
     application::discovery::tests::LocalRelay,
     domain::{
-        account_profile::{Coverage, RequestId, Retry},
+        account_profile::{
+            Coverage, Kind, PublicationChoice, PublicationTargets, RequestId, Retry,
+        },
         connection::ContactConnectionState,
         contact::Alias,
         nostr::{NostrRow, Relay},
@@ -100,6 +102,12 @@ impl Fixture {
 }
 fn open(home: &tempfile::TempDir) -> ContactBook {
     ContactBook::open_locked(PROFILE, ProfileLock::acquire(home.path()).unwrap()).unwrap()
+}
+fn devices(relays: Vec<Relay>, retry: Retry) -> PublicationChoice {
+    PublicationChoice {
+        name: None,
+        devices: Some(PublicationTargets { relays, retry }),
+    }
 }
 fn configure(book: &mut ContactBook, relays: &[Relay]) {
     let rows = relays
@@ -220,9 +228,10 @@ async fn pending_cannot_open_and_linked_cannot_control_publication() {
     app.action(Copy(id));
     assert_eq!(app.session.profile.clipboard, [owner.npub()]);
     for intent in [
-        ReviewPublication(PublishId(id), vec![], Retry::Once),
-        ConfirmPublication(PublishId(id), vec![], Retry::Once),
-        Stop(id),
+        ReviewPublication(PublishId(id), devices(vec![], Retry::Once), vec![]),
+        ConfirmPublication(PublishId(id), devices(vec![], Retry::Once)),
+        Stop(id, Kind::Roster),
+        Stop(id, Kind::Metadata),
     ] {
         app.action(intent);
         assert!(
@@ -243,15 +252,18 @@ async fn approved_exact_bytes_resume_after_restart_without_profile_and_only_once
     configure(&mut book, &targets);
     let mut app = Fixture::start(book).await;
     let id = PublishId(RequestId(4));
-    let review = ReviewPublication(id, targets.clone(), Retry::Once);
-    let confirm = ConfirmPublication(id, targets.clone(), Retry::Once);
+    let review = ReviewPublication(id, devices(targets.clone(), Retry::Once), vec![]);
+    let confirm = ConfirmPublication(id, devices(targets.clone(), Retry::Once));
     app.action(review.clone());
     app.action(Cancel);
     app.action(confirm.clone());
     assert!(matches!(app.updates().last(), Some(Failed(..))));
     app.action(review.clone());
     app.advance().await;
-    app.action(ConfirmPublication(id, targets, Retry::RetryTransient));
+    app.action(ConfirmPublication(
+        id,
+        devices(targets, Retry::RetryTransient),
+    ));
     assert!(matches!(app.updates().last(), Some(Failed(..))));
     assert!(app.session.profile.wake.is_none());
     app.action(review.clone());
@@ -306,7 +318,7 @@ async fn approved_exact_bytes_resume_after_restart_without_profile_and_only_once
     let mut app = Fixture::start(open(&home)).await;
     app.advance().await;
     assert!(app.session.profile.sending.is_empty());
-    app.action(Stop(RequestId(5)));
+    app.action(Stop(RequestId(5), Kind::Roster));
     assert!(app.view().publication.is_none());
     app.session.transport.shutdown().await.unwrap();
 }
@@ -329,8 +341,8 @@ async fn review_and_approval_waits_are_cancellable_without_writing_or_dispatchin
     configure(&mut book, std::slice::from_ref(&relay));
     let mut app = Fixture::start(book).await;
     let id = PublishId(RequestId(1));
-    let prepare = ReviewPublication(id, vec![relay.clone()], Retry::Once);
-    let approve = ConfirmPublication(id, vec![relay], Retry::Once);
+    let prepare = ReviewPublication(id, devices(vec![relay.clone()], Retry::Once), vec![]);
+    let approve = ConfirmPublication(id, devices(vec![relay], Retry::Once));
     for action in [prepare.clone(), approve.clone()] {
         let identity = hold_identity(&home);
         let before = app.session.repository.current().unwrap().clone();
@@ -449,9 +461,13 @@ async fn stalled_publication_and_search_do_not_block_chat_shutdown_or_repeat_sen
     .await
     .unwrap();
     let id = PublishId(RequestId(1));
-    app.action(ReviewPublication(id, vec![relay.clone()], Retry::Once));
+    app.action(ReviewPublication(
+        id,
+        devices(vec![relay.clone()], Retry::Once),
+        vec![],
+    ));
     app.advance().await;
-    app.action(ConfirmPublication(id, vec![relay], Retry::Once));
+    app.action(ConfirmPublication(id, devices(vec![relay], Retry::Once)));
     app.advance().await;
     let session = ChatSession {
         shutdown_tx: app.stop,
@@ -553,7 +569,7 @@ async fn durable_retry_precedes_renewal_and_expiry_stops_wakeups() {
     let review = book
         .review_publication(vec![relay], Retry::RetryTransient)
         .unwrap();
-    let expiry = review.preview().expires_at;
+    let expiry = review.preview().devices.unwrap().expires_at;
     review.approve(&mut book).unwrap();
     drop(book.reserve_publication().unwrap());
     drop(book);
@@ -561,27 +577,26 @@ async fn durable_retry_precedes_renewal_and_expiry_stops_wakeups() {
     let mut worker = ProfileSession::new(true);
     let status = book.status_at(Timestamp::now()).unwrap().unwrap();
     let due = status.targets[0].due.unwrap().as_secs();
-    worker.schedule(Some(&status), Timestamp::from_secs(due - 1));
+    worker.schedule(Some(&status), None, Timestamp::from_secs(due - 1));
     let before = Instant::now();
     assert!(matches!(worker.next().await, Event::Wake));
     assert_eq!(before.elapsed(), Duration::from_secs(1));
     let final_day = Timestamp::from_secs(expiry - RENEWAL_WINDOW);
     let status = book.status_at(final_day).unwrap().unwrap();
-    worker.schedule(Some(&status), final_day);
+    worker.schedule(Some(&status), None, final_day);
     assert_eq!(worker.wake, Some(Instant::now()));
     let expired = Timestamp::from_secs(expiry);
-    worker.schedule(book.status_at(expired).unwrap().as_ref(), expired);
+    worker.schedule(book.status_at(expired).unwrap().as_ref(), None, expired);
     assert!(worker.wake.is_none());
 }
 
 #[tokio::test]
-async fn metadata_consent_never_wakes_the_roster_worker_or_consumes_its_budget() {
-    use crate::storage::sqlite::discovery::Kind;
+async fn metadata_alone_resumes_exact_bytes_even_after_the_roster_window() {
     use nostr::event::{EventBuilder, FinalizeEvent};
 
     let home = tempfile::tempdir().unwrap();
     let mut book = open(&home);
-    let (_server, relay) = LocalRelay::start(book.current().unwrap().local.account()).await;
+    let (server, relay) = LocalRelay::start(book.current().unwrap().local.account()).await;
     let relays = [relay];
     configure(&mut book, &relays);
     let now = Timestamp::from_secs(100);
@@ -590,24 +605,34 @@ async fn metadata_consent_never_wakes_the_roster_worker_or_consumes_its_budget()
         .custom_created_at(now)
         .finalize(identity.authority.signer().unwrap())
         .unwrap();
-    let approved = repo
-        .approve_publication(
-            book.current().unwrap(),
-            Kind::Metadata,
-            &serde_json::to_string(&event).unwrap(),
-            &relays,
-            true,
-            now,
-        )
-        .unwrap();
+    repo.approve_publication(
+        book.current().unwrap(),
+        Kind::Metadata,
+        &serde_json::to_string(&event).unwrap(),
+        &relays,
+        true,
+        now,
+    )
+    .unwrap();
     drop((repo, identity, book));
 
     let mut app = Fixture::start(open(&home)).await;
-    assert!(app.session.profile.wake.is_none());
+    assert!(app.session.profile.wake.is_some());
     assert!(app.view().publication.is_none());
+    let (actual, ()) = timeout(LIMIT, async {
+        tokio::join!(server.write(nostr::event::Kind::Metadata, true), async {
+            app.advance().await;
+            app.advance().await;
+        })
+    })
+    .await
+    .unwrap();
+    assert_eq!(actual, event);
+    assert_eq!(app.view().metadata.unwrap().coverage, Coverage::Complete);
+    assert!(app.session.profile.wake.is_none());
     let book = &mut app.session.repository;
     assert!(book.reserve_publication().unwrap().is_empty());
-    assert_eq!(book.current().unwrap(), &approved);
+    let approved = book.current().unwrap().clone();
     book.review_publication(relays.to_vec(), Retry::Once)
         .unwrap()
         .approve(book)
@@ -623,7 +648,7 @@ async fn metadata_consent_never_wakes_the_roster_worker_or_consumes_its_budget()
         book.publication_status().unwrap().unwrap().targets[0].attempts,
         1
     );
-    book.stop_publication().unwrap();
+    book.stop_publication(Kind::Roster).unwrap();
     assert_eq!(
         book.current()
             .unwrap()
@@ -643,5 +668,251 @@ async fn metadata_consent_never_wakes_the_roster_worker_or_consumes_its_budget()
         .unwrap()
         .targets[0];
     assert!(!target.enabled);
-    assert_eq!(target.attempt, 0);
+    assert_eq!(target.attempt, 1);
+}
+
+#[tokio::test]
+async fn combined_review_discloses_reads_and_never_approves_a_subset() {
+    use nostr::event::Kind::Metadata;
+
+    let home = tempfile::tempdir().unwrap();
+    let mut book = open(&home);
+    let account = book.current().unwrap().local.account();
+    let (a, first) = LocalRelay::start(account).await;
+    let (b, second) = LocalRelay::start(account).await;
+    let sources = vec![first.clone(), second.clone()];
+    configure(&mut book, &sources);
+    let mut app = Fixture::start(book).await;
+    let id = PublishId(RequestId(1));
+    let mut choice = devices(vec![first.clone()], Retry::Once);
+    choice.name = Some((
+        Alias::new("Bob".into()).unwrap(),
+        PublicationTargets {
+            relays: vec![first.clone()],
+            retry: Retry::RetryTransient,
+        },
+    ));
+    app.action(ReviewPublication(id, choice.clone(), sources.clone()));
+    assert!(matches!(
+        app.updates().last(),
+        Some(Failed(_, SETTINGS_CHANGED))
+    ));
+    assert!(app.session.profile.checking.is_none());
+    app.action(ReviewPublication(id, choice.clone(), vec![first.clone()]));
+    timeout(LIMIT, async {
+        tokio::join!(a.read(Metadata, None), app.advance());
+    })
+    .await
+    .unwrap();
+    assert!(
+        matches!(app.updates().last(), Some(Failed(_, reason)) if reason.contains("two distinct"))
+    );
+    app.action(ConfirmPublication(id, devices(vec![first], Retry::Once)));
+    assert!(matches!(app.updates().last(), Some(Failed(..))));
+    assert!(app.view().publication.is_none());
+    assert!(app.view().metadata.is_none());
+
+    app.nostr(crate::domain::nostr::NostrEdit::Search {
+        index: 1,
+        enabled: true,
+    })
+    .await;
+    let readers = choice.sources(&app.view().sources);
+    assert_eq!(readers, sources.into_iter().rev().collect::<Vec<_>>());
+    app.action(ReviewPublication(id, choice.clone(), readers));
+    timeout(LIMIT, async {
+        tokio::join!(
+            a.read(Metadata, None),
+            b.read(Metadata, None),
+            app.advance()
+        );
+    })
+    .await
+    .unwrap();
+    let Some(PublicationReady(_, preview)) = app.updates().pop() else {
+        panic!("missing combined review")
+    };
+    assert_eq!(preview.choice, choice);
+    assert_eq!(preview.metadata.unwrap().display_name, "Bob");
+    assert_eq!(preview.devices.unwrap().active, 1);
+    assert!(app.view().publication.is_none());
+    assert!(app.view().metadata.is_none());
+
+    // A changed target invalidates the entire reviewed pair.
+    choice.devices.as_mut().unwrap().relays = vec![second];
+    app.action(ConfirmPublication(id, choice));
+    assert!(matches!(app.updates().last(), Some(Failed(..))));
+    assert!(
+        !app.session
+            .repository
+            .current()
+            .unwrap()
+            .discovery
+            .has_publication()
+    );
+    app.close().await;
+}
+
+#[tokio::test]
+async fn shared_destination_tracks_both_outcomes_and_independent_stop_after_restart() {
+    use futures_util::SinkExt;
+    use nostr::event::Kind::Metadata;
+    use serde_json::json;
+    use tokio_tungstenite::tungstenite::Message;
+
+    for accepted in [Kind::Roster, Kind::Metadata] {
+        let home = tempfile::tempdir().unwrap();
+        let mut book = open(&home);
+        let account = book.current().unwrap().local.account();
+        let (a, first) = LocalRelay::start(account).await;
+        let (b, second) = LocalRelay::start(account).await;
+        let rows = vec![
+            NostrRow::new(first.as_str(), RelaySource::User, true, true).unwrap(),
+            NostrRow::new(second.as_str(), RelaySource::User, true, false).unwrap(),
+        ];
+        book.save_nostr_policy(NostrPolicy::new(1, rows).unwrap())
+            .unwrap();
+        let mut app = Fixture::start(book).await;
+        let id = PublishId(RequestId(1));
+        let mut choice = devices(vec![first.clone()], Retry::Once);
+        choice.name = Some((
+            Alias::new("Bob".into()).unwrap(),
+            PublicationTargets {
+                relays: vec![first.clone()],
+                retry: Retry::RetryTransient,
+            },
+        ));
+        app.action(ReviewPublication(id, choice.clone(), vec![first, second]));
+        timeout(LIMIT, async {
+            tokio::join!(
+                a.read(Metadata, None),
+                b.read(Metadata, None),
+                app.advance()
+            );
+        })
+        .await
+        .unwrap();
+        app.action(ConfirmPublication(id, choice));
+        app.advance().await;
+        assert!(matches!(app.updates().last(), Some(Approved(_))));
+        app.action(Save(RequestId(2), Alias::new("Local only".into()).unwrap()));
+        assert_eq!(
+            app.view().metadata.unwrap().display_name.as_deref(),
+            Some("Bob")
+        );
+        let approved = app.session.repository.current().unwrap().clone();
+        app.close().await;
+        let mut app = Fixture::start(open(&home)).await;
+        app.advance().await;
+        assert_eq!(app.session.profile.sending.len(), 2);
+        let mut received = Vec::new();
+        timeout(LIMIT, async {
+            for _ in 0..2 {
+                let (mut socket, msg) = a.request().await;
+                assert_eq!(msg[0], "EVENT");
+                let event: nostr::event::Event = serde_json::from_value(msg[1].clone()).unwrap();
+                event.verify().unwrap();
+                let kind = if event.kind == Metadata {
+                    Kind::Metadata
+                } else {
+                    Kind::Roster
+                };
+                assert_eq!(
+                    serde_json::to_string(&event).unwrap(),
+                    approved.discovery.publication(kind).unwrap().event_json()
+                );
+                received.push(kind);
+                socket
+                    .send(Message::text(
+                        json!(["OK", event.id, kind == accepted, ""]).to_string(),
+                    ))
+                    .await
+                    .unwrap();
+            }
+            app.advance().await;
+            app.advance().await;
+        })
+        .await
+        .unwrap();
+        assert_ne!(received[0], received[1]);
+        let view = app.view();
+        assert_eq!(
+            view.metadata.unwrap().coverage == Coverage::Complete,
+            accepted == Kind::Metadata
+        );
+        let roster = view.publication.unwrap();
+        assert_eq!(
+            roster.coverage == Coverage::Complete,
+            accepted == Kind::Roster
+        );
+        app.action(Stop(RequestId(3), Kind::Metadata));
+        app.close().await;
+        let app = Fixture::start(open(&home)).await;
+        assert!(app.view().metadata.is_none());
+        assert_eq!(app.view().publication.unwrap(), roster);
+        assert!(
+            app.session
+                .repository
+                .current()
+                .unwrap()
+                .profiles
+                .cached(account)
+                .is_some()
+        );
+        app.close().await;
+    }
+}
+
+#[tokio::test]
+async fn name_preflight_rechecks_credentials_after_reads_and_can_be_cancelled() {
+    use futures_util::SinkExt;
+    use serde_json::json;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let home = tempfile::tempdir().unwrap();
+    let mut book = open(&home);
+    let account = book.current().unwrap().local.account();
+    let (a, first) = LocalRelay::start(account).await;
+    let (b, second) = LocalRelay::start(account).await;
+    let sources = vec![first, second];
+    configure(&mut book, &sources);
+    let mut app = Fixture::start(book).await;
+    let id = PublishId(RequestId(1));
+    let choice = PublicationChoice {
+        name: Some((
+            Alias::new("Bob".into()).unwrap(),
+            PublicationTargets {
+                relays: sources.clone(),
+                retry: Retry::Once,
+            },
+        )),
+        devices: None,
+    };
+    app.action(ReviewPublication(id, choice.clone(), sources));
+    let identity = timeout(LIMIT, async {
+        tokio::select! {
+            _ = app.session.profile.next() => panic!("finished before receiving both responses"),
+            lock = async {
+                let (mut socket, request) = a.request().await;
+                b.read(nostr::event::Kind::Metadata, None).await;
+                let identity = hold_identity(&home);
+                socket.send(Message::text(json!(["EOSE",request[1]]).to_string())).await.unwrap();
+                identity
+            } => lock,
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        timeout(Duration::from_millis(100), app.session.profile.next())
+            .await
+            .is_err()
+    );
+    app.action(Cancel);
+    drop(identity);
+    app.action(ConfirmPublication(id, choice));
+    assert!(matches!(app.updates().last(), Some(Failed(..))));
+    assert!(app.view().metadata.is_none());
+    assert!(app.session.profile.checking.is_none());
+    app.close().await;
 }

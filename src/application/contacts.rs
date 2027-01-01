@@ -4,6 +4,7 @@
 
 use crate::{
     domain::{
+        account_profile::Kind,
         contact::{Alias, ContactId, Grant, LocalContact},
         identity::{AccountId, PeerId},
         nostr::Relay,
@@ -25,7 +26,7 @@ pub struct ContactBook {
     pub(super) profile: StorageProfile,
     pub(super) lock: Arc<ProfileLock>,
     pub(super) publications: tokio::sync::watch::Sender<()>,
-    pub(super) submissions: BTreeMap<Relay, tokio::sync::watch::Sender<()>>,
+    pub(super) submissions: BTreeMap<(Kind, Relay), tokio::sync::watch::Sender<()>>,
     pub(super) lookup: tokio::sync::watch::Sender<()>,
     snapshot: Option<Snapshot>,
 }

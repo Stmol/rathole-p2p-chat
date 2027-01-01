@@ -2,16 +2,14 @@
 //! holds the same exclusive lock as offline roster issuance through relay OK.
 
 pub mod lookup;
+pub(in crate::application) mod metadata;
 pub mod publication;
 pub mod sharing;
 
 use std::io::Write;
 
 use anyhow::{Context, Result, ensure};
-use nostr::{
-    event::{EventBuilder, FinalizeEvent, Kind},
-    types::Timestamp,
-};
+use nostr::types::Timestamp;
 
 use super::{exclusive_identity, invitations};
 use crate::{
@@ -150,27 +148,13 @@ impl Receipt {
 
 async fn publish(
     relay: &Relay,
-    repository: Repository,
+    mut repository: Repository,
     identity: Identity,
     mapping: Option<Mapping>,
 ) -> Result<Receipt> {
-    let signer = identity.authority.signer()?;
+    identity.authority.signer()?;
     let metadata = if let Some(mapping) = mapping {
-        ensure!(
-            mapping.account == identity.account_id,
-            "domain mapping does not match local account"
-        );
-        match mapping.profile(relay).await? {
-            Profile::Matching(_) => None,
-            Profile::Missing => {
-                writeln!(
-                    std::io::stderr().lock(),
-                    "Publishing a new name profile can replace metadata unseen by this relay."
-                )?;
-                let content = serde_json::json!({"nip05": mapping.name.as_str()});
-                Some(EventBuilder::new(Kind::Metadata, content.to_string()).finalize(signer)?)
-            }
-        }
+        metadata::cli(&mut repository, &identity, relay, mapping).await?
     } else {
         None
     };
@@ -183,10 +167,13 @@ async fn publish(
     let mut receipt = String::new();
     if let Some(metadata) = metadata {
         relay
-            .publish(&metadata)
+            .publish(metadata.event())
             .await
             .context("name profile publication unconfirmed, roster not sent")?;
-        receipt = format!("Relay acknowledged name profile {}\n", metadata.id.to_hex());
+        receipt = format!(
+            "Relay acknowledged name profile {}\n",
+            metadata.event().id.to_hex()
+        );
     }
     relay
         .publish(roster.event())

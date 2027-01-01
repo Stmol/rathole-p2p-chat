@@ -9,7 +9,7 @@ use crate::{
 };
 use anyhow::{Context, Result, anyhow, ensure};
 use nostr::{
-    event::{Event, Kind},
+    event::{Event, EventId, Kind},
     types::Timestamp,
 };
 use serde::Deserialize;
@@ -88,18 +88,21 @@ pub(crate) struct Selection {
     pub sources: Vec<Source>,
 }
 
+struct Merged {
+    rosters: Vec<Evidence>,
+    profiles: Vec<Evidence>,
+    complete: HashSet<EventId>,
+    sources: Vec<Source>,
+}
+
+pub(crate) struct ProfileSelection {
+    pub latest: Result<Option<Evidence>>,
+    pub barriers: Vec<Evidence>,
+    pub sources: Vec<Source>,
+}
+
 impl Observations {
-    pub(crate) fn select(
-        self,
-        local: Option<&VerifiedInvitation>,
-        barriers: &[Evidence],
-        name: Option<&Identifier>,
-        now: Timestamp,
-    ) -> Result<Selection> {
-        ensure!(
-            local.is_none_or(|v| v.account() == self.account),
-            "local roster belongs to another account"
-        );
+    fn merge(self, barriers: &[Evidence]) -> Result<Merged> {
         let mut unique = BTreeMap::new();
         let mut complete = HashSet::new();
         let mut sources = Vec::new();
@@ -120,8 +123,58 @@ impl Observations {
             );
             unique.insert((event.0.created_at, event.0.id), event.clone());
         }
-        let (rosters, profiles): (Vec<_>, Vec<_>) =
-            unique.into_values().partition(|e| e.0.kind == KIND);
+        let (rosters, profiles) = unique.into_values().partition(|e| e.0.kind == KIND);
+        Ok(Merged {
+            rosters,
+            profiles,
+            complete,
+            sources,
+        })
+    }
+
+    /// Keep every roster barrier intact on a profile-only read. An incomplete
+    /// latest event is still a barrier for the next request.
+    pub(crate) fn select_profiles(self, history: &[Evidence]) -> Result<ProfileSelection> {
+        let Merged {
+            rosters: mut barriers,
+            profiles,
+            complete,
+            sources,
+        } = self.merge(history)?;
+        retain_profiles(&profiles, &mut barriers);
+        let latest = latest(&profiles).and_then(|winner| {
+            if let Some(event) = winner {
+                ensure!(
+                    complete.contains(&event.0.id),
+                    SelectionFailure::IncompleteProfile
+                );
+            }
+            Ok(winner.cloned())
+        });
+        Ok(ProfileSelection {
+            latest,
+            barriers,
+            sources,
+        })
+    }
+
+    pub(crate) fn select(
+        self,
+        local: Option<&VerifiedInvitation>,
+        barriers: &[Evidence],
+        name: Option<&Identifier>,
+        now: Timestamp,
+    ) -> Result<Selection> {
+        ensure!(
+            local.is_none_or(|v| v.account() == self.account),
+            "local roster belongs to another account"
+        );
+        let Merged {
+            rosters,
+            profiles,
+            complete,
+            sources,
+        } = self.merge(barriers)?;
         let mut barriers = Vec::new();
         let roster = select_roster(&rosters, local, now, &mut barriers).and_then(|winner| {
             ensure!(
@@ -130,14 +183,7 @@ impl Observations {
             );
             Ok(winner)
         });
-        if let Some(last) = profiles.last() {
-            barriers.extend(
-                profiles
-                    .iter()
-                    .filter(|e| e.0.created_at == last.0.created_at)
-                    .cloned(),
-            );
-        }
+        retain_profiles(&profiles, &mut barriers);
         let profile = match name {
             None => Ok(Profile::Missing),
             Some(name) => profile(&profiles, name.as_str(), now).and_then(|result| {
@@ -156,6 +202,17 @@ impl Observations {
             barriers,
             sources,
         })
+    }
+}
+
+fn retain_profiles(profiles: &[Evidence], barriers: &mut Vec<Evidence>) {
+    if let Some(last) = profiles.last() {
+        barriers.extend(
+            profiles
+                .iter()
+                .filter(|e| e.0.created_at == last.0.created_at)
+                .cloned(),
+        );
     }
 }
 

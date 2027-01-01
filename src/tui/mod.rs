@@ -258,7 +258,9 @@ mod tests {
             role: ProfileRole::Primary,
             hints: vec![],
             targets: vec![],
+            sources: vec![],
             publication: None,
+            metadata: None,
             publication_pause: None,
         }
     }

@@ -64,8 +64,8 @@ After adoption, SQLite upgrades run offline under both locks. The writer
 rechecks the verified source in an immediate transaction, compares all
 decisions and endpoint owners before commit, then reopens and compares
 again. In v5, each publication kind has its own generation, exact approved
-event and per-relay reservations. Only kind 32187 inherits old consent
-and only that kind participates in application retries.
+event and per-relay reservations. Only kind 32187 inherits old consent.
+Retries use the approved bytes for each kind independently of later edits.
 
 The signed profile cache is independent of discovery history, private
 names, aliases and approved events. The repository permits a cache entry
@@ -76,7 +76,11 @@ these decisions without starting a background fetch.
 
 The session owns one locked `ContactBook`. It serializes name edits, roster issuance, approval, reservation, opt-out and receipt writes with contact edits. The verified local name belongs to this installation only. Startup drops the signing authority before starting chat. Primary operations reacquire credentials under the existing lock only for local checks and signing. Neither a pending review nor a socket retains a signer. A linked device can share the account and edit its name but has no owner controls.
 
-The TUI receives a public snapshot. The application keeps one consumable review, identified separately for sharing and publication. Replacing or dismissing it drops pending hint validation. Only selected public candidates undergo DNS checks. Confirmation must match the request, account and ordered selection. The session owns one lazy clipboard for all copies. A bare npub needs no network access.
+The TUI receives a public snapshot. The application keeps one consumable review, identified separately for sharing and publication. Replacing or dismissing it drops pending checks. Only selected public hints undergo DNS checks for sharing. Confirmation must match the request, account and ordered selection. The session owns one lazy clipboard for all copies. A bare npub needs no network access.
+
+The public draft starts from a safe local name when available. It remains in the overlay until the owner selects what to publish. Before a kind 0 read, the owner reviews the union of configured search relays and selected name recipients. The application checks their signed responses against retained evidence, cached self metadata and the approved event. A first profile requires complete empty results from at least two sources and no conflicting local history. A confirmed latest profile permits missing coverage elsewhere, disclosed during review. A missing handle takes the draft value. Existing handles, other metadata and event tags carry over. The CLI uses the specified relay and local history only.
+
+One confirmation covers the reviewed name, device list or both. Preparation failure grants no new consent. The repository saves selected approvals together, while attempts, acknowledgements and cancellation remain scoped to the event kind and relay. Only the device list has an import window. A receipt records acceptance of that event at that relay and makes no claim about search indexes.
 
 Preparing a renewal may commit a newer signed event and invalidate old retries even if the user dismisses review. Both preparation and approval check owner credentials on the blocking pool. Only public results return to the session. Dismissing a pending request drops its future, so a delayed result cannot commit a roster or consent. Before writing, the session rechecks the owner proof, settings, time and the selected scope. Closing Profile leaves approved work running. Stopping revokes consent and signals active submissions. Bytes already sent can remain with recipients.
 

@@ -7,11 +7,61 @@ use super::{
     Approved, KINDS, Kind, MAX_RELAYS, Outcome, Publication, Relay, Repository, Reservation,
     Snapshot, Target, invalidate,
 };
-use crate::domain::nostr::NostrPolicy;
+use crate::{
+    domain::{
+        account_profile::{PublicationTargets, Retry},
+        nostr::NostrPolicy,
+    },
+    invitation::VerifiedInvitation,
+    storage::sqlite::profiles::{CachedProfile, metadata::Metadata},
+};
 use anyhow::{Context, Result, ensure};
 use nostr::types::Timestamp;
 
 impl Repository {
+    /// Save a single reviewed selection atomically, including the owner's
+    /// latest signed metadata so stopping retries never loses that history.
+    pub(crate) fn approve_review(
+        &mut self,
+        expected: &Snapshot,
+        roster: Option<(&VerifiedInvitation, &PublicationTargets)>,
+        metadata: Option<(&Metadata, &PublicationTargets)>,
+        now: Timestamp,
+    ) -> Result<Snapshot> {
+        self.edit(|db, current| {
+            ensure!(
+                current == expected,
+                "profile changed since publication review"
+            );
+            ensure!(
+                roster.is_some() || metadata.is_some(),
+                "empty publication review"
+            );
+            if let Some((roster, targets)) = roster {
+                Approved::verify(current, Kind::Roster, &roster.json())?.save(
+                    db,
+                    current,
+                    &targets.relays,
+                    targets.retry == Retry::RetryTransient,
+                    now,
+                )?;
+            }
+            if let Some((profile, targets)) = metadata {
+                Approved::verify(current, Kind::Metadata, profile.json())?.save(
+                    db,
+                    current,
+                    &targets.relays,
+                    targets.retry == Retry::RetryTransient,
+                    now,
+                )?;
+                CachedProfile::new(profile.clone(), now)?.save(db, current)?;
+            }
+            Ok(())
+        })
+    }
+
+    // Storage tests exercise the independent slots without the application cache.
+    #[cfg(test)]
     pub(crate) fn approve_publication(
         &mut self,
         expected: &Snapshot,
@@ -26,48 +76,62 @@ impl Repository {
                 current == expected,
                 "profile changed since publication review"
             );
-            let event = Approved::verify(current, kind, json)?;
-            event.check_time(now)?;
-            ensure!(
-                (1..=MAX_RELAYS).contains(&relays.len()),
-                "invalid publication target count"
-            );
-            relays.iter().try_for_each(Relay::ensure_persistable)?;
-            let mut targets: Vec<_> = relays
-                .iter()
-                .map(|relay| Target {
-                    relay: relay.clone(),
-                    enabled: true,
-                    outcome: Outcome::Queued,
-                    attempt: 0,
-                    started: None,
-                    failed: None,
-                })
-                .collect();
-            targets.sort_unstable_by(|a, b| a.relay.as_str().cmp(b.relay.as_str()));
-            ensure!(
-                targets
-                    .windows(2)
-                    .all(|pair| pair[0].relay != pair[1].relay),
-                "duplicate publication relay"
-            );
-            let generation = current
-                .discovery
-                .slot(kind)
-                .generation
-                .checked_add(1)
-                .context("publication generation exhausted")?;
-            invalidate(db, kind)?;
-            Publication {
-                scope: event.scope(generation, retry, &targets)?,
-                event: json.into(),
-                retry,
-                targets,
-            }
-            .save(db)
+            Approved::verify(current, kind, json)?.save(db, current, relays, retry, now)
         })
     }
+}
 
+impl Approved<'_> {
+    fn save(
+        self,
+        db: &rusqlite::Connection,
+        current: &Snapshot,
+        relays: &[Relay],
+        retry: bool,
+        now: Timestamp,
+    ) -> Result<()> {
+        self.check_time(now)?;
+        ensure!(
+            (1..=MAX_RELAYS).contains(&relays.len()),
+            "invalid publication target count"
+        );
+        relays.iter().try_for_each(Relay::ensure_persistable)?;
+        let mut targets: Vec<_> = relays
+            .iter()
+            .map(|relay| Target {
+                relay: relay.clone(),
+                enabled: true,
+                outcome: Outcome::Queued,
+                attempt: 0,
+                started: None,
+                failed: None,
+            })
+            .collect();
+        targets.sort_unstable_by(|a, b| a.relay.as_str().cmp(b.relay.as_str()));
+        ensure!(
+            targets
+                .windows(2)
+                .all(|pair| pair[0].relay != pair[1].relay),
+            "duplicate publication relay"
+        );
+        let generation = current
+            .discovery
+            .slot(self.kind)
+            .generation
+            .checked_add(1)
+            .context("publication generation exhausted")?;
+        invalidate(db, self.kind)?;
+        Publication {
+            scope: self.scope(generation, retry, &targets)?,
+            event: self.json.into(),
+            retry,
+            targets,
+        }
+        .save(db)
+    }
+}
+
+impl Repository {
     pub(crate) fn revoke_publication(
         &mut self,
         expected: &Snapshot,

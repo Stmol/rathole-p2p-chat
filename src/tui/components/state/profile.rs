@@ -3,10 +3,11 @@
 use super::TextEditor;
 use crate::domain::{
     account_profile::{
-        ProfileIntent, ProfileRole, ProfileView, PublicationPreview, PublishId, Retry, ShareId,
+        Kind, ProfileIntent, ProfileRole, ProfileView, PublicationChoice, PublicationPreview,
+        PublicationTargets, PublishId, Retry, ShareId,
     },
-    nostr::{Relay, RelayHint},
-    profile::PublicProfile,
+    nostr::RelayHint,
+    profile::{PublicProfile, public_name},
 };
 use crate::tui::components::form::Viewport;
 
@@ -20,20 +21,77 @@ pub(crate) enum Page {
     /// Discard the editor and quarantine any trailing keystrokes or paste.
     UnsafeName,
     Share(Vec<RelayHint>),
-    Publish {
-        targets: Vec<Relay>,
-        retry: Retry,
-    },
+    Publish(PublicationDraft),
+    Sources(PublicationChoice),
     ShareReview(ShareId, PublicProfile),
     PublishReview(PublishId, PublicationPreview),
-    Stop,
+    Stop(Kind),
 }
 impl Page {
     pub fn review(&self) -> bool {
         matches!(
             self,
-            Self::ShareReview(..) | Self::PublishReview(..) | Self::Stop
+            Self::ShareReview(..) | Self::PublishReview(..) | Self::Sources(_) | Self::Stop(_)
         )
+    }
+}
+
+/// Turning off one event drops its destinations and retry preference.
+#[derive(Debug, Default)]
+pub(crate) struct PublicationDraft {
+    pub editor: TextEditor,
+    pub name: Option<PublicationTargets>,
+    pub devices: Option<PublicationTargets>,
+}
+
+impl PublicationDraft {
+    pub fn targets(&self, kind: Kind) -> &Option<PublicationTargets> {
+        match kind {
+            Kind::Metadata => &self.name,
+            Kind::Roster => &self.devices,
+        }
+    }
+
+    pub fn targets_mut(&mut self, kind: Kind) -> &mut Option<PublicationTargets> {
+        match kind {
+            Kind::Metadata => &mut self.name,
+            Kind::Roster => &mut self.devices,
+        }
+    }
+
+    pub fn toggle(&mut self, kind: Kind) {
+        let selection = self.targets_mut(kind);
+        *selection = selection.is_none().then(|| PublicationTargets {
+            relays: vec![],
+            retry: Retry::Once,
+        });
+    }
+
+    pub fn choice(&self) -> Result<PublicationChoice, &'static str> {
+        if self.name.is_none() && self.devices.is_none() {
+            return Err("Select a public name or device list.");
+        }
+        let name = if let Some(targets) = &self.name {
+            let name =
+                public_name(self.editor.text().into()).map_err(|_| "Enter a valid public name.")?;
+            if targets.relays.is_empty() {
+                return Err("Select a relay for the public name.");
+            }
+            Some((name, targets.clone()))
+        } else {
+            None
+        };
+        if self
+            .devices
+            .as_ref()
+            .is_some_and(|targets| targets.relays.is_empty())
+        {
+            return Err("Select a relay for the device list.");
+        }
+        Ok(PublicationChoice {
+            name,
+            devices: self.devices.clone(),
+        })
     }
 }
 
@@ -43,12 +101,14 @@ pub(crate) enum Control {
     Copy,
     Share,
     Publish,
-    Stop,
+    Stop(Kind),
     Save,
     SaveAndPublish,
     Hint(usize),
-    Target(usize),
-    ToggleRetry,
+    Toggle(Kind),
+    DraftName,
+    Target(Kind, usize),
+    ToggleRetry(Kind),
     ReviewShare,
     ReviewPublication,
 }
@@ -74,12 +134,16 @@ impl ProfileState {
         }
     }
 
-    pub fn editing(&self) -> bool {
-        matches!(self.page, Page::Name { .. }) && self.selected == 0 && self.pending.is_none()
+    pub fn editing(&self, view: &ProfileView) -> bool {
+        self.pending.is_none()
+            && matches!(
+                self.controls(view).get(self.selected),
+                Some(Control::Save | Control::DraftName)
+            )
     }
 
     pub fn stopping(&self) -> bool {
-        matches!(self.pending, Some(ProfileIntent::Stop(_)))
+        matches!(self.pending, Some(ProfileIntent::Stop(..)))
     }
 
     pub fn controls(&self, view: &ProfileView) -> Vec<Control> {
@@ -93,13 +157,20 @@ impl ProfileState {
                 if can_publish {
                     controls.push(Publish);
                 }
+                if owner && view.metadata.is_some() {
+                    controls.push(Stop(Kind::Metadata));
+                }
                 if owner && view.publication.is_some() {
-                    controls.push(Stop);
+                    controls.push(Stop(Kind::Roster));
                 }
             }
             Page::Name { welcome, .. } => {
                 controls.push(Save);
-                if *welcome && can_publish && view.publication.is_none() && !view.targets.is_empty()
+                if *welcome
+                    && can_publish
+                    && view.publication.is_none()
+                    && view.metadata.is_none()
+                    && !view.targets.is_empty()
                 {
                     controls.push(SaveAndPublish);
                 }
@@ -111,15 +182,25 @@ impl ProfileState {
                     controls.push(ReviewShare);
                 }
             }
-            Page::Publish { .. } if can_publish && !view.targets.is_empty() => {
-                controls.extend((0..view.targets.len()).map(Target));
-                controls.extend([ToggleRetry, ReviewPublication]);
+            Page::Publish(draft) if can_publish && !view.targets.is_empty() => {
+                controls.extend([Toggle(Kind::Metadata), Toggle(Kind::Roster)]);
+                for kind in [Kind::Metadata, Kind::Roster] {
+                    if draft.targets(kind).is_some() {
+                        if kind == Kind::Metadata {
+                            controls.push(DraftName);
+                        }
+                        controls.extend((0..view.targets.len()).map(|index| Target(kind, index)));
+                        controls.push(ToggleRetry(kind));
+                    }
+                }
+                controls.push(ReviewPublication);
             }
             Page::UnsafeName
-            | Page::Publish { .. }
+            | Page::Publish(_)
+            | Page::Sources(_)
             | Page::ShareReview(..)
             | Page::PublishReview(..)
-            | Page::Stop => {}
+            | Page::Stop(_) => {}
         }
         controls
     }

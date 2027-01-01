@@ -45,15 +45,16 @@ them, or link them to an account after reviewing a signed device list.
 
 An unnamed profile opens **Welcome to Rathole**. Type a display name and
 press `Enter` to save it offline, or press `Esc` to skip this session.
-The name stays on this installation. It never appears in messages, exports
-or public events and does not create a searchable or verified address.
+Saving a name keeps it local. It never enters chat messages or invitations
+and does not create a verified address. You can use it as the starting
+point for a separate public draft.
 When publication is available, **Save and review discovery** saves the name
 before opening a separate review. It grants no permission to publish.
 
 Press `p` in normal mode or choose **Profile** from the Contacts menu.
 Use `Tab` and `Shift+Tab` or the up and down arrows to select controls,
 `Enter` to activate them and `PgUp` and `PgDn` to read long text.
-`Esc` closes Profile and preserves your draft.
+`Esc` closes Profile and discards unconfirmed changes. Your chat draft stays intact.
 
 **Copy Nostr ID** and the default **Share profile** action copy only
 the bare `npub` offline. To include public relay hints, select each URL
@@ -217,22 +218,37 @@ moves to the next row or the previous one at the end of the list.
 Saving Nostr preferences performs no lookup, reachability check or
 publication. Sharing a URL as a hint requires a separate choice in Profile.
 
-In **Profile**, choose **Publish** or **Refresh publication** and select
-the exact eligible destinations. Preparing a newer signed roster cancels
-retries for the previous one even if you dismiss review. Read the device
-counts, expiry, revision, full account key, destinations and retry choice.
-Press `y` at the end of the review to authorise this roster. By default
-each relay gets one attempt. Opting into transient retries allows two more
-attempts after 5 and 30 seconds, including across restart.
+In **Profile**, choose **Publish profile** or **Refresh publication**.
 
-Closing Profile leaves approved work running. Check each relay's result,
-attempts and next scheduled time. **Complete** means all selected relays
-confirmed, **Partial** means some did and **Unconfirmed** means none did.
-No response guarantees global visibility. Renewal is due in the final
-24 hours. Expiry does not withdraw existing chat permissions.
-**Stop publication** and `y` cancel remaining work without deleting remote
-copies or changing search permission. Linked devices can share the account
-key but cannot control or observe the primary's publication.
+1. Use `Enter` to select **Public name**, **Device list** or both.
+   Both start unchecked. Edit the public draft independently of your
+   local name. Choose destinations and retries separately for each item.
+2. For a public name, choose **Review lookup destinations**. The search
+   relays and selected name recipients will learn your IP and public key.
+   Press `y` to check the latest signed profile. Creating a first profile
+   requires at least two sources and complete empty results from all of
+   them. A device-only review skips this lookup.
+3. Check the full account key, proposed fields, destinations and retries.
+   A public name replaces the whole profile. Rathole sets `display_name`,
+   keeps an existing `name` handle and fills a missing one from the draft.
+   Other fields and tags carry over. Check any gaps in relay coverage.
+   For devices, review the active and withdrawn counts, expiry and revision.
+   Preparing a newer list cancels retries for the previous list even if
+   you leave review.
+4. Read to the end with `PgDn`, then press `y` to approve the selected
+   items together. If preparation fails, make a fresh selection to publish
+   just one item. Each relay gets one attempt per approved event. Optional
+   transient retries follow after 5 and 30 seconds, including across restart.
+
+Closing Profile leaves approved work running. Each item has its own relay
+results and **Stop publication** action. **Complete** means all selected
+relays confirmed, **Partial** means some did and **Unconfirmed** means
+none did. A receipt does not establish search visibility. Only the device
+list has a seven-day import window. Renewal is due in the final 24 hours.
+Expiry leaves existing chat permissions intact. Confirm a stop with `y`
+to cancel pending work for that item. Remote copies and independent search
+permissions can remain. Linked devices can share the public account ID but
+cannot control or observe the primary's publication.
 
 ```sh
 rathole discover publish --relay "$relay"
@@ -280,9 +296,10 @@ placeholder with that public key. Use a public DNS address and no redirects.
 On the primary, opt into name publication with
 `rathole discover publish --nip05 amy@example.org --relay "$relay"`.
 Rathole checks the domain mapping and the latest signed profile on that
-relay. It leaves a matching profile untouched and refuses a conflicting
-profile. **If the relay reports no profile, the new minimal name profile
-may replace metadata stored elsewhere.** Choose a relay that knows your
+relay and checks the signed history known locally. An existing profile
+must already contain the matching `nip05` field. **If neither the relay
+nor Rathole knows of a profile, a new minimal name profile may replace
+metadata stored elsewhere.** Choose a relay that knows your
 current profile. The profile and roster are independent writes. If only
 the name was acknowledged, check the relay and retry publication.
 

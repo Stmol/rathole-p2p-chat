@@ -171,14 +171,14 @@ impl Relay {
 
     pub(crate) async fn roster(&self, account: AccountId) -> Result<VerifiedInvitation> {
         let subscription = subscribe(self, account, KIND, Instant::now() + DEADLINE).await;
-        subscription.require_complete()?;
+        subscription.source.require_complete()?;
         evidence::roster(&subscription.events, None, Timestamp::now())
     }
 
     pub(crate) async fn profile(&self, account: AccountId, name: &str) -> Result<Profile> {
         let subscription =
             subscribe(self, account, Kind::Metadata, Instant::now() + DEADLINE).await;
-        subscription.require_complete()?;
+        subscription.source.require_complete()?;
         evidence::profile(&subscription.events, name, Timestamp::now())
     }
 }
@@ -211,9 +211,9 @@ struct Subscription {
     events: Vec<Evidence>,
 }
 
-impl Subscription {
-    fn require_complete(&self) -> Result<()> {
-        match &self.source.status {
+impl Source {
+    pub(crate) fn require_complete(&self) -> Result<()> {
+        match &self.status {
             SourceStatus::Complete | SourceStatus::Empty => Ok(()),
             SourceStatus::InvalidSignature => bail!(evidence::InvalidSignature),
             SourceStatus::Unavailable(error)
@@ -226,6 +226,22 @@ impl Subscription {
 pub(crate) struct Observations {
     account: AccountId,
     subscriptions: Vec<Subscription>,
+}
+
+/// Publication preflight discloses only the owner's key and the metadata
+/// filter. All connections end with the same deadline or caller cancellation.
+pub(crate) async fn collect_profiles(relays: &[Relay], account: AccountId) -> Observations {
+    let deadline = Instant::now() + DEADLINE;
+    let subscriptions = join_all(
+        relays
+            .iter()
+            .map(|relay| subscribe(relay, account, Kind::Metadata, deadline)),
+    )
+    .await;
+    Observations {
+        account,
+        subscriptions,
+    }
 }
 
 pub(crate) async fn collect(

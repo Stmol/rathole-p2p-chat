@@ -4,6 +4,8 @@
 
 ### Added
 
+- In Profile, review a public name and a device list together or separately. Each has its own destinations, retry settings, results and stop action. Rathole checks for existing signed metadata before updating the display name. Local edits stay private.
+
 - Open Relays with `2` and press `n` to manage Nostr search and publication preferences independently of Iroh chat. Review edits before saving. Removing a publication destination or turning off its eligibility withdraws consent for future submissions there.
 - Relay entry hides typed and pasted URLs. The Iroh chat editor shows numbered origins so rows with different paths remain distinguishable without revealing the paths.
 

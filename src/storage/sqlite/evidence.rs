@@ -2,9 +2,10 @@
 //! barrier even if it is not an importable roster. A binding records a past
 //! verification, never proof that the domain still assigns that name.
 
-use super::{Repository, Snapshot};
+use super::{Repository, Snapshot, discovery};
 use crate::{
     domain::{
+        account_profile::Kind,
         contact::{ContactId, ContactKind},
         identity::AccountId,
     },
@@ -150,6 +151,30 @@ pub(super) fn read(db: &Connection, snapshot: &Snapshot) -> Result<State> {
     Ok(state)
 }
 
+impl Snapshot {
+    /// An authenticated successor or competing profile makes a retry unsafe
+    /// even when this lookup cannot supply a reviewable replacement.
+    pub(crate) fn supersedes_publication(
+        &self,
+        account: AccountId,
+        events: &[Evidence],
+    ) -> Result<bool> {
+        let Some(job) = self
+            .discovery
+            .publication(Kind::Metadata)
+            .filter(|_| account == self.local.account())
+        else {
+            return Ok(false);
+        };
+        let approved = Evidence::parse(account, job.event_json())?;
+        Ok(events.iter().any(|candidate| {
+            candidate.event().kind == approved.event().kind
+                && candidate.event().id != approved.event().id
+                && candidate.event().created_at >= approved.event().created_at
+        }))
+    }
+}
+
 impl Repository {
     pub(crate) fn remember(
         &mut self,
@@ -159,6 +184,9 @@ impl Repository {
     ) -> Result<Snapshot> {
         self.edit(|db, current| {
             ensure!(current == expected, "discovery state changed during lookup");
+            if current.supersedes_publication(account, events)? {
+                discovery::invalidate(db, Kind::Metadata)?;
+            }
             db.execute(
                 "DELETE FROM discovery_evidence WHERE account=?1",
                 [account.npub()],

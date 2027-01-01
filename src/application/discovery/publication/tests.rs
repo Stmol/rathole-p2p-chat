@@ -1,11 +1,12 @@
 use super::*;
 use crate::{
-    application::discovery::tests::LocalRelay,
+    application::{discovery::tests::LocalRelay, invitations},
     domain::{
+        account_profile::Retry,
         nostr::{MAX_RELAYS, NostrEdit, NostrRow},
         relay::{IrohEdit, RelaySource},
     },
-    invitation::{KIND, request::Request, test_roster},
+    invitation::{Change, KIND, request::Request, test_roster},
     network::identity::{peer_id_from_secret, restore_secret},
     storage::sqlite::Repository,
 };
@@ -294,7 +295,7 @@ async fn damaged_settings_block_publication_but_allow_offline_acceptance_and_opt
         Timestamp::now().as_secs(),
     );
     invitations::approve(&mut book, event, None).unwrap();
-    book.stop_publication().unwrap();
+    book.stop_publication(Kind::Roster).unwrap();
     drop(book);
     let mut book = open(&home);
     assert!(book.publication_status().unwrap().is_none());
@@ -459,7 +460,7 @@ async fn opt_out_deselection_and_expiry_prevent_dispatch_without_granting_new_co
     assert!(book.reserve_at(at(105)).unwrap().is_empty());
     approve(&mut book, &relays, Retry::Once);
     let item = reserve(&mut book, start());
-    book.stop_publication().unwrap();
+    book.stop_publication(Kind::Roster).unwrap();
     assert!(item.send_at(start).await.is_err());
     assert!(book.reserve_at(at(105)).unwrap().is_empty());
     let proof = approve(&mut book, &relays, Retry::Once);
@@ -587,7 +588,7 @@ async fn expired_or_superseded_review_does_not_authorise_a_send() {
     let review = book
         .review_at(vec![relay.clone()], Retry::Once, start())
         .unwrap();
-    let expiry = review.preview().expires_at;
+    let expiry = review.preview().devices.unwrap().expires_at;
     assert!(review.approve_at(&mut book, at(expiry)).is_err());
     let old = book
         .review_at(vec![relay.clone()], Retry::Once, start())
@@ -643,7 +644,7 @@ async fn opt_out_during_handshake_cancels_the_detached_exchange() {
         _ = &mut send => panic!("submission finished before handshake"),
         _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("did not connect"),
     };
-    book.stop_publication().unwrap();
+    book.stop_publication(Kind::Roster).unwrap();
     let error = tokio::time::timeout(Duration::from_secs(1), send)
         .await
         .unwrap()
@@ -680,4 +681,123 @@ async fn linked_profile_cannot_review_or_publish() {
     let error = book.review_publication(relays, Retry::Once).err().unwrap();
     assert!(error.to_string().contains("linked devices"));
     assert!(book.reserve_publication().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn metadata_retry_pins_bytes_across_local_edits_and_stops_on_newer_evidence() {
+    use crate::domain::{account_profile::PublicationTargets, contact::Alias};
+    use nostr::event::{EventBuilder, FinalizeEvent, Kind::Metadata as Profile};
+
+    let home = tempfile::tempdir().unwrap();
+    let mut book = open(&home);
+    let account = book.current().unwrap().local.account();
+    let (server, relay) = LocalRelay::start(account).await;
+    let targets = PublicationTargets {
+        relays: vec![relay],
+        retry: Retry::RetryTransient,
+    };
+    configure(&mut book, &targets.relays);
+    let (identity, _) = account::bootstrap(book.profile, &book.lock).unwrap();
+    let signed = |time| {
+        let event = EventBuilder::new(Profile, r#"{"name":"bob","display_name":"Bob"}"#)
+            .custom_created_at(time)
+            .finalize(identity.authority.signer().unwrap())
+            .unwrap();
+        serde_json::to_string(&event).unwrap()
+    };
+    let approved = signed(start());
+    let replacement = Evidence::parse(account, &signed(at(106))).unwrap();
+    let profile = Metadata::parse(account, &approved).unwrap();
+    book.offline(|db, snapshot| {
+        db.approve_review(snapshot, None, Some((&profile, &targets)), start())
+    })
+    .unwrap();
+    drop(identity);
+    let item = reserve(&mut book, start());
+    let (_, failed) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(async { drop(server.request().await) }, item.send_at(start))
+    })
+    .await
+    .unwrap();
+    assert!(book.record_at(failed.unwrap(), start()).is_err());
+    book.offline(|db, snapshot| db.set_display_name(snapshot, Alias::new("Private".into())?))
+        .unwrap();
+    drop(book);
+
+    let mut book = open(&home);
+    assert!(book.reserve_at(at(104)).unwrap().is_empty());
+    let item = reserve(&mut book, at(105));
+    let (wire, receipt) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(server.write(Profile, true), item.send_at(|| at(105)))
+    })
+    .await
+    .unwrap();
+    assert_eq!(serde_json::to_string(&wire).unwrap(), approved);
+    book.offline(|db, snapshot| db.remember(snapshot, account, &[replacement]))
+        .unwrap();
+    assert!(book.record_at(receipt.unwrap(), at(106)).is_err());
+    drop(book);
+    let mut book = open(&home);
+    assert!(book.metadata_status().unwrap().is_none());
+    assert!(book.reserve_at(at(140)).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn unsafe_signed_successor_cancels_pending_submission_and_withdraws_before_restart() {
+    use crate::domain::{
+        account_profile::{PublicationChoice, PublicationTargets},
+        contact::Alias,
+    };
+    use nostr::event::{EventBuilder, FinalizeEvent, Kind::Metadata as Profile, Tag};
+
+    let home = tempfile::tempdir().unwrap();
+    let mut book = open(&home);
+    let account = book.current().unwrap().local.account();
+    let (server, relay) = LocalRelay::start(account).await;
+    let targets = PublicationTargets {
+        relays: vec![relay],
+        retry: Retry::RetryTransient,
+    };
+    configure(&mut book, &targets.relays);
+    let (identity, _) = account::bootstrap(book.profile, &book.lock).unwrap();
+    let signer = identity.authority.signer().unwrap();
+    let approved = EventBuilder::new(Profile, r#"{"name":"bob","display_name":"Bob"}"#)
+        .custom_created_at(start())
+        .finalize(signer)
+        .unwrap();
+    let unsafe_profile = EventBuilder::new(Profile, "{}")
+        .tag(Tag::identifier("nsec1blocked"))
+        .custom_created_at(at(101))
+        .finalize(signer)
+        .unwrap();
+    drop(identity);
+    let profile = Metadata::parse(account, &serde_json::to_string(&approved).unwrap()).unwrap();
+    book.offline(|db, snapshot| {
+        db.approve_review(snapshot, None, Some((&profile, &targets)), start())
+    })
+    .unwrap();
+    let pending = reserve(&mut book, start());
+    let choice = PublicationChoice {
+        name: Some((Alias::new("Bob".into()).unwrap(), targets.clone())),
+        devices: None,
+    };
+    let request = review::OwnerRequest::Prepare(choice, targets.relays);
+    let (checked, ()) = tokio::join!(
+        request.check(&book),
+        server.read(Profile, Some(&unsafe_profile))
+    );
+    let error = checked.unwrap().commit(&mut book).err().unwrap();
+    assert_eq!(error.to_string(), "Unsafe signed profile content.");
+    assert!(pending.cancel.borrow().has_changed());
+    assert!(pending.send().await.is_err());
+    drop(book);
+    let mut book = open(&home);
+    assert!(book.metadata_status().unwrap().is_none());
+    assert!(book.reserve_at(at(140)).unwrap().is_empty());
+    let snapshot = book.current().unwrap();
+    assert!(snapshot.discovery.evidence.history.is_empty());
+    assert_eq!(
+        snapshot.profiles.cached(account).unwrap().metadata(),
+        &profile
+    );
 }

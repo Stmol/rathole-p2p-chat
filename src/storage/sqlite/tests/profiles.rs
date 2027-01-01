@@ -1,17 +1,15 @@
 use super::*;
 use crate::{
     domain::{
+        account_profile::Kind,
         contact::{Alias, ApprovalAction},
         nostr::{MAX_RELAYS, NostrPolicy, Relay, RelayHint},
     },
     network::{discovery::evidence::Evidence, nip05::Identifier},
-    storage::sqlite::{
-        discovery::Kind,
-        profiles::{
-            CachedProfile, State,
-            metadata::Metadata,
-            refresh::{RefreshCheck, RefreshResult},
-        },
+    storage::sqlite::profiles::{
+        CachedProfile, State,
+        metadata::Metadata,
+        refresh::{RefreshCheck, RefreshResult},
     },
 };
 

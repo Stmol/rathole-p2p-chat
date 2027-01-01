@@ -209,7 +209,7 @@ impl<R: ContactRepository> SessionRuntime<R> {
         if search {
             self.invalidate_friend("Search destinations changed. Review destinations again");
         }
-        self.invalidate_profile(hints, publish);
+        self.invalidate_profile(hints, publish || search);
         let result = self
             .repository
             .book()

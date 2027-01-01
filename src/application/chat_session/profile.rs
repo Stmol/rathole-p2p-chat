@@ -7,14 +7,18 @@ use crate::{
     application::{
         contacts::ContactBook,
         discovery::{
-            publication::{CheckedRequest, OwnerRequest, RENEWAL_WINDOW, Receipt, Review},
+            metadata::Refusal,
+            publication::{
+                RENEWAL_WINDOW, Receipt,
+                review::{CheckedRequest, OwnerRequest, Review},
+            },
             sharing::SharePreview,
         },
     },
     domain::{
         account_profile::{
-            ProfileIntent, ProfileRole, ProfileUpdate, ProfileView, PublishId, Renewal,
-            SETTINGS_PAUSE, ShareId, Status,
+            MetadataStatus, ProfileIntent, ProfileRole, ProfileUpdate, ProfileView, PublishId,
+            Renewal, SETTINGS_PAUSE, ShareId, Status,
         },
         nostr::{NostrPolicy, RelayHint},
     },
@@ -50,12 +54,14 @@ impl ContactBook {
             name: snapshot.display_name.clone(),
             role,
             hints: hints(policy),
+            sources: policy.search().relays().to_vec(),
             targets: policy
                 .publication_relays()
                 .filter(|_| role == ProfileRole::Primary)
                 .cloned()
                 .collect(),
             publication: self.status_at(Timestamp::now())?,
+            metadata: self.metadata_status()?,
             publication_pause: None,
         })
     }
@@ -172,24 +178,28 @@ impl ProfileSession {
 
     /// A retry must not race the receipt from its own reservation. Only
     /// renewal and expiry can wake a round while any sockets are active.
-    fn schedule(&mut self, status: Option<&Status>, now: Timestamp) {
-        self.wake = status.and_then(|status| {
-            if self.publication_pause.is_some() {
-                return None;
-            }
-            let boundary = match status.renewal {
-                Renewal::Current => status.expires_at - RENEWAL_WINDOW,
-                Renewal::Due => status.expires_at,
-                Renewal::Expired => return None,
-            };
-            let next = status
-                .targets
-                .iter()
-                .filter(|_| self.sending.is_empty())
-                .filter_map(|row| row.due.map(|time| time.as_secs()))
-                .fold(boundary, u64::min);
-            Some(Instant::now() + Duration::from_secs(next.saturating_sub(now.as_secs())))
+    fn schedule(
+        &mut self,
+        status: Option<&Status>,
+        metadata: Option<&MetadataStatus>,
+        now: Timestamp,
+    ) {
+        let boundary = status.and_then(|status| match status.renewal {
+            Renewal::Current => Some(status.expires_at - RENEWAL_WINDOW),
+            Renewal::Due => Some(status.expires_at),
+            Renewal::Expired => None,
         });
+        let pending = status
+            .into_iter()
+            .flat_map(|job| &job.targets)
+            .chain(metadata.into_iter().flat_map(|job| &job.targets))
+            .filter(|_| self.sending.is_empty())
+            .filter_map(|row| row.due.map(|time| time.as_secs()));
+        self.wake = pending
+            .chain(boundary)
+            .min()
+            .filter(|_| self.publication_pause.is_none())
+            .map(|next| Instant::now() + Duration::from_secs(next.saturating_sub(now.as_secs())));
     }
 }
 
@@ -237,8 +247,11 @@ impl<R: ContactRepository> SessionRuntime<R> {
         if view.role == ProfileRole::Primary {
             view.publication_pause = self.profile.publication_pause;
         }
-        self.profile
-            .schedule(view.publication.as_ref(), Timestamp::now());
+        self.profile.schedule(
+            view.publication.as_ref(),
+            view.metadata.as_ref(),
+            Timestamp::now(),
+        );
         self.emit(UiCommand::Profile(ProfileUpdate::Snapshot(view)));
         Ok(())
     }
@@ -263,9 +276,12 @@ impl<R: ContactRepository> SessionRuntime<R> {
                         ProfileUpdate::PublicationReady(id, preview)
                     }
                     Ok(None) => ProfileUpdate::Approved(id),
-                    Err(_) => ProfileUpdate::Failed(
+                    Err(error) => ProfileUpdate::Failed(
                         id.0,
-                        "Publication check failed. Verify settings, credentials, clock and status.",
+                        error.downcast_ref::<Refusal>().map_or(
+                            "Publication check failed. Verify settings, credentials, clock and status.",
+                            |refusal| refusal.0,
+                        ),
                     ),
                 };
                 self.emit(UiCommand::Profile(update));
@@ -403,31 +419,30 @@ impl<R: ContactRepository> SessionRuntime<R> {
                         .map_err(|_| "Could not copy profile.")?;
                     Update::Shared(id)
                 }
-                ReviewPublication(id, relays, retry) => {
+                ReviewPublication(id, choice, sources) => {
                     primary()?;
-                    if relays.is_empty() || relays.iter().any(|relay| !view.targets.contains(relay))
-                    {
-                        return Err("Select eligible publication destinations.");
+                    if sources != choice.sources(&view.sources) {
+                        return Err(SETTINGS_CHANGED);
                     }
                     self.profile
-                        .check_owner(book, id, OwnerRequest::Prepare(relays, retry));
+                        .check_owner(book, id, OwnerRequest::Prepare(choice, sources));
                     return Ok(None);
                 }
-                ConfirmPublication(id, relays, retry) => {
+                ConfirmPublication(id, choice) => {
                     primary()?;
                     let Some(Preview::Publication(current, review)) = prior else {
                         return Err("Review publication again.");
                     };
-                    if current != id || review.relays() != relays || review.retry() != retry {
+                    if current != id || review.choice() != choice {
                         return Err("Publication choices changed. Review again.");
                     }
                     self.profile
                         .check_owner(book, id, OwnerRequest::Approve(review));
                     return Ok(None);
                 }
-                Stop(id) => {
+                Stop(id, kind) => {
                     primary()?;
-                    book.stop_publication()
+                    book.stop_publication(kind)
                         .map_err(|_| "Could not verify stop. Check publication status.")?;
                     Update::Stopped(id)
                 }

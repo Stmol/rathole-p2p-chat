@@ -5,12 +5,12 @@ use crate::{
     domain::{
         account_profile::{ProfileRole, PublishId, RequestId, Retry, ShareId},
         contact::Alias,
-        profile::contains_secret,
+        profile::{contains_secret, public_name},
     },
     tui::components::{
         form::Viewport,
         profile::ProfileProps,
-        state::profile::{Control, Page, ProfileState},
+        state::profile::{Control, Page, ProfileState, PublicationDraft},
     },
 };
 
@@ -55,7 +55,9 @@ impl TuiApp {
             return;
         }
         if action == Action::CloseOverlay {
-            if state.pending.is_some() || state.page.review() {
+            if state.pending.is_some()
+                || matches!(state.page, Page::ShareReview(..) | Page::PublishReview(..))
+            {
                 self.pending_effect = Some(UiEffect::Profile(ProfileIntent::Cancel));
             }
             self.overlay.profile = None;
@@ -89,12 +91,23 @@ impl TuiApp {
             Action::Activate | Action::ConfirmReview => {}
             _ => {
                 state.viewport = frame;
-                if state.editing()
-                    && let Page::Name { editor, .. } = &mut state.page
-                {
+                if state.editing(view) {
                     state.scroll = None;
                     state.viewport = None;
-                    match edit_name(editor, action) {
+                    let result = match &mut state.page {
+                        Page::Name { editor, .. } => edit_name(editor, action),
+                        Page::Publish(draft) => {
+                            edit_name(&mut draft.editor, action).and_then(|notice| {
+                                let text = draft.editor.text();
+                                if !text.is_empty() && public_name(text.into()).is_err() {
+                                    return Err(SecretInput);
+                                }
+                                Ok(notice)
+                            })
+                        }
+                        _ => unreachable!("only name editors accept text"),
+                    };
+                    match result {
                         Ok(notice) => state.notice = notice,
                         Err(SecretInput) => *state = ProfileState::new(Page::UnsafeName),
                     }
@@ -136,11 +149,11 @@ impl TuiApp {
                 return;
             }
             (Page::Home, Some(Publish)) => {
-                *state = publication();
+                *state = publication(view.name.as_ref());
                 return;
             }
-            (Page::Home, Some(Stop)) => {
-                *state = ProfileState::new(Page::Stop);
+            (Page::Home, Some(Stop(kind))) => {
+                *state = ProfileState::new(Page::Stop(*kind));
                 return;
             }
             (Page::Home | Page::Share(_), Some(Copy)) => ProfileIntent::Copy(next()),
@@ -163,32 +176,62 @@ impl TuiApp {
                 }
                 ProfileIntent::ReviewShare(ShareId(next()), hints.clone())
             }
-            (Page::Publish { targets, .. }, Some(Target(index))) => {
-                toggle(targets, &view.targets[*index]);
+            (Page::Publish(draft), Some(Toggle(kind))) => {
+                draft.toggle(*kind);
+                state.scroll = None;
                 state.notice = None;
                 return;
             }
-            (Page::Publish { retry, .. }, Some(ToggleRetry)) => {
-                *retry = match retry {
+            (Page::Publish(_), Some(DraftName)) => {
+                state.selected += 1;
+                state.scroll = None;
+                state.notice = None;
+                return;
+            }
+            (Page::Publish(draft), Some(Target(kind, index))) => {
+                let targets = draft.targets_mut(*kind).as_mut().expect("selected event");
+                toggle(&mut targets.relays, &view.targets[*index]);
+                return;
+            }
+            (Page::Publish(draft), Some(ToggleRetry(kind))) => {
+                let targets = draft.targets_mut(*kind).as_mut().expect("selected event");
+                targets.retry = match targets.retry {
                     Retry::Once => Retry::RetryTransient,
                     Retry::RetryTransient => Retry::Once,
                 };
                 return;
             }
-            (Page::Publish { targets, retry }, Some(ReviewPublication)) => {
-                if targets.is_empty() {
-                    state.notice = Some("Select a relay first");
+            (Page::Publish(draft), Some(ReviewPublication)) => {
+                let choice = match draft.choice() {
+                    Ok(choice) => choice,
+                    Err(message) => {
+                        state.notice = Some(message);
+                        state.scroll = None;
+                        return;
+                    }
+                };
+                if choice.name.is_some() {
+                    *state = ProfileState::new(Page::Sources(choice));
                     return;
                 }
-                ProfileIntent::ReviewPublication(PublishId(next()), targets.clone(), *retry)
+                ProfileIntent::ReviewPublication(PublishId(next()), choice, vec![])
+            }
+            (Page::Sources(choice), None) if view.role == ProfileRole::Primary => {
+                ProfileIntent::ReviewPublication(
+                    PublishId(next()),
+                    choice.clone(),
+                    choice.sources(&view.sources),
+                )
             }
             (Page::ShareReview(id, profile), None) => {
                 ProfileIntent::ConfirmShare(*id, profile.hints().to_vec())
             }
             (Page::PublishReview(id, preview), None) if view.role == ProfileRole::Primary => {
-                ProfileIntent::ConfirmPublication(*id, preview.relays.clone(), preview.retry)
+                ProfileIntent::ConfirmPublication(*id, preview.choice.clone())
             }
-            (Page::Stop, None) if view.role == ProfileRole::Primary => ProfileIntent::Stop(next()),
+            (Page::Stop(kind), None) if view.role == ProfileRole::Primary => {
+                ProfileIntent::Stop(next(), *kind)
+            }
             _ => return,
         };
         state.pending = Some(intent.clone());
@@ -203,6 +246,7 @@ impl TuiApp {
             let changed = old.account != view.account
                 || old.role != view.role
                 || old.targets != view.targets
+                || old.sources != view.sources
                 || old.hints != view.hints;
             self.data.profile = view;
             if let Some(state) = self.overlay.profile.as_mut() {
@@ -210,7 +254,10 @@ impl TuiApp {
                     return;
                 }
                 if self.data.profile.publication_pause.is_some()
-                    && matches!(state.page, Page::Publish { .. } | Page::PublishReview(..))
+                    && matches!(
+                        state.page,
+                        Page::Publish(_) | Page::Sources(_) | Page::PublishReview(..)
+                    )
                 {
                     *state = ProfileState::new(Page::Home);
                 } else if changed {
@@ -249,9 +296,9 @@ impl TuiApp {
             return;
         };
         let notice = match (update, pending) {
-            (Saved(id), ProfileIntent::Save(expected, _)) if id == *expected => {
+            (Saved(id), ProfileIntent::Save(expected, name)) if id == *expected => {
                 if matches!(state.page, Page::Name { welcome: true, .. }) {
-                    self.overlay.profile = (state.selected == 1).then(publication);
+                    self.overlay.profile = (state.selected == 1).then(|| publication(Some(name)));
                     return;
                 }
                 "Local name saved"
@@ -263,7 +310,7 @@ impl TuiApp {
             (Approved(id), ProfileIntent::ConfirmPublication(expected, ..)) if id == *expected => {
                 "Publication approved"
             }
-            (Stopped(id), ProfileIntent::Stop(expected)) if id == *expected => {
+            (Stopped(id), ProfileIntent::Stop(expected, _)) if id == *expected => {
                 "Stopped. Copies may remain."
             }
             (ShareReady(id, profile), ProfileIntent::ReviewShare(expected, hints))
@@ -276,13 +323,22 @@ impl TuiApp {
             }
             (
                 PublicationReady(id, preview),
-                ProfileIntent::ReviewPublication(expected, targets, retry),
-            ) if id == *expected
-                && preview.npub == self.data.profile.account.npub()
-                && preview.relays == *targets
-                && preview.retry == *retry
-                && self.data.profile.role == ProfileRole::Primary =>
-            {
+                ProfileIntent::ReviewPublication(expected, choice, _),
+            ) if id == *expected && self.data.profile.role == ProfileRole::Primary => {
+                if preview.npub != self.data.profile.account.npub()
+                    || preview.choice != *choice
+                    || preview.devices.is_some() != choice.devices.is_some()
+                    || preview
+                        .metadata
+                        .as_ref()
+                        .map(|profile| profile.display_name.as_str())
+                        != choice.name.as_ref().map(|(name, _)| name.as_str())
+                {
+                    *state = ProfileState::new(Page::Home);
+                    state.notice = Some("Publication changed. Review again.");
+                    self.pending_effect = Some(UiEffect::Profile(ProfileIntent::Cancel));
+                    return;
+                }
                 *state = ProfileState::new(Page::PublishReview(id, preview));
                 return;
             }
@@ -293,11 +349,14 @@ impl TuiApp {
     }
 }
 
-fn publication() -> ProfileState {
-    ProfileState::new(Page::Publish {
-        targets: vec![],
-        retry: Retry::Once,
-    })
+fn publication(name: Option<&Alias>) -> ProfileState {
+    let mut draft = PublicationDraft::default();
+    if let Some(name) = name
+        && public_name(name.as_str().into()).is_ok()
+    {
+        draft.editor.paste(name.as_str());
+    }
+    ProfileState::new(Page::Publish(draft))
 }
 
 pub(super) fn toggle<T: PartialEq + Clone>(items: &mut Vec<T>, item: &T) {

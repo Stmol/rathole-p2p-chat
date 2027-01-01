@@ -3,29 +3,25 @@
 //! Dropping it consumes the reservation. Revocation cancels the socket but
 //! cannot retract bytes already written. Only the book commits a receipt.
 
+pub(in crate::application) mod review;
 #[cfg(test)]
 mod tests;
 
 use crate::{
-    application::{
-        contacts::{ContactBook, WriteFailure},
-        invitations,
-    },
+    application::contacts::{ContactBook, WriteFailure},
     domain::{
-        account_profile::{
-            Coverage, Outcome, PublicationPreview, RelayStatus, Renewal, Retry, Status,
-        },
-        identity::PeerId,
+        account_profile::{Coverage, Kind, MetadataStatus, Outcome, RelayStatus, Renewal, Status},
         nostr::{MAX_RELAYS, NostrPolicy, Relay},
     },
-    invitation::{Change, VerifiedInvitation},
-    network::discovery::{DEADLINE, SubmissionError},
+    invitation::VerifiedInvitation,
+    network::discovery::{DEADLINE, SubmissionError, evidence::Evidence},
     storage::{
         ProfileLock, StorageProfile, account,
         settings::{NostrSave, SettingsStore},
         sqlite::{
-            LocalIdentity, Role, Snapshot,
-            discovery::{Kind, Reservation},
+            Role, Snapshot,
+            discovery::{Publication, Reservation},
+            profiles::metadata::Metadata,
         },
     },
 };
@@ -35,14 +31,6 @@ use std::{future::poll_fn, sync::Arc, task::Poll};
 use tokio::sync::watch;
 
 pub(in crate::application) const RENEWAL_WINDOW: u64 = 86_400;
-
-#[must_use = "discarding this review does not grant consent"]
-pub struct Review {
-    cancelled: watch::Receiver<()>,
-    event: VerifiedInvitation,
-    relays: Vec<Relay>,
-    retry: Retry,
-}
 
 fn policy(lock: &ProfileLock, profile: StorageProfile) -> Result<NostrPolicy> {
     Ok(lock.settings(profile)?.inspect()?.1.nostr().clone())
@@ -95,7 +83,7 @@ impl ContactBook {
         if current.publication_relays().ne(next.publication_relays()) {
             self.publications.send_replace(());
         }
-        self.submissions.retain(|relay, sender| {
+        self.submissions.retain(|(_, relay), sender| {
             let keep = current.can_publish(relay) && next.can_publish(relay);
             if !keep {
                 sender.send_replace(());
@@ -131,72 +119,27 @@ impl ContactBook {
         }
     }
 
+    fn cancel_kind(&mut self, kind: Kind) {
+        self.publications.send_replace(());
+        self.submissions.retain(|(active, _), sender| {
+            if *active == kind {
+                sender.send_replace(());
+            }
+            *active != kind
+        });
+    }
+
     fn reconcile_publication(&mut self) -> Result<NostrPolicy> {
         let settings = policy(&self.lock, self.profile)?;
-        if self
-            .current()?
-            .discovery
-            .publication(Kind::Roster)
-            .is_some()
-        {
+        if self.current()?.discovery.has_publication() {
             self.offline(|db, expected| db.restrict_publication(expected, &settings, &settings))?;
         }
         Ok(settings)
     }
 
-    /// Issue locally for review only. A changed roster invalidates consent
-    /// even if the owner subsequently discards this review.
-    pub fn review_publication(&mut self, relays: Vec<Relay>, retry: Retry) -> Result<Review> {
-        self.review_at(relays, retry, Timestamp::now())
-    }
-
-    fn review_at(&mut self, relays: Vec<Relay>, retry: Retry, now: Timestamp) -> Result<Review> {
-        selected(&self.reconcile_publication()?, &relays)?;
-        let (identity, _) = account::bootstrap(self.profile, &self.lock)?;
-        let (prior, event) = invitations::prepare(identity, Change::Renew, now)?;
-        self.commit_review(prior, event, relays, retry, now)
-    }
-
-    fn commit_review(
-        &mut self,
-        prior: LocalIdentity,
-        event: VerifiedInvitation,
-        relays: Vec<Relay>,
-        retry: Retry,
-        now: Timestamp,
-    ) -> Result<Review> {
-        ensure!(
-            self.current()?.local == prior,
-            "profile changed during publication review"
-        );
-        event.check_window(now)?;
-        let unchanged = matches!(prior.role(), Role::Owner(Some(json)) if *json == event.json());
-        if !unchanged {
-            self.cancel_publications();
-        } else {
-            self.publications.send_replace(());
-        }
-        self.offline(|db, expected| {
-            ensure!(
-                &db.load()? == expected,
-                "profile changed before publication review"
-            );
-            if !unchanged {
-                db.save_roster(&prior, &event)?;
-            }
-            db.load()
-        })?;
-        Ok(Review {
-            cancelled: self.publications.subscribe(),
-            event,
-            relays,
-            retry,
-        })
-    }
-
-    pub fn stop_publication(&mut self) -> Result<()> {
-        self.cancel_publications();
-        self.offline(|db, expected| db.revoke_publication(expected, Kind::Roster))
+    pub(crate) fn stop_publication(&mut self, kind: Kind) -> Result<()> {
+        self.cancel_kind(kind);
+        self.offline(|db, expected| db.revoke_publication(expected, kind))
     }
 
     pub fn publication_status(&mut self) -> Result<Option<Status>> {
@@ -230,36 +173,32 @@ impl ContactBook {
             1..=RENEWAL_WINDOW => Renewal::Due,
             _ => Renewal::Current,
         };
-        let accepted = job
-            .targets
-            .iter()
-            .filter(|row| row.outcome == Outcome::Accepted)
-            .count();
-        let coverage = match accepted {
-            0 => Coverage::Unconfirmed,
-            count if count == job.targets.len() => Coverage::Complete,
-            _ => Coverage::Partial,
-        };
-        let targets = job
-            .targets
-            .iter()
-            .map(|target| RelayStatus {
-                relay: target.relay.clone(),
-                enabled: target.enabled,
-                attempts: target.attempt,
-                outcome: target.outcome,
-                due: target
-                    .due(job.retry)
-                    .map(|time| time.max(Timestamp::from_secs(event.revision())))
-                    .filter(|time| {
-                        time.as_secs() < event.expires_at() && renewal != Renewal::Expired
-                    }),
-            })
-            .collect();
+        let (coverage, targets) =
+            relay_status(job, Timestamp::from_secs(event.revision()), |time| {
+                time.as_secs() < event.expires_at() && renewal != Renewal::Expired
+            });
         Ok(Some(Status {
             event_id: event.event_id(),
             expires_at: event.expires_at(),
             renewal,
+            coverage,
+            targets,
+        }))
+    }
+
+    pub(in crate::application) fn metadata_status(&self) -> Result<Option<MetadataStatus>> {
+        let snapshot = self.current()?;
+        let Some(job) = snapshot.discovery.publication(Kind::Metadata) else {
+            return Ok(None);
+        };
+        let profile = Metadata::parse(snapshot.local.account(), job.event_json())?;
+        if let Some(name) = profile.display_name() {
+            crate::domain::profile::public_name(name.to_owned())?;
+        }
+        let (coverage, targets) = relay_status(job, profile.created_at(), |_| true);
+        Ok(Some(MetadataStatus {
+            event_id: profile.id().to_hex(),
+            display_name: profile.display_name().map(str::to_owned),
             coverage,
             targets,
         }))
@@ -279,21 +218,28 @@ impl ContactBook {
             "publication round already in progress"
         );
         self.reconcile_publication()?;
-        let Some(status) = self.status_at(now)? else {
-            return Ok(Vec::new());
-        };
+        let roster = self
+            .status_at(now)?
+            .into_iter()
+            .flat_map(|status| status.targets)
+            .map(|row| (Kind::Roster, row));
+        let metadata = self
+            .metadata_status()?
+            .into_iter()
+            .flat_map(|status| status.targets)
+            .map(|row| (Kind::Metadata, row));
         let mut work = Vec::new();
-        for row in status.targets {
+        for (kind, row) in roster.chain(metadata) {
             if row.due.is_some_and(|time| time <= now) {
-                self.offline(|db, expected| db.reserve(expected, Kind::Roster, &row.relay, now))?;
+                self.offline(|db, expected| db.reserve(expected, kind, &row.relay, now))?;
                 let reservation = self
                     .current()?
                     .discovery
-                    .publication(Kind::Roster)
+                    .publication(kind)
                     .expect("committed publication reservation")
                     .reservation(&row.relay)?;
                 let (sender, cancel) = watch::channel(());
-                self.submissions.insert(row.relay, sender);
+                self.submissions.insert((kind, row.relay), sender);
                 work.push(Submission {
                     reservation,
                     lock: self.lock.clone(),
@@ -313,7 +259,7 @@ impl ContactBook {
     fn record_at(&mut self, receipt: Receipt, now: Timestamp) -> Result<()> {
         ensure!(
             self.submissions
-                .get(receipt.relay())
+                .get(&(receipt.reservation.kind(), receipt.relay().clone()))
                 .is_some_and(|sender| receipt.cancel.same_channel(&sender.subscribe())
                     && !receipt.cancel.borrow().has_changed()),
             "obsolete publication round"
@@ -331,140 +277,36 @@ impl ContactBook {
     }
 }
 
-impl Review {
-    pub(in crate::application) fn preview(&self) -> PublicationPreview {
-        PublicationPreview {
-            npub: self.npub(),
-            active: self.active().len(),
-            withdrawn: self.withdrawn().len(),
-            revision: self.event.revision(),
-            expires_at: self.event.expires_at(),
-            relays: self.relays.clone(),
-            retry: self.retry,
-            disclosure: self.disclosure(),
-        }
-    }
-    pub fn disclosure(&self) -> &'static str {
-        "Publication links your account to all active and withdrawn device IDs. Others may retain copies even after you stop publishing."
-    }
-    pub fn signed_event(&self) -> String {
-        self.event.json()
-    }
-    pub fn npub(&self) -> String {
-        self.event.account().npub()
-    }
-    pub fn active(&self) -> &[PeerId] {
-        self.event.peers()
-    }
-    pub fn withdrawn(&self) -> &[PeerId] {
-        self.event.revoked()
-    }
-    pub fn relays(&self) -> &[Relay] {
-        &self.relays
-    }
-    pub fn retry(&self) -> Retry {
-        self.retry
-    }
-    pub fn approve(self, book: &mut ContactBook) -> Result<()> {
-        self.approve_at(book, Timestamp::now())
-    }
-    fn approve_at(self, book: &mut ContactBook, now: Timestamp) -> Result<()> {
-        let (identity, _) = account::bootstrap(book.profile, &book.lock)?;
-        identity.authority.signer()?;
-        drop(identity);
-        self.commit_approval(book, now)
-    }
-    fn commit_approval(self, book: &mut ContactBook, now: Timestamp) -> Result<()> {
-        ensure!(
-            self.cancelled.same_channel(&book.publications.subscribe())
-                && !self.cancelled.has_changed()?,
-            "obsolete publication review"
-        );
-        selected(&policy(&book.lock, book.profile)?, &self.relays)?;
-        book.cancel_publications();
-        book.offline(|db, expected| {
-            db.approve_publication(
-                expected,
-                Kind::Roster,
-                &self.event.json(),
-                &self.relays,
-                self.retry == Retry::RetryTransient,
-                now,
-            )
+fn relay_status(
+    job: &Publication,
+    created_at: Timestamp,
+    eligible: impl Fn(&Timestamp) -> bool,
+) -> (Coverage, Vec<RelayStatus>) {
+    let accepted = job
+        .targets
+        .iter()
+        .filter(|row| row.outcome == Outcome::Accepted)
+        .count();
+    let coverage = match accepted {
+        0 => Coverage::Unconfirmed,
+        count if count == job.targets.len() => Coverage::Complete,
+        _ => Coverage::Partial,
+    };
+    let targets = job
+        .targets
+        .iter()
+        .map(|target| RelayStatus {
+            relay: target.relay.clone(),
+            enabled: target.enabled,
+            attempts: target.attempt,
+            outcome: target.outcome,
+            due: target
+                .due(job.retry)
+                .map(|time| time.max(created_at))
+                .filter(&eligible),
         })
-    }
-}
-
-/// Credential access and signing happen on a blocking thread. Only the
-/// session may apply the public result, after rechecking policy and history.
-pub(in crate::application) enum OwnerRequest {
-    Prepare(Vec<Relay>, Retry),
-    Approve(Box<Review>),
-}
-
-pub(in crate::application) struct CheckedRequest {
-    prior: LocalIdentity,
-    decision: Decision,
-}
-
-enum Decision {
-    Prepared(Box<VerifiedInvitation>, Vec<Relay>, Retry),
-    Approved(Box<Review>),
-}
-
-impl OwnerRequest {
-    pub(in crate::application) fn check(
-        self,
-        book: &ContactBook,
-    ) -> impl Future<Output = Result<CheckedRequest>> + use<> {
-        check_owner(
-            book.lock.clone(),
-            book.profile,
-            move |identity, snapshot| {
-                let decision = match self {
-                    Self::Prepare(relays, retry) => {
-                        let (_, event) =
-                            invitations::prepare(identity, Change::Renew, Timestamp::now())?;
-                        Decision::Prepared(Box::new(event), relays, retry)
-                    }
-                    Self::Approve(review) => {
-                        ensure!(
-                            identity
-                                .authority
-                                .roster()
-                                .is_some_and(|current| current.json() == review.event.json()),
-                            "owner roster changed"
-                        );
-                        Decision::Approved(review)
-                    }
-                };
-                Ok(CheckedRequest {
-                    prior: snapshot.local,
-                    decision,
-                })
-            },
-        )
-    }
-}
-
-impl CheckedRequest {
-    pub(in crate::application) fn commit(self, book: &mut ContactBook) -> Result<Option<Review>> {
-        ensure!(
-            self.prior == book.current()?.local,
-            "owner changed during credential check"
-        );
-        match self.decision {
-            Decision::Prepared(event, relays, retry) => {
-                selected(&book.reconcile_publication()?, &relays)?;
-                book.commit_review(self.prior, *event, relays, retry, Timestamp::now())
-                    .map(Some)
-            }
-            Decision::Approved(review) => {
-                review.commit_approval(book, Timestamp::now())?;
-                Ok(None)
-            }
-        }
-    }
+        .collect();
+    (coverage, targets)
 }
 
 async fn check_owner<T: Send + 'static>(
@@ -508,27 +350,52 @@ impl Receipt {
     }
 }
 
+enum Dispatch {
+    Devices(Box<VerifiedInvitation>),
+    Name(Evidence),
+}
+
+impl Dispatch {
+    fn event(&self) -> &nostr::event::Event {
+        match self {
+            Self::Devices(roster) => roster.event(),
+            Self::Name(profile) => profile.event(),
+        }
+    }
+}
+
 impl Submission {
     pub fn relay(&self) -> &Relay {
         self.reservation.relay()
     }
 
-    async fn eligible(&self, clock: fn() -> Timestamp) -> Result<VerifiedInvitation> {
+    async fn eligible(&self, clock: fn() -> Timestamp) -> Result<Dispatch> {
         let reservation = self.reservation.clone();
         let lock = self.lock.clone();
         let profile = self.profile;
         let event = check_owner(lock.clone(), profile, move |identity, snapshot| {
-            let event = identity
-                .authority
-                .roster()
-                .context("missing owner roster")?
-                .clone();
-            drop(identity);
-            snapshot
+            let job = snapshot
                 .discovery
-                .publication(Kind::Roster)
-                .context("publication consent withdrawn")?
-                .pending(&reservation)?;
+                .publication(reservation.kind())
+                .context("publication consent withdrawn")?;
+            job.pending(&reservation)?;
+            let event = match reservation.kind() {
+                Kind::Roster => {
+                    let roster = identity
+                        .authority
+                        .roster()
+                        .context("missing owner roster")?;
+                    Dispatch::Devices(Box::new(roster.clone()))
+                }
+                Kind::Metadata => {
+                    let profile = Evidence::parse(identity.account_id, job.event_json())?;
+                    snapshot
+                        .discovery
+                        .evidence
+                        .check_profile(identity.account_id, &profile)?;
+                    Dispatch::Name(profile)
+                }
+            };
             ensure!(
                 policy(&lock, profile)?.can_publish(reservation.relay()),
                 "publication relay disabled"
@@ -539,7 +406,13 @@ impl Submission {
         ensure!(!self.cancel.has_changed()?, "publication cancelled");
         let now = clock();
         self.reservation.check_time(now)?;
-        event.check_window(now)?;
+        match &event {
+            Dispatch::Devices(roster) => roster.check_window(now)?,
+            Dispatch::Name(profile) => ensure!(
+                profile.event().created_at <= now,
+                "clock precedes published profile"
+            ),
+        }
         Ok(event)
     }
 

@@ -1,7 +1,7 @@
 //! Authentication covers the entire event. Only the two display labels are
 //! interpreted here. Address verification still needs a separate NIP-05 proof.
 
-use std::{fmt, sync::Arc};
+use std::{collections::HashSet, fmt, sync::Arc};
 
 use anyhow::{Context, Result, anyhow, ensure};
 use nostr::{
@@ -11,27 +11,54 @@ use nostr::{
 use serde::de::{Deserialize, DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor};
 
 use crate::{
-    domain::{contact::Alias, identity::AccountId, profile::contains_secret},
-    network::discovery::evidence::Evidence,
+    domain::{
+        contact::Alias,
+        identity::AccountId,
+        profile::{contains_secret, has_secret_prefix},
+    },
+    network::{discovery::evidence::Evidence, nip05::Identifier},
 };
 
 #[derive(Clone, Default, Eq, PartialEq)]
 struct Labels {
     name: Option<Alias>,
     display_name: Option<Alias>,
+    duplicate_fields: bool,
 }
 
 impl<'de> Deserialize<'de> for Labels {
     fn deserialize<D: Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
         let mut labels = Self::default();
-        input.deserialize_map(ProfileFields(Some(&mut labels)))?;
+        let mut duplicate_fields = false;
+        input.deserialize_map(ProfileFields(
+            Scope::Labels(&mut labels),
+            &mut duplicate_fields,
+        ))?;
+        labels.duplicate_fields = duplicate_fields;
         Ok(labels)
     }
 }
 
 // Inspect decoded strings before a map can collapse duplicate keys. Nested
 // objects may contain their own name fields, but only the root supplies labels.
-struct ProfileFields<'a>(Option<&'a mut Labels>);
+enum Scope<'a> {
+    Labels(&'a mut Labels),
+    Evidence,
+    Address,
+    Nested,
+}
+
+struct ProfileFields<'a>(Scope<'a>, &'a mut bool);
+
+fn short_public_address(text: &str) -> bool {
+    let Some((local, domain)) = text.split_once('@') else {
+        return false;
+    };
+    has_secret_prefix(local)
+        && local.len() < AccountId::NPUB_LEN
+        && !contains_secret(domain)
+        && Identifier::parse(text).is_ok()
+}
 
 impl<'de> DeserializeSeed<'de> for ProfileFields<'_> {
     type Value = ();
@@ -49,13 +76,21 @@ impl<'de> Visitor<'de> for ProfileFields<'_> {
     }
 
     fn visit_map<M: MapAccess<'de>>(mut self, mut fields: M) -> Result<(), M::Error> {
+        let mut keys = HashSet::new();
         while let Some(key) = fields.next_key::<String>()? {
-            Self(None).visit_str(&key)?;
-            let slot = match (self.0.as_deref_mut(), key.as_str()) {
-                (Some(labels), "name") => &mut labels.name,
-                (Some(labels), "display_name") => &mut labels.display_name,
+            ProfileFields(Scope::Nested, self.1).visit_str(&key)?;
+            if !keys.insert(key.clone()) {
+                *self.1 = true;
+            }
+            let slot = match (&mut self.0, key.as_str()) {
+                (Scope::Labels(labels), "name") => &mut labels.name,
+                (Scope::Labels(labels), "display_name") => &mut labels.display_name,
+                (Scope::Labels(_) | Scope::Evidence, "nip05") => {
+                    fields.next_value_seed(ProfileFields(Scope::Address, self.1))?;
+                    continue;
+                }
                 _ => {
-                    fields.next_value_seed(Self(None))?;
+                    fields.next_value_seed(ProfileFields(Scope::Nested, self.1))?;
                     continue;
                 }
             };
@@ -63,19 +98,24 @@ impl<'de> Visitor<'de> for ProfileFields<'_> {
                 return Err(M::Error::custom("duplicate profile label"));
             }
             let text = fields.next_value::<String>()?;
-            Self(None).visit_str(&text)?;
+            ProfileFields(Scope::Nested, self.1).visit_str(&text)?;
             *slot = Some(Alias::new(text).map_err(M::Error::custom)?);
         }
         Ok(())
     }
 
     fn visit_seq<S: SeqAccess<'de>>(self, mut items: S) -> Result<(), S::Error> {
-        while items.next_element_seed(Self(None))?.is_some() {}
+        while items
+            .next_element_seed(ProfileFields(Scope::Nested, self.1))?
+            .is_some()
+        {}
         Ok(())
     }
 
     fn visit_str<E: Error>(self, text: &str) -> Result<(), E> {
-        if contains_secret(text) {
+        if contains_secret(text)
+            && !(matches!(self.0, Scope::Address) && short_public_address(text))
+        {
             return Err(E::custom("unsafe profile content"));
         }
         Ok(())
@@ -118,12 +158,50 @@ impl fmt::Debug for Metadata {
 }
 
 impl Metadata {
+    fn check_tags(proof: &Evidence) -> Result<()> {
+        ensure!(
+            !proof
+                .event()
+                .tags
+                .iter()
+                .flat_map(|tag| tag.as_slice())
+                .any(|field| contains_secret(field)),
+            "unsafe profile tags"
+        );
+        Ok(())
+    }
+
+    /// Malformed bodies still block stale updates. Never store key material
+    /// from signed extensions, including escaped strings or duplicate fields.
+    pub(crate) fn check_evidence(proof: &Evidence) -> Result<()> {
+        Self::check_tags(proof)?;
+        let content = &proof.event().content;
+        let mut input = serde_json::Deserializer::from_str(content);
+        match ProfileFields(Scope::Evidence, &mut false)
+            .deserialize(&mut input)
+            .and_then(|()| input.end())
+        {
+            Ok(()) => Ok(()),
+            Err(error) if (error.is_syntax() || error.is_eof()) && !contains_secret(content) => {
+                Ok(())
+            }
+            Err(_) => anyhow::bail!("unsafe profile evidence"),
+        }
+    }
+
+    /// Older caches can retain a signed extension with duplicate keys, but
+    /// editing it via a map would silently discard part of the signed value.
+    pub(crate) fn ensure_editable(&self) -> Result<()> {
+        ensure!(!self.labels.duplicate_fields, "ambiguous profile fields");
+        Ok(())
+    }
+
     pub fn parse(account: AccountId, json: &str) -> Result<Self> {
         let evidence = Evidence::parse(account, json)?;
         let event = evidence.event();
         ensure!(event.kind == Kind::Metadata, "expected kind 0 profile");
         super::seconds(event.created_at).context("invalid profile timestamp")?;
-        ensure!(!contains_secret(json), "unsafe profile content");
+        Self::check_tags(&evidence)?;
         let labels = serde_json::from_str(&event.content)
             .map_err(|_| anyhow!("invalid profile object or display labels"))?;
         Ok(Self {

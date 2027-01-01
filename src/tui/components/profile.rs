@@ -1,13 +1,16 @@
 //! Profile replaces the whole frame so unrelated conversation, endpoint and
 //! clipboard data cannot show through. A review advances by visible rows only.
+mod publication;
+
 use super::{
-    form::{Document, Viewport, date},
+    form::{Document, Viewport},
     state::profile::{Control, Page, ProfileState},
 };
 use crate::{
-    domain::account_profile::{ProfileRole, ProfileView, Renewal, Retry, Status},
+    domain::account_profile::{ProfileRole, ProfileView, Retry},
     tui::{config::OverlayConfig, theme::UiTheme},
 };
+use publication::label;
 use ratatui::{Frame, layout::Rect, style::Style};
 
 pub(crate) struct ProfileProps<'a> {
@@ -29,10 +32,11 @@ pub(crate) fn render_profile(
         Page::Name { welcome: true, .. } => " Welcome to Rathole ",
         Page::Name { .. } => " Edit local name ",
         Page::Share(_) => " Share profile ",
-        Page::Publish { .. } => " Publish ",
+        Page::Publish(_) => " Publish profile ",
+        Page::Sources(_) => " Check existing profile ",
         Page::ShareReview(..) => " Review sharing ",
         Page::PublishReview(..) => " Review publication ",
-        Page::Stop => " Stop publication ",
+        Page::Stop(_) => " Stop publication ",
     };
     let mut doc = Document::open(frame, area, title, config, theme);
     let normal = Style::new().fg(theme.text);
@@ -53,12 +57,13 @@ pub(crate) fn render_profile(
                 .name
                 .as_ref()
                 .map_or("Name unset", |name| name.as_str());
-            doc.push(&format!("{role} device · {name}"), normal.bold());
+            doc.push(&format!("{role} device · Local · {name}"), normal.bold());
             doc.push(&view.account.npub(), normal);
         }
         Page::Name { .. } => {
             doc.push("Display name · local to this device", normal.bold());
-            doc.push("Private, not searchable or verified.", muted);
+            doc.push("Saving here keeps your name private.", muted);
+            doc.push("Publishing requires separate approval.", muted);
         }
         Page::Share(_) => {
             doc.push(&view.account.npub(), normal);
@@ -70,16 +75,33 @@ pub(crate) fn render_profile(
                 doc.push("No public hints configured.", warning);
             }
         }
-        Page::Publish { .. } => {
+        Page::Publish(draft) => {
             if view.targets.is_empty() {
                 doc.push("No eligible publication relays.", warning);
+                doc.push("Enable Publish in Relays → Nostr.", normal);
             } else {
-                doc.push(
-                    "Preparing a newer roster cancels old retries even if you leave review.",
-                    warning,
-                );
-                doc.push("Publishing links current and withdrawn device IDs to this account. Others can keep copies.", normal);
+                doc.push("Select what to publish. Review before sending.", normal);
+                if draft.name.is_some() {
+                    doc.push("Editing this draft keeps your local name unchanged.", muted);
+                }
+                if draft.devices.is_some() {
+                    doc.push("Preparing a newer list cancels old device retries even if you leave review.", warning);
+                }
             }
+        }
+        Page::Sources(choice) => {
+            doc.push(
+                "These operators will see your IP and public key when checking the latest profile.",
+                warning,
+            );
+            doc.push(&view.account.npub(), normal);
+            for relay in choice.sources(&view.sources) {
+                doc.push(relay.as_str(), normal);
+            }
+            doc.push(
+                "This check publishes nothing. Review the result before sending.",
+                muted,
+            );
         }
         Page::ShareReview(_, profile) => {
             doc.push("Copy nprofile with these public hints?", warning);
@@ -88,23 +110,12 @@ pub(crate) fn render_profile(
                 doc.push(hint.relay().as_str(), normal);
             }
         }
-        Page::PublishReview(_, preview) => {
-            doc.push(preview.disclosure, warning);
-            doc.push(&preview.npub, normal);
-            let counts = format!(
-                "Active {} · Withdrawn {}",
-                preview.active, preview.withdrawn
+        Page::PublishReview(_, preview) => publication::review(&mut doc, preview, normal, warning),
+        Page::Stop(kind) => {
+            doc.push(
+                &format!("{} · Stop pending sends and retries?", label(*kind)),
+                warning,
             );
-            doc.push(&counts, normal);
-            doc.push(&format!("Revision {}", preview.revision), normal);
-            doc.push(&format!("Expires {}", date(preview.expires_at)), normal);
-            for relay in &preview.relays {
-                doc.push(relay.as_str(), normal);
-            }
-            doc.push(retry_text(preview.retry), warning);
-        }
-        Page::Stop => {
-            doc.push("Cancel pending publication and retries?", warning);
             doc.push(
                 "Remote copies can remain. Search and contact permissions are unchanged.",
                 normal,
@@ -117,15 +128,8 @@ pub(crate) fn render_profile(
                 "Only the primary controls publication. Its status is unknown here.",
                 warning,
             );
-        } else if let Some(status) = &view.publication {
-            let summary = format!(
-                "Publication · {:?} · {}",
-                status.coverage,
-                renewal(status.renewal)
-            );
-            doc.push(&summary, warning);
-        } else if view.publication_pause.is_none() {
-            doc.push("Public discovery off", muted);
+        } else {
+            publication::summary(&mut doc, view, warning, muted);
         }
         if let Some(reason) = view.publication_pause {
             doc.push(reason, warning);
@@ -149,17 +153,8 @@ pub(crate) fn render_profile(
             selection = Some((start, doc.lines.len()));
         }
     }
-    if matches!(state.page, Page::Home)
-        && view.role == ProfileRole::Primary
-        && let Some(status) = &view.publication
-    {
-        status_rows(
-            &mut doc,
-            status,
-            view.publication_pause.is_some(),
-            normal,
-            muted,
-        );
+    if matches!(state.page, Page::Home) && view.role == ProfileRole::Primary {
+        publication::details(&mut doc, view, normal, muted);
     }
     if let Some(message) = state.notice
         && view.publication_pause != Some(message)
@@ -192,7 +187,8 @@ pub(crate) fn render_profile(
         } else {
             match state.page {
                 Page::ShareReview(..) => "y Copy nprofile   Esc Cancel",
-                Page::Stop => "y Stop publication   Esc Cancel",
+                Page::Sources(_) => "y Check profile   Esc Cancel",
+                Page::Stop(_) => "y Stop publication   Esc Cancel",
                 _ => "y Publish   Esc Cancel",
             }
         }
@@ -214,11 +210,13 @@ fn control_label(control: Control, state: &ProfileState, view: &ProfileView) -> 
         (Copy, Page::Share(_)) => "Copy bare npub".into(),
         (Copy, _) => "Copy Nostr ID".into(),
         (Share, _) => "Share profile".into(),
-        (Publish, _) if view.publication.is_some() => "Refresh publication".into(),
-        (Publish, _) => "Publish".into(),
-        (Stop, _) => "Stop publication".into(),
+        (Publish, _) if view.publication.is_some() || view.metadata.is_some() => {
+            "Refresh publication".into()
+        }
+        (Publish, _) => "Publish profile".into(),
+        (Stop(kind), _) => format!("Stop publication · {}", label(kind)),
         (Save, Page::Name { editor, .. }) => {
-            let value = if state.editing() {
+            let value = if state.editing(view) {
                 editor.with_cursor()
             } else {
                 editor.text().to_owned()
@@ -230,67 +228,41 @@ fn control_label(control: Control, state: &ProfileState, view: &ProfileView) -> 
             let hint = &view.hints[index];
             format!("{} {}", mark(hints.contains(hint)), hint.relay().as_str())
         }
-        (Target(index), Page::Publish { targets, .. }) => {
-            let relay = &view.targets[index];
-            format!("{} {}", mark(targets.contains(relay)), relay.as_str())
+        (Toggle(kind), Page::Publish(draft)) => {
+            format!("{} {}", mark(draft.targets(kind).is_some()), label(kind))
         }
-        (ToggleRetry, Page::Publish { retry, .. }) => {
-            format!("{} Retry transient failures", mark(*retry != Retry::Once))
+        (DraftName, Page::Publish(draft)) => {
+            let value = if state.editing(view) {
+                draft.editor.with_cursor()
+            } else {
+                draft.editor.text().to_owned()
+            };
+            format!("Public draft · {value}")
+        }
+        (Target(kind, index), Page::Publish(draft)) => {
+            let relay = &view.targets[index];
+            let targets = draft.targets(kind).as_ref().expect("selected event");
+            format!(
+                "{} {} · {}",
+                mark(targets.relays.contains(relay)),
+                label(kind),
+                relay.as_str()
+            )
+        }
+        (ToggleRetry(kind), Page::Publish(draft)) => {
+            let targets = draft.targets(kind).as_ref().expect("selected event");
+            format!(
+                "{} {} · Retry transient failures",
+                mark(targets.retry != Retry::Once),
+                label(kind)
+            )
         }
         (ReviewShare, _) => "Review sharing".into(),
+        (ReviewPublication, Page::Publish(draft)) if draft.name.is_some() => {
+            "Review lookup destinations".into()
+        }
         (ReviewPublication, _) => "Review publication".into(),
         _ => unreachable!("controls are derived from the current page"),
-    }
-}
-
-fn retry_text(retry: Retry) -> &'static str {
-    match retry {
-        Retry::Once => "One attempt per relay. No retries.",
-        Retry::RetryTransient => {
-            "Up to two transient retries after 5 and 30 seconds, including across restart."
-        }
-    }
-}
-
-fn renewal(value: Renewal) -> &'static str {
-    match value {
-        Renewal::Current => "Current",
-        Renewal::Due => "Renewal due",
-        Renewal::Expired => "Expired",
-    }
-}
-
-fn status_rows(doc: &mut Document, status: &Status, paused: bool, normal: Style, muted: Style) {
-    doc.push(&format!("Expires {}", date(status.expires_at)), normal);
-    doc.push(
-        "Relay confirmations do not guarantee global visibility.",
-        muted,
-    );
-    for row in &status.targets {
-        doc.push(row.relay.as_str(), normal.bold());
-        doc.push(
-            &format!(
-                "{:?} · Attempts {}{}",
-                row.outcome,
-                row.attempts,
-                if row.enabled { "" } else { " · disabled" }
-            ),
-            normal,
-        );
-        if let Some(due) = row.due.filter(|_| !paused) {
-            doc.push(
-                &format!(
-                    "Next {} {}",
-                    if row.attempts == 0 {
-                        "attempt"
-                    } else {
-                        "retry"
-                    },
-                    date(due.as_secs())
-                ),
-                muted,
-            );
-        }
     }
 }
 
@@ -299,7 +271,9 @@ mod tests {
     use super::*;
     use crate::{
         domain::{
-            account_profile::{Coverage, Outcome, RelayStatus, RequestId, ShareId},
+            account_profile::{
+                Coverage, Outcome, RelayStatus, Renewal, RequestId, ShareId, Status,
+            },
             nostr::{Relay, RelayHint},
             profile::PublicProfile,
         },

@@ -1,14 +1,15 @@
 mod v4;
 use super::*;
 use crate::{
-    domain::{contact::ContactKind, identity::AccountId},
+    domain::{
+        account_profile::Kind::{Metadata, Roster},
+        contact::ContactKind,
+        identity::AccountId,
+    },
     invitation::{request::Request, test_roster},
     network::identity::{generate_secret, peer_id_from_secret},
     storage::{
-        sqlite::{
-            Role,
-            discovery::{self, Kind::Roster},
-        },
+        sqlite::{Role, discovery},
         test_process,
     },
 };

@@ -154,7 +154,11 @@ async fn changed_then_restored_policy_cannot_revalidate_pending_work() {
     ));
     assert!(app.session.profile.clipboard.is_empty());
     let id = PublishId(RequestId(2));
-    app.action(ReviewPublication(id, vec![relay.clone()], Retry::Once));
+    app.action(ReviewPublication(
+        id,
+        devices(vec![relay.clone()], Retry::Once),
+        vec![],
+    ));
     app.advance().await;
     assert!(matches!(app.updates().last(), Some(PublicationReady(..))));
     app.nostr(NostrEdit::Publish {
@@ -167,7 +171,7 @@ async fn changed_then_restored_policy_cannot_revalidate_pending_work() {
         enabled: false,
     })
     .await;
-    app.action(ConfirmPublication(id, vec![relay], Retry::Once));
+    app.action(ConfirmPublication(id, devices(vec![relay], Retry::Once)));
     assert!(matches!(app.updates().last(), Some(Failed(..))));
     assert!(app.view().publication.is_none());
     app.nostr(NostrEdit::Search {
@@ -396,7 +400,7 @@ async fn externally_changed_settings_pause_retries_through_profile_refresh_and_a
     );
     assert!(app.session.profile.wake.is_none());
     assert!(app.session.profile.sending.is_empty());
-    app.action(Stop(RequestId(2)));
+    app.action(Stop(RequestId(2), Kind::Roster));
     assert!(
         matches!(app.updates().as_slice(), [Snapshot(view), Stopped(_)]
         if view.publication.is_none() && view.publication_pause == Some(SETTINGS_PAUSE))
@@ -442,8 +446,8 @@ async fn search_and_profile_refresh_cannot_resume_a_failed_reservation() {
     assert!(app.session.profile.wake.is_none());
     app.action(ReviewPublication(
         PublishId(RequestId(1)),
-        vec![relay],
-        Retry::Once,
+        devices(vec![relay], Retry::Once),
+        vec![],
     ));
     assert!(matches!(
         app.updates().last(),
@@ -457,7 +461,7 @@ async fn search_and_profile_refresh_cannot_resume_a_failed_reservation() {
             .await
             .is_err()
     );
-    app.action(Stop(RequestId(2)));
+    app.action(Stop(RequestId(2), Kind::Roster));
     assert!(matches!(app.updates().last(), Some(Stopped(_))));
     app.close().await;
 }

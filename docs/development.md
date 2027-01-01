@@ -380,19 +380,50 @@ Neither approval nor a local alias edit starts publication.
 
 ### Publication and recovery
 
-The application service starts with publication off. Only the primary
-can review and approve the exact signed roster, selected destinations and
-retry choice. Publication links the account to active and withdrawn device
-IDs. Others can keep copies even after opt-out. A private invitation or
-membership change never queues a publication. A changed roster invalidates
-the previous consent. The final 24 hours of the seven-day import window
-show renewal due. Expiry prevents new publication and imports while
-existing grants stay in force.
+The primary can review a public name, the device list or both. Each starts
+unchecked with its own destination selection and retries off. The local
+name can seed a separate public draft. Saving a local name, issuing a
+private invitation or changing membership never queues a publication.
+Others can retain copies of anything sent, including active and withdrawn
+device IDs disclosed by the roster.
+
+Before signing a name, Profile shows which operators will learn the
+account key. The check queries the union of configured search relays and
+selected name destinations. A new profile requires complete empty replies
+from every source and at least two distinct sources. For an existing
+profile, a complete subscription must confirm the latest known signed
+event. A missing source is disclosed. A conflicting, incomplete or invalid
+latest version blocks replacement. Rathole changes `display_name`, sets
+`name` only if absent, retains other fields and tags and waits for a
+strictly newer timestamp. The check cannot rule out changes elsewhere.
+If an initial send went unconfirmed and every source completes without
+newer or conflicting evidence, review the same name again while its
+approval is still active to send the identical signed event. A rename
+requires confirmation of the latest profile first. A signed successor
+or competing version containing possible key material stops older name
+retries without saving the unsafe body.
+
+After Stop or withdrawal, the local cache cannot authorise replay by
+itself. Enable search on an authorised relay holding the latest safe
+profile and review again. If no relay received that event, Rathole
+cannot recover it from the cache alone. Publish a newer complete safe
+profile with another owner client before retrying.
+
+Review the proposed fields, disclosures, recipients and retry decisions
+together before confirming. Failed preparation sends neither event.
+Choose again to publish only one. Approval records both selected decisions
+atomically. Each kind has its own status and stop control, even on a
+shared relay. Replacing an event invalidates only its own approval.
+Stopping a name keeps the signed self profile for the next comparison.
+Only the device list has a seven-day import window. Its final 24 hours
+show renewal due. Expiry prevents new roster publication and imports
+while existing grants stay in force.
 
 The contact book reserves each attempt in SQLite before connecting. The
 detached sender checks owner credentials, the current signed event, relay
 eligibility, reservation and time again after the handshake. Only a
-committed positive OK for that relay and event confirms an attempt. Status
+committed positive OK for that relay and event confirms an attempt.
+It gives no assurance of search visibility. Status
 is complete for all confirmations, partial for some and unconfirmed for
 none. On a write error the book reopens and verifies the result. A crash
 can consume an attempt without recording a confirmation.
@@ -401,7 +432,8 @@ The TUI resumes eligible work at startup even when Profile stays closed.
 With explicit retry consent, the session can retry an interrupted or
 transiently failed submission after five seconds, then once more after
 30 seconds. A refusal or invalid reply stops retries. Restart preserves
-the budget and schedule. Removing a destination withdraws permission before
+the approved signed bytes, budget and schedule. Changes to a draft cannot
+alter a retry. Removing a destination withdraws permission before
 the settings write, so even a failed edit can require fresh consent.
 Re-enabling a destination never restores that permission. Use Profile to
 review and approve publication, check each result, refresh or stop.
@@ -410,6 +442,12 @@ Closing Profile cancels pending reviews and leaves authorised work running.
 `rathole discover publish --relay <url>` is a separate one-shot operation.
 It sends only to the specified URL and stores neither that route nor a
 retry job. Only an explicit `--nip05` can also publish a name profile.
+That option still requires a matching domain mapping and refuses an
+existing profile with a missing or different address. On an empty relay
+it can create a minimal NIP-05 event when no profile is known, or reuse
+the matching minimal event. A known richer profile requires interactive
+review to avoid erasing metadata or sending additional fields or tags
+without consent.
 
 ## Testing account discovery
 
