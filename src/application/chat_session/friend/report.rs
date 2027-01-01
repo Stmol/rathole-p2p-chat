@@ -54,6 +54,7 @@ pub(in crate::application::chat_session) fn coverage(sources: &[Source]) -> Vec<
             SourceStatus::Incomplete(_) => "incomplete",
             SourceStatus::InvalidSignature => "invalid signature or event ID",
             SourceStatus::Invalid(_) => "invalid response",
+            SourceStatus::Unsupported => "name search unsupported",
             SourceStatus::Unavailable(_) => "unavailable",
         };
         lines.push(format!("{} · {kind}: {status}", source.relay.as_str()));
@@ -93,9 +94,45 @@ fn reason(error: &anyhow::Error, sources: &[Source]) -> String {
 }
 
 impl<R: ContactRepository> SessionRuntime<R> {
+    fn complete_index(&mut self, id: FriendId, completion: IndexCompletion) {
+        let Ok(report) = completion.finish(self.repository.book()) else {
+            self.refuse(id, "Search settings changed or unavailable. Search again");
+            return;
+        };
+        let mut lines = coverage(&report.sources);
+        if report.rejected > 0 {
+            lines.push(format!(
+                "Excluded {} unsafe, stale or unconfirmed profiles",
+                report.rejected
+            ));
+        }
+        let candidates = report.matches.candidates();
+        let update = if !candidates.is_empty() {
+            self.friend.active = Some((id, Phase::Candidates(report.matches)));
+            FriendUpdate::Candidates(id, candidates, lines)
+        } else if report.rejected > 0
+            || report.sources.iter().any(|source| {
+                !matches!(source.status, SourceStatus::Complete | SourceStatus::Empty)
+            })
+        {
+            FriendUpdate::Failed(
+                id,
+                "No confirmed matches. Check search coverage".into(),
+                lines,
+            )
+        } else {
+            FriendUpdate::Finished(
+                id,
+                "No matching public names on selected relays".into(),
+                lines,
+            )
+        };
+        self.notify_friend(update);
+    }
+
     pub(in crate::application::chat_session) fn complete_friend(
         &mut self,
-        (id, result): (FriendId, Result<Completion>),
+        (id, result): (FriendId, Result<Reply>),
     ) -> Result<()> {
         if !self.settings_available() {
             return Ok(());
@@ -113,6 +150,13 @@ impl<R: ContactRepository> SessionRuntime<R> {
                 },
             );
             return Ok(());
+        };
+        let completion = match completion {
+            Reply::Index(index) => {
+                self.complete_index(id, index);
+                return Ok(());
+            }
+            Reply::Account(account) => account,
         };
         let book = self.repository.book();
         let result = completion.apply(book);

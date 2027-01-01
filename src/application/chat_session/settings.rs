@@ -204,9 +204,10 @@ impl<R: ContactRepository> SessionRuntime<R> {
         let next = saved.edit_nostr(edit).map_err(policy_rejection)?;
         let previous = saved.nostr();
         let search = previous.search() != next.search();
+        let index = previous.additional_name_index() != next.additional_name_index();
         let publish = previous.publication_relays().ne(next.publication_relays());
         let hints = super::profile::hints(previous) != super::profile::hints(&next);
-        if search {
+        if search || index {
             self.refresh.cancel();
             self.invalidate_friend("Search destinations changed. Review destinations again");
         }

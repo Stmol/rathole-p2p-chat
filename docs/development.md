@@ -274,7 +274,7 @@ Keep the profile offline, inspect the settings and follow the database
 recovery procedure above before resuming. After restart check Profile
 for the durable approvals separately from the flags in Relays.
 
-Initial search uses `wss://relay.primal.net/`, `wss://relay.snort.social/`
+Initial account lookup uses `wss://relay.primal.net/`, `wss://relay.snort.social/`
 and `wss://relay.nostr.net/`. Each completed one public-example query
 without a roster. Only Primal previously acknowledged publication and
 returned actual signed rosters on two Macs. It is the only initial
@@ -329,6 +329,43 @@ returns the stored event. A roster mutation waits one second if needed to
 advance the revision. Clock rollback fails visibly.
 
 ## Profile-backed discovery
+
+### Public name search
+
+Add friend masks input until submission. Public keys, nprofiles and
+addresses use their direct parsers. Invalid identifiers never fall back
+to text search. A name must meet the public label restrictions below.
+The preview shows the text and all available recipients. Select one to
+eight explicitly before dispatch. All choices start unchecked on each
+request. Index operators learn the query and the connecting IP address.
+
+The optional `wss://relay.ditto.pub/` route uses public DNS checks and
+never changes ordinary search, sharing, daily checks or publication
+settings. A saved Ditto row takes precedence, including Search off.
+With no ordinary destinations, a separately approved index can still
+return candidates. Enable an ordinary search relay before device lookup.
+
+Each selected source receives a [NIP-50](https://github.com/nostr-protocol/nips/blob/master/50.md)
+kind 0 search with limit 20. The same per-connection bounds and shared
+ten-second deadline apply as for account lookup. The client groups signed
+results by author, checks completion of the unique latest event, rejects
+stale versions against local evidence and matches the literal query in
+`name` or `display_name` using [Unicode simple case folding](https://docs.rs/regex/latest/regex/struct.RegexBuilder.html#method.unicode).
+The first
+20 matches in public key order stay in memory. An empty result says
+nothing about other relays. Publication to one operator gives no assurance
+that a separate index will receive the profile.
+
+Select a candidate to review a second request by key. Ordinary search
+relays receive profile and device requests. A separate index can receive
+the key for a profile-only read after additional consent. The client
+reserves evidence capacity for both kinds, including that extra request,
+and warns about changed or unconfirmed names. A valid roster is required
+for approval. Compare the full npub independently with the friend before
+confirming any permission change. Names and signatures alone cannot
+confirm which person controls an account.
+
+### Account lookup
 
 The application previews configured search destinations and any additional
 approved hints before dispatch. Previewing a hint performs no DNS lookup.

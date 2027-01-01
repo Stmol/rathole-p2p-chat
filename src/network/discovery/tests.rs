@@ -6,6 +6,8 @@ use nostr::{
 use tokio::{net::TcpListener, task::JoinHandle};
 use tokio_tungstenite::{accept_hdr_async, tungstenite::handshake::server::Request};
 
+mod index;
+
 async fn server(messages: Vec<String>) -> (Relay, JoinHandle<Value>) {
     const ROUTE: &str = "/@alice?name=a@b";
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -235,8 +237,8 @@ async fn query_pair(
     let (b, server_b) = server(second).await;
     let deadline = Instant::now() + DEADLINE;
     let (a, b) = tokio::join!(
-        subscribe(&a, account, kind, deadline),
-        subscribe(&b, account, kind, deadline)
+        subscribe(&a, Filter::Author(account, kind), deadline),
+        subscribe(&b, Filter::Author(account, kind), deadline)
     );
     server_a.await.unwrap();
     server_b.await.unwrap();
@@ -420,8 +422,9 @@ async fn deadline_drops_socket_but_keeps_authenticated_events() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let relay = Relay::parse(&format!("ws://{}", listener.local_addr().unwrap())).unwrap();
     let key = roster.account();
-    let client =
-        tokio::spawn(async move { subscribe(&relay, key, KIND, Instant::now() + DEADLINE).await });
+    let client = tokio::spawn(async move {
+        subscribe(&relay, Filter::Author(key, KIND), Instant::now() + DEADLINE).await
+    });
     let mut server = tokio_tungstenite::accept_async(listener.accept().await.unwrap().0)
         .await
         .unwrap();

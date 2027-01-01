@@ -1,7 +1,7 @@
 //! Contact presentation uses terminal cells. A key fragment is only a
 //! visual aid, never the identity used to route a message or approve access.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use ratatui::{style::Style, text::Span};
 
@@ -54,29 +54,36 @@ impl ContactView {
         if pending.is_empty() {
             return;
         }
-        let keys: Vec<_> = rows
-            .iter()
-            .filter_map(|row| row.account_id.map(AccountId::npub))
-            .collect();
-        let start = (0..=AccountId::NPUB_LEN - MIN_SUFFIX)
-            .rev()
-            .find(|&start| {
-                let mut seen = BTreeSet::new();
-                keys.iter().all(|key| seen.insert(&key[start..]))
-            })
-            .expect("one contact per account");
+        let mut suffixes = key_suffixes(rows.iter().filter_map(|row| row.account_id));
         while let Some(index) = pending.pop() {
             let row = &mut rows[index];
             if row.key_suffix.is_some() {
                 continue;
             }
-            let key = row.account_id.expect("account group").npub();
-            row.key_suffix = Some(key[start..].to_owned());
+            let account = row.account_id.expect("account group");
+            row.key_suffix = Some(suffixes.remove(&account).expect("one row per account"));
             if let Some(matches) = names.remove(row.compact_label().trim()) {
                 pending.extend(matches);
             }
         }
     }
+}
+
+/// Use the shortest common suffix length that distinguishes all accounts.
+pub(in crate::tui) fn key_suffixes(
+    accounts: impl Iterator<Item = AccountId>,
+) -> HashMap<AccountId, String> {
+    let keys: Vec<_> = accounts.map(|account| (account, account.npub())).collect();
+    let start = (0..=AccountId::NPUB_LEN - MIN_SUFFIX)
+        .rev()
+        .find(|&start| {
+            let mut seen = BTreeSet::new();
+            keys.iter().all(|(_, key)| seen.insert(&key[start..]))
+        })
+        .expect("one row per account");
+    keys.into_iter()
+        .map(|(account, key)| (account, key[start..].to_owned()))
+        .collect()
 }
 
 /// Keep both ends of a key or name intact at grapheme boundaries.

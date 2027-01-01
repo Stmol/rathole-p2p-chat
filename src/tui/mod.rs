@@ -185,7 +185,27 @@ fn dispatch_effect(app: &mut TuiApp, effect_tx: &tokio::sync::mpsc::Sender<UiEff
         "ui_effect_dropped",
         fields.reason(if full { "full" } else { "closed" }),
     );
-    app.apply_command(queue_failure(error.into_inner(), full));
+    let effect = error.into_inner();
+    // A continuation can race with chat queued while a search was hidden.
+    // Release the live session using the reserved slot before closing its UI.
+    use crate::domain::friend::FriendIntent;
+    if full
+        && let UiEffect::Friend(
+            FriendIntent::SearchNames(id, _)
+            | FriendIntent::SelectCandidate(id, _)
+            | FriendIntent::Search(id, _),
+        ) = &effect
+    {
+        match effect_tx.try_send(UiEffect::Friend(FriendIntent::Cancel(*id))) {
+            Ok(()) => {}
+            Err(TrySendError::Closed(_)) => {
+                app.apply_command(queue_failure(effect, false));
+                return;
+            }
+            Err(TrySendError::Full(_)) => unreachable!("missing friend cancellation slot"),
+        }
+    }
+    app.apply_command(queue_failure(effect, full));
 }
 
 /// Profile failures accept only static messages. Keep every queue rejection
@@ -213,6 +233,8 @@ fn queue_failure(effect: UiEffect, full: bool) -> UiCommand {
         UiEffect::Friend(intent) => {
             let message = match intent {
                 FriendIntent::Preview(..) => failure!("Preview"),
+                FriendIntent::SearchNames(..) => failure!("Name search"),
+                FriendIntent::SelectCandidate(..) => failure!("Account selection"),
                 FriendIntent::Refresh(..) => failure!("Refresh"),
                 FriendIntent::RefreshName(..) => failure!("Name check"),
                 FriendIntent::Recheck(..) => failure!("Recheck"),

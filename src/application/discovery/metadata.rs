@@ -311,7 +311,9 @@ async fn candidate(
                 );
                 incomplete.push(source.relay);
             }
-            SourceStatus::Invalid(_) | SourceStatus::InvalidSignature => {
+            SourceStatus::Invalid(_)
+            | SourceStatus::InvalidSignature
+            | SourceStatus::Unsupported => {
                 anyhow::bail!(Refusal("Invalid profile response or signature."));
             }
         }

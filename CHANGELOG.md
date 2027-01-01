@@ -4,6 +4,8 @@
 
 ### Added
 
+- Search for a public name in **Add friend**. Choose who receives the text, distinguish matches by key suffix and review a separate lookup of the selected account's profile and devices. Compare the full Nostr ID with your friend before approving access.
+
 - Check a friend's public name once from **Friend details** or approve daily checks on selected relays in **Profile**. Daily checks start off on each device. Review which operators will learn your friends' keys, see stale names and retry times, or stop checks without changing chat access.
 
 - Friend search now looks up signed public names alongside devices. Private aliases take priority, matching names include key suffixes, and details show NIP-05 verification separately. Use **Refresh name and devices** to check an existing friend without changing access.

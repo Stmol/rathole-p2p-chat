@@ -4295,6 +4295,7 @@ dependencies = [
  "rand 0.10.5",
  "ratatui",
  "rcgen",
+ "regex",
  "reqwest",
  "rusqlite",
  "rustix",

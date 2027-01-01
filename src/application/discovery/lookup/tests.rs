@@ -359,5 +359,77 @@ async fn capacity_check_counts_names_and_final_hint_selection_before_io() {
     assert!(report.profile_warning.unwrap().contains("skipped"));
 }
 
+#[tokio::test]
+async fn chosen_profile_has_separate_routes_and_rejects_older_key_results() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut book = open(&directory);
+    let ordinary = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let index = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    configure(&mut book, &[&ordinary]);
+    let keys = Keys::generate();
+    let roster =
+        VerifiedInvitation::issue(&keys, &iroh::SecretKey::generate(), Timestamp::now()).unwrap();
+    let account = roster.account();
+    let signed = |at| {
+        EventBuilder::new(Kind::Metadata, json!({"name":"Bob"}).to_string())
+            .custom_created_at(Timestamp::from_secs(at))
+            .finalize(&keys)
+            .unwrap()
+    };
+    let indexed = signed(100);
+    let selected = || {
+        Target::Candidate(super::names::Selected {
+            account,
+            id: indexed.id,
+            created_at: indexed.created_at,
+            index: Some(RelayHint::parse("wss://index.example.org").unwrap()),
+        })
+    };
+    let mut search = book.preview(selected()).unwrap();
+    search.approve_hint(0).unwrap();
+    assert_eq!(search.destinations().len(), 1);
+    assert_eq!(search.relays.relays().len(), 2);
+    search.remaining = discovery::MAX_MESSAGES * 3 - 1;
+    assert!(
+        search
+            .run(None)
+            .await
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("evidence rows")
+    );
+    let extra = Relay::saved(&format!("ws://{}", index.local_addr().unwrap())).unwrap();
+    for current in [signed(99), indexed.clone()] {
+        let mut search = book.preview(selected()).unwrap();
+        // Isolated fixture for the approved profile-only route. Public
+        // hints in production must resolve exclusively to public addresses.
+        let routes = vec![search.destinations()[0].clone(), extra.clone()];
+        search.relays = SearchRelays::selected(&routes, routes.clone()).unwrap();
+        let (completion, (), ()) = tokio::time::timeout(DEADLINE, async {
+            tokio::join!(
+                search.run(None),
+                RequestSocket::pair(&ordinary, roster.event(), true, None),
+                async {
+                    RequestSocket::accept(&index)
+                        .await
+                        .answer(&current, true)
+                        .await
+                }
+            )
+        })
+        .await
+        .unwrap();
+        let report = completion.unwrap().apply(&mut book).unwrap();
+        assert_eq!(report.sources.len(), 3);
+        assert_eq!(report.profile_warning.is_some(), current.id != indexed.id);
+        let Outcome::Search(Ok(review)) = report.outcome else {
+            panic!("expected roster")
+        };
+        assert_eq!(review.profile.is_some(), current.id == indexed.id);
+        assert!(review.pinned.is_none());
+    }
+}
+
 mod approval;
 mod names;

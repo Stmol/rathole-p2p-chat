@@ -47,9 +47,26 @@ pub(crate) fn can_display_publicly(label: &Alias) -> bool {
     text.chars()
         .any(|c| !c.is_whitespace() && c.width().is_some_and(|cells| cells > 0))
         && !contains_secret(text)
-        && !text
-            .split(|c: char| !c.is_ascii_hexdigit())
-            .any(|run| run.len() >= 64)
+        && !contains_hex_key(text)
+}
+
+fn contains_hex_key(text: &str) -> bool {
+    text.split(|c: char| !c.is_ascii_hexdigit())
+        .any(|run| run.len() >= 64)
+}
+
+/// A 32-byte Iroh ID can also be pasted as an unpadded base32 token.
+pub(crate) fn contains_encoded_key(text: &str) -> bool {
+    contains_hex_key(text)
+        || text
+            .to_ascii_uppercase()
+            .as_bytes()
+            .windows(data_encoding::BASE32_NOPAD.encode_len(32))
+            .any(|window| {
+                data_encoding::BASE32_NOPAD
+                    .decode_mut(window, &mut [0; 32])
+                    .is_ok()
+            })
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

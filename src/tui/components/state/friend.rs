@@ -4,18 +4,34 @@ use super::TextEditor;
 use crate::{
     domain::{
         contact::{ApprovalAction, ApprovalPreview, ContactId, KeyConfirmation, Permission},
-        friend::{Destinations, FriendId},
+        friend::{Candidate, Destinations, FriendId, NameQuery},
         identity::AccountId,
-        nostr::RelayHint,
+        nostr::{Relay, RelayHint},
     },
-    tui::{components::form::Viewport, model::ContactView},
+    tui::{
+        components::form::Viewport,
+        model::{ContactView, labels::key_suffixes},
+    },
 };
+
+pub(crate) struct CandidateRow {
+    pub account: AccountId,
+    pub label: String,
+}
 
 pub(crate) enum Page {
     Input(TextEditor),
     Details(ContactId),
     Alias(ContactId, TextEditor, Option<&'static str>),
     Preparing,
+    Indexes {
+        query: NameQuery,
+        choices: Vec<Relay>,
+        selected: Vec<Relay>,
+    },
+    SearchingNames,
+    Candidates(Vec<CandidateRow>, Vec<String>),
+    PreparingCandidate(AccountId),
     PreparingName(AccountId),
     Destinations(Destinations, Vec<RelayHint>),
     Searching(Destinations),
@@ -28,6 +44,22 @@ pub(crate) enum Page {
     Result(String, Vec<String>),
 }
 impl Page {
+    pub fn candidates(rows: Vec<Candidate>, sources: Vec<String>) -> Self {
+        assert!(
+            !rows.is_empty(),
+            "empty search must finish without selection"
+        );
+        let suffixes = key_suffixes(rows.iter().map(|row| row.account));
+        let rows = rows
+            .into_iter()
+            .map(|Candidate { account, name }| CandidateRow {
+                account,
+                label: format!("…{} · {}", suffixes[&account], name.as_str()),
+            })
+            .collect();
+        Self::Candidates(rows, sources)
+    }
+
     /// A signed successor accounts for every previous device. Keeping or
     /// losing a grant means the review expected a live row, so disappearance
     /// cannot be treated as a fresh approval of an inactive account.
@@ -133,14 +165,21 @@ impl FriendState {
         matches!(
             self.page,
             Page::Preparing
+                | Page::Indexes { .. }
+                | Page::SearchingNames
+                | Page::Candidates(..)
+                | Page::PreparingCandidate(_)
                 | Page::PreparingName(_)
                 | Page::Destinations(..)
                 | Page::Searching(_)
                 | Page::Review { .. }
         )
     }
+    pub fn searching(&self) -> bool {
+        matches!(self.page, Page::Searching(_) | Page::SearchingNames)
+    }
     pub fn background_hint(&self) -> &'static str {
-        if matches!(self.page, Page::Searching(_)) {
+        if self.searching() {
             "Searching… f Resume"
         } else {
             "Friend result ready · f Open"

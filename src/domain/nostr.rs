@@ -249,6 +249,16 @@ impl NostrPolicy {
         )
     }
 
+    /// A saved row takes precedence even when explicitly disabled. Never
+    /// re-offer a disabled operator through the one-time index route.
+    pub(crate) fn additional_name_index(&self) -> Option<RelayHint> {
+        let index = RelayHint::parse("wss://relay.ditto.pub/").expect("valid public index");
+        self.rows
+            .iter()
+            .all(|row| row.relay.url() != index.relay().url())
+            .then_some(index)
+    }
+
     pub fn can_publish(&self, relay: &Relay) -> bool {
         self.publication_relays()
             .any(|candidate| candidate == relay)
@@ -267,6 +277,26 @@ impl NostrPolicy {
 pub struct SearchRelays(Vec<Relay>);
 
 impl SearchRelays {
+    /// Preserve the provenance of each exact offer, including public DNS
+    /// checks for the optional index. An equivalent saved URL cannot replace it.
+    pub(crate) fn selected(offered: &[Relay], selected: Vec<Relay>) -> Result<Self> {
+        ensure!(
+            (1..=MAX_RELAYS).contains(&selected.len()),
+            "select 1 to {MAX_RELAYS} relays"
+        );
+        for (index, relay) in selected.iter().enumerate() {
+            ensure!(
+                offered.contains(relay),
+                "unknown search relay at index {index}"
+            );
+            ensure!(
+                !selected[..index].iter().any(|r| r.url() == relay.url()),
+                "duplicate search relay at index {index}"
+            );
+        }
+        Ok(Self(selected))
+    }
+
     pub fn explicit(relay: Relay) -> Self {
         Self(vec![relay])
     }

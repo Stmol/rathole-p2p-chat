@@ -76,6 +76,44 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn name_browsing_preempts_daily_work_until_cancellation() {
+    let home = tempfile::tempdir().unwrap();
+    let keys = Keys::generate();
+    let (mut app, server, relay, _) = start(&home, &keys).await;
+    app.enable(&relay);
+    let original = app.session.repository.current().unwrap().clone();
+    app.wake(Timestamp::now()).await;
+    let signed = profile(&keys, 100, json!({"name":"Bob"}));
+    let late = app.receive(&server, Some(&signed)).await;
+    let id = FriendId(1);
+    app.friend(Intent::Preview(id, MaskedInput::new("Bob".into())))
+        .await;
+    assert!(matches!(app.result(), Update::Indexes(..)));
+    app.friend(Intent::SearchNames(id, vec![relay])).await;
+    let events = [&signed];
+    timeout(LIMIT, async {
+        tokio::join!(app.collect(), super::search::reply(&server, "Bob", &events))
+    })
+    .await
+    .unwrap();
+    assert!(matches!(app.result(), Update::Candidates(..)));
+    app.session.handle_refresh(late).unwrap();
+    app.session.schedule_refresh().unwrap();
+    assert!(
+        timeout(Duration::from_millis(40), app.session.refresh.next())
+            .await
+            .is_err()
+    );
+    assert_eq!(app.session.repository.current().unwrap(), &original);
+    app.friend(Intent::Cancel(id)).await;
+    app.wake(Timestamp::now()).await;
+    let next = app.receive(&server, Some(&signed)).await;
+    app.session.handle_refresh(next).unwrap();
+    assert_ne!(app.session.repository.current().unwrap(), &original);
+    app.close().await;
+}
+
+#[tokio::test]
 async fn manual_profile_only_preserves_verified_friend_and_requires_explicit_address_recheck() {
     let home = tempfile::tempdir().unwrap();
     let keys = Keys::generate();
@@ -101,7 +139,7 @@ async fn manual_profile_only_preserves_verified_friend_and_requires_explicit_add
     let preview = |request| Intent::RefreshName(FriendId(request), id, key);
     app.friend(preview(1)).await;
     assert!(
-        matches!(app.result(),Update::Destinations(_,d) if d.profile_only && d.configured==std::slice::from_ref(&relay) && d.hints.is_empty() && d.name.is_none() && d.account==Some(key))
+        matches!(app.result(),Update::Destinations(_,d) if d.mode == crate::domain::friend::LookupMode::ProfileOnly && d.configured==std::slice::from_ref(&relay) && d.hints.is_empty() && d.name.is_none() && d.account==Some(key))
     );
     app.friend(Intent::Search(
         FriendId(1),

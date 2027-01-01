@@ -254,12 +254,7 @@ enum Control {
     Effect(UiEffect),
     Profile(profile::Event),
     Refresh(refresh::Event),
-    Search(
-        (
-            crate::domain::friend::FriendId,
-            Result<super::discovery::lookup::Completion>,
-        ),
-    ),
+    Search((crate::domain::friend::FriendId, Result<friend::Reply>)),
 }
 
 impl<R: ContactRepository> SessionRuntime<R> {

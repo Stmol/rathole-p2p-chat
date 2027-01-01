@@ -7,7 +7,7 @@
 
 use std::{collections::BTreeMap, time::Instant};
 
-mod labels;
+pub(super) mod labels;
 
 use crate::domain::{
     account_profile::{ProfileRole, ProfileView},

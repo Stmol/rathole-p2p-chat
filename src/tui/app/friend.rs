@@ -4,7 +4,7 @@ use super::{Action, FriendIntent, FriendUpdate, TextEditor, TuiApp, UiEffect, pr
 use crate::{
     domain::{
         contact::{Alias, KeyConfirmation},
-        friend::{FriendId, MaskedInput},
+        friend::{FriendId, LookupMode, MaskedInput},
         profile::MAX_PROFILE_BYTES,
     },
     tui::components::{
@@ -85,7 +85,7 @@ impl TuiApp {
             self.overlay.friend = None;
             return;
         }
-        if action == Action::AddFriend && matches!(state.page, Page::Searching(_)) {
+        if action == Action::AddFriend && state.searching() {
             state.hidden = true;
             return;
         }
@@ -95,9 +95,15 @@ impl TuiApp {
             .and_then(|target| self.data.contacts.iter().find(|row| row.id() == target));
         let frame = state.viewport;
         match action {
-            Action::Navigate(delta) if matches!(state.page, Page::Details(_)) => {
-                if let Some(row) = contact {
-                    let count = isize::try_from(Control::for_contact(row).len()).unwrap();
+            Action::Navigate(delta)
+                if matches!(state.page, Page::Details(_) | Page::Candidates(..)) =>
+            {
+                let count = match &state.page {
+                    Page::Candidates(rows, _) => Some(rows.len()),
+                    _ => contact.map(|row| Control::for_contact(row).len()),
+                };
+                if let Some(count) = count {
+                    let count = isize::try_from(count).expect("bounded selection");
                     state.selected = usize::try_from(
                         (isize::try_from(state.selected).unwrap() + isize::from(delta))
                             .rem_euclid(count),
@@ -115,13 +121,25 @@ impl TuiApp {
                 return;
             }
             Action::ToggleHint(index) => {
-                if let Page::Destinations(destinations, selected) = &mut state.page
-                    && let Some(hint) = destinations.hints.get(index)
-                {
-                    profile::toggle(selected, hint);
-                    state.viewport = None;
-                    state.scroll = None;
+                match &mut state.page {
+                    Page::Indexes {
+                        choices, selected, ..
+                    } => {
+                        let Some(relay) = choices.get(index) else {
+                            return;
+                        };
+                        profile::toggle(selected, relay);
+                    }
+                    Page::Destinations(destinations, selected) => {
+                        let Some(hint) = destinations.hints.get(index) else {
+                            return;
+                        };
+                        profile::toggle(selected, hint);
+                    }
+                    _ => return,
                 }
+                state.viewport = None;
+                state.scroll = None;
                 return;
             }
             Action::Activate | Action::ConfirmReview | Action::ComparedKey => {
@@ -197,14 +215,21 @@ impl TuiApp {
                     .then(|| Alias::new(editor.text().into()).expect("validated editor"));
                 (FriendIntent::Rename(id, *target, alias), Page::Committing)
             }
-            (Page::Destinations(dest, selected), Action::Activate)
-                if !dest.configured.is_empty() || !selected.is_empty() =>
-            {
+            (Page::Indexes { selected, .. }, Action::Activate) => (
+                FriendIntent::SearchNames(id, selected.clone()),
+                Page::SearchingNames,
+            ),
+            (Page::Candidates(rows, _), Action::Activate) => {
+                let account = rows[state.selected].account;
                 (
-                    FriendIntent::Search(id, selected.clone()),
-                    Page::Searching(dest.clone()),
+                    FriendIntent::SelectCandidate(id, account),
+                    Page::PreparingCandidate(account),
                 )
             }
+            (Page::Destinations(dest, selected), Action::Activate) => (
+                FriendIntent::Search(id, selected.clone()),
+                Page::Searching(dest.clone()),
+            ),
             (
                 Page::Review {
                     preview,
@@ -244,8 +269,24 @@ impl TuiApp {
             return;
         };
         let next = match (update, &state.page) {
+            (FriendUpdate::Indexes(_, query, choices), Page::Preparing) => Page::Indexes {
+                query,
+                choices,
+                selected: vec![],
+            },
+            (FriendUpdate::Candidates(_, rows, sources), Page::SearchingNames) => {
+                Page::candidates(rows, sources)
+            }
+            (FriendUpdate::Destinations(_, dest), Page::PreparingCandidate(account))
+                if dest.mode == LookupMode::Candidate
+                    && dest.account == Some(*account)
+                    && dest.name.is_none()
+                    && dest.configured == self.data.profile.sources =>
+            {
+                Page::Destinations(dest, vec![])
+            }
             (FriendUpdate::Destinations(_, dest), Page::PreparingName(account))
-                if dest.profile_only
+                if dest.mode == LookupMode::ProfileOnly
                     && dest.account == Some(*account)
                     && dest.name.is_none()
                     && dest.hints.is_empty()
@@ -253,10 +294,15 @@ impl TuiApp {
             {
                 Page::Destinations(dest, vec![])
             }
-            (FriendUpdate::Destinations(_, dest), Page::Preparing) if !dest.profile_only => {
+            (FriendUpdate::Destinations(_, dest), Page::Preparing)
+                if dest.mode == LookupMode::Direct =>
+            {
                 Page::Destinations(dest, vec![])
             }
-            (FriendUpdate::Destinations(_, _), Page::Preparing | Page::PreparingName(_)) => {
+            (
+                FriendUpdate::Destinations(_, _),
+                Page::Preparing | Page::PreparingName(_) | Page::PreparingCandidate(_),
+            ) => {
                 self.pending_effect = Some(UiEffect::Friend(FriendIntent::Cancel(state.id)));
                 Page::Result(
                     "Account or destinations changed. Start again.".into(),
@@ -264,19 +310,21 @@ impl TuiApp {
                 )
             }
             (FriendUpdate::Review(_, preview, sources), Page::Searching(dest)) => {
-                if dest.profile_only
+                if dest.mode == LookupMode::ProfileOnly
                     || dest
                         .account
                         .is_some_and(|account| account != preview.account)
                     || dest.name != preview.name
                 {
+                    self.pending_effect = Some(UiEffect::Friend(FriendIntent::Cancel(state.id)));
                     Page::Result(
                         "Unexpected account or address. Search again.".into(),
                         sources,
                     )
                 } else {
                     Page::Review {
-                        confirmation: dest.account.map(|_| KeyConfirmation::Pinned),
+                        confirmation: (dest.mode == LookupMode::Direct && dest.account.is_some())
+                            .then_some(KeyConfirmation::Pinned),
                         preview,
                         sources,
                     }
@@ -284,17 +332,13 @@ impl TuiApp {
             }
             (
                 FriendUpdate::Finished(_, message, sources),
-                Page::Searching(_) | Page::Committing,
-            )
-            | (
-                FriendUpdate::Failed(_, message, sources),
-                Page::Preparing
-                | Page::PreparingName(_)
-                | Page::Destinations(..)
-                | Page::Searching(_)
-                | Page::Review { .. }
-                | Page::Committing,
+                Page::Searching(_) | Page::SearchingNames | Page::Committing,
             ) => Page::Result(message, sources),
+            (FriendUpdate::Failed(_, message, sources), _)
+                if state.needs_cancel() || state.committing() =>
+            {
+                Page::Result(message, sources)
+            }
             _ => return,
         };
         state.show(next);

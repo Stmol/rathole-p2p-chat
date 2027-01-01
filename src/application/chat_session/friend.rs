@@ -9,21 +9,34 @@ use super::{
     replace_contacts,
 };
 use crate::{
-    application::discovery::lookup::{Completion, Decision, Search},
+    application::discovery::lookup::{
+        Completion, Decision, Search,
+        names::{IndexCompletion, IndexPreview, Matches},
+    },
     domain::{
         contact::{ApprovalAction, ApprovalRefusal, ContactId, KeyConfirmation},
-        friend::{Address, Destinations, FriendId, FriendIntent, FriendUpdate},
+        friend::{
+            Address, Destinations, FriendId, FriendIntent, FriendUpdate, LookupMode, NameQuery,
+        },
         nostr::RelayHint,
         profile::contains_secret,
     },
 };
 use anyhow::Result;
+use futures_util::TryFutureExt;
 use std::{future::pending, pin::Pin};
 
-type Lookup = Pin<Box<dyn Future<Output = Result<Completion>> + Send + Sync>>;
+pub(super) enum Reply {
+    Account(Completion),
+    Index(IndexCompletion),
+}
+
+type Lookup = Pin<Box<dyn Future<Output = Result<Reply>> + Send + Sync>>;
 
 enum Phase {
     Preview(Box<Search>),
+    Indexes(IndexPreview),
+    Candidates(Matches),
     NamePreview(Request),
     NameRunning,
     Running(Lookup, Option<Recheck>),
@@ -67,7 +80,7 @@ impl FriendSession {
             false
         }
     }
-    pub(super) async fn next(&mut self) -> (FriendId, Result<Completion>) {
+    pub(super) async fn next(&mut self) -> (FriendId, Result<Reply>) {
         match &mut self.active {
             Some((id, Phase::Running(work, _))) => (*id, work.await),
             _ => pending().await,
@@ -115,6 +128,29 @@ impl<R: ContactRepository> SessionRuntime<R> {
                 self.dispatch_search(id, hints);
                 return Ok(());
             }
+            SearchNames(_, selected) => {
+                let Some(Phase::Indexes(preview)) = self.friend.take(id) else {
+                    self.refuse(id, "Review index destinations again");
+                    return Ok(());
+                };
+                match preview.approve(self.repository.book(), selected) {
+                    Ok(search) => {
+                        let work = Box::pin(search.run().map_ok(Reply::Index));
+                        self.friend.active = Some((id, Phase::Running(work, None)));
+                    }
+                    Err(_) => self.refuse(id, "Index selection invalid or changed. Review again"),
+                }
+                return Ok(());
+            }
+            SelectCandidate(_, account) => {
+                let Some(Phase::Candidates(matches)) = self.friend.take(id) else {
+                    self.refuse(id, "Results no longer active. Search again");
+                    return Ok(());
+                };
+                let result = matches.select(self.repository.book(), account);
+                self.preview_friend(id, result);
+                return Ok(());
+            }
             Confirm(_, action, key) => {
                 return self.confirm_friend(id, action, key).await;
             }
@@ -127,9 +163,26 @@ impl<R: ContactRepository> SessionRuntime<R> {
         self.friend.latest = Some(id);
         self.invalidate_friend("Request replaced. Search again");
         match intent {
-            Preview(_, input) => {
+            Preview(_, input) if NameQuery::reserved(input.as_str()) => {
                 let result = self.repository.book().preview_search(input.as_str());
                 self.preview_friend(id, result);
+            }
+            Preview(_, input) => {
+                let Ok(query) = NameQuery::parse(input.as_str()) else {
+                    self.refuse(id, "Invalid or unsafe name. Check the public identifier");
+                    return Ok(());
+                };
+                let Ok(preview) = IndexPreview::new(self.repository.book(), query.clone()) else {
+                    self.refuse(id, "Cannot read search settings");
+                    return Ok(());
+                };
+                let options = preview.options();
+                if options.is_empty() {
+                    self.refuse(id, "No indexes available. Enable Search in Relays > Nostr.");
+                    return Ok(());
+                }
+                self.friend.active = Some((id, Phase::Indexes(preview)));
+                self.notify_friend(FriendUpdate::Indexes(id, query, options));
             }
             Refresh(_, contact) => {
                 if let Some(account) = self.contacts.account(contact) {
@@ -155,7 +208,7 @@ impl<R: ContactRepository> SessionRuntime<R> {
                     return Ok(());
                 };
                 let view = Destinations {
-                    profile_only: true,
+                    mode: LookupMode::ProfileOnly,
                     account: Some(account),
                     name: None,
                     configured: request.relays().to_vec(),
@@ -202,7 +255,9 @@ impl<R: ContactRepository> SessionRuntime<R> {
                 )
                 .await?;
             }
-            Cancel(_) | Search(..) | Confirm(..) => unreachable!("continuation already handled"),
+            Cancel(_) | Search(..) | SearchNames(..) | SelectCandidate(..) | Confirm(..) => {
+                unreachable!("continuation already handled")
+            }
         }
         Ok(())
     }
@@ -227,8 +282,12 @@ impl<R: ContactRepository> SessionRuntime<R> {
             .cloned()
             .collect();
         let view = Destinations {
-            profile_only: false,
-            account: search.pinned_account(),
+            mode: if search.candidate().is_some() {
+                LookupMode::Candidate
+            } else {
+                LookupMode::Direct
+            },
+            account: search.candidate().or_else(|| search.pinned_account()),
             name: search.name().map(str::to_owned),
             configured,
             hints,
@@ -289,12 +348,14 @@ impl<R: ContactRepository> SessionRuntime<R> {
             #[cfg(test)]
             match self.friend.resolver.take() {
                 Some(FixtureResolver::Mapping(key)) => {
-                    return Box::pin(search.resolve_fixture(key));
+                    return Box::pin(search.resolve_fixture(key).map_ok(Reply::Account));
                 }
-                Some(FixtureResolver::Timeout) => return Box::pin(search.timeout_fixture()),
+                Some(FixtureResolver::Timeout) => {
+                    return Box::pin(search.timeout_fixture().map_ok(Reply::Account));
+                }
                 None => {}
             }
-            Box::pin(search.run(expected))
+            Box::pin(search.run(expected).map_ok(Reply::Account))
         };
         self.friend.active = Some((id, Phase::Running(run(), refresh)));
     }

@@ -16,6 +16,7 @@ use nostr::{
 };
 use serde_json::json;
 mod refresh;
+mod search;
 
 async fn setup(home: &tempfile::TempDir, account: AccountId) -> (ContactBook, LocalRelay, Relay) {
     let mut book = open(home);

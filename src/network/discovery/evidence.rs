@@ -3,7 +3,10 @@
 //! latest competing IDs and sufficient valid predecessors to enforce every
 //! known withdrawal until one successor accounts for them all.
 
-use super::{IDENTIFIER, KIND, MAX_BYTES, Observations, Profile, Source, SourceStatus};
+use super::{
+    Filter, IDENTIFIER, IndexResults, KIND, MAX_BYTES, Observations, Profile, Source, SourceStatus,
+    Subscription,
+};
 use crate::{
     domain::identity::AccountId, invitation::VerifiedInvitation, network::nip05::Identifier,
 };
@@ -24,9 +27,12 @@ pub(crate) struct InvalidSignature;
 pub(crate) struct Evidence(Arc<Event>);
 
 impl Evidence {
-    pub(super) fn authenticate(account: AccountId, kind: Kind, event: Event) -> Result<Self> {
+    pub(super) fn authenticate(filter: Filter<'_>, event: Event) -> Result<Self> {
+        let account = AccountId::from_public_key(event.pubkey)?;
+        let kind = filter.kind();
         ensure!(
-            event.kind == kind && AccountId::from_public_key(event.pubkey)? == account,
+            event.kind == kind
+                && !matches!(filter, Filter::Author(expected, _) if expected != account),
             "unexpected event kind or author"
         );
         ensure!(
@@ -48,7 +54,7 @@ impl Evidence {
         );
         let event: Event =
             serde_json::from_str(json).map_err(|_| anyhow!("malformed discovery evidence"))?;
-        let verified = Self::authenticate(account, event.kind, event)?;
+        let verified = Self::authenticate(Filter::Author(account, event.kind), event)?;
         ensure!(verified.json() == json, "noncanonical discovery evidence");
         Ok(verified)
     }
@@ -101,21 +107,75 @@ pub(crate) struct ProfileSelection {
     pub sources: Vec<Source>,
 }
 
+struct Received {
+    unique: BTreeMap<(Timestamp, EventId), Evidence>,
+    complete: HashSet<EventId>,
+    sources: Vec<Source>,
+}
+
+fn received(subscriptions: Vec<Subscription>) -> Received {
+    let mut unique = BTreeMap::new();
+    let mut complete = HashSet::new();
+    let mut sources = Vec::new();
+    for subscription in subscriptions {
+        let source = subscription.source;
+        for event in subscription.events {
+            if source.status == SourceStatus::Complete {
+                complete.insert(event.0.id);
+            }
+            unique.insert((event.0.created_at, event.0.id), event);
+        }
+        sources.push(source);
+    }
+    Received {
+        unique,
+        complete,
+        sources,
+    }
+}
+
+/// Interrupted streams can disqualify an older event, but cannot supply a
+/// winner alone. Exclude only the affected author, never unrelated namesakes.
+pub(super) fn index_results(subscriptions: Vec<Subscription>, now: Timestamp) -> IndexResults {
+    let Received {
+        unique,
+        complete,
+        sources,
+    } = received(subscriptions);
+    let mut authors = BTreeMap::new();
+    for event in unique.into_values() {
+        authors
+            .entry(event.0.pubkey)
+            .or_insert_with(Vec::new)
+            .push(event);
+    }
+    let mut profiles = Vec::new();
+    let mut rejected = 0;
+    for (author, events) in authors {
+        match confirmed_profile(&events, &complete) {
+            Ok(Some(winner)) if winner.0.created_at <= now => {
+                let account =
+                    AccountId::from_public_key(author).expect("authenticated event author");
+                profiles.push((account, winner));
+            }
+            Ok(None) => unreachable!("an index author has at least one event"),
+            Ok(Some(_)) | Err(_) => rejected += 1,
+        }
+    }
+    IndexResults {
+        sources,
+        profiles,
+        rejected,
+    }
+}
+
 impl Observations {
     fn merge(self, barriers: &[Evidence]) -> Result<Merged> {
-        let mut unique = BTreeMap::new();
-        let mut complete = HashSet::new();
-        let mut sources = Vec::new();
-        for subscription in self.subscriptions {
-            let source = subscription.source;
-            for event in subscription.events {
-                if source.status == SourceStatus::Complete {
-                    complete.insert(event.0.id);
-                }
-                unique.insert((event.0.created_at, event.0.id), event);
-            }
-            sources.push(source);
-        }
+        let Received {
+            mut unique,
+            complete,
+            sources,
+        } = received(self.subscriptions);
         for event in barriers {
             ensure!(
                 AccountId::from_public_key(event.0.pubkey)? == self.account,

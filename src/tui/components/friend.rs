@@ -1,4 +1,4 @@
-//! Friend discovery exposes only parsed public identifiers. Unparsed
+//! Friend discovery exposes only parsed public names and identifiers. Unparsed
 //! input never enters the terminal buffer, even for one frame.
 use super::{
     form::{Document, Viewport, date},
@@ -8,6 +8,7 @@ use crate::{
     domain::{
         connection::ContactConnectionState,
         contact::{ApprovalAction, Permission},
+        friend::LookupMode,
         nostr::MAX_RELAYS,
     },
     tui::{config::OverlayConfig, model::ContactView, theme::UiTheme},
@@ -31,11 +32,16 @@ pub(crate) fn render_friend(
         Page::Input(_) => " Add friend ",
         Page::Details(_) => " Friend details ",
         Page::Alias(..) => " Edit alias ",
-        Page::Preparing => " Preparing search ",
+        Page::Preparing | Page::PreparingCandidate(_) => " Preparing search ",
+        Page::Indexes { .. } => " Search by public name ",
+        Page::Candidates(..) => " Name matches ",
         Page::PreparingName(_) => " Preparing name check ",
-        Page::Destinations(dest, _) if dest.profile_only => " Check name once ",
-        Page::Destinations(..) => " Search destinations ",
-        Page::Searching(_) => " Searching ",
+        Page::Destinations(dest, _) => match dest.mode {
+            LookupMode::ProfileOnly => " Check name once ",
+            LookupMode::Candidate => " Check selected account ",
+            LookupMode::Direct => " Search destinations ",
+        },
+        Page::Searching(_) | Page::SearchingNames => " Searching ",
         Page::Review { preview, .. } => match preview.action {
             ApprovalAction::Add => " Review friend · Add ",
             ApprovalAction::Link(_) => " Review friend · Link ",
@@ -50,6 +56,15 @@ pub(crate) fn render_friend(
     let warning = Style::new().fg(theme.amber);
     let muted = Style::new().fg(theme.muted);
     let mut selection = None;
+    let mut option = |doc: &mut Document, index: usize, label: &str| {
+        if index == state.selected {
+            let start = doc.lines.len();
+            doc.push(label, normal.bg(theme.blue).bold());
+            selection = Some((start, doc.lines.len()));
+        } else {
+            doc.push(label, normal);
+        }
+    };
     let mut allowed = true;
     let restoring = contact.is_none() && state.page.restores_inactive_contact();
     let missing = state.page.target().is_some() && contact.is_none() && !restoring;
@@ -60,7 +75,10 @@ pub(crate) fn render_friend(
             "Esc Close"
         }
         Page::Input(editor) => {
-            doc.push("Enter npub, nprofile or NIP-05 address", normal.bold());
+            doc.push(
+                "Enter a public name, npub, nprofile or NIP-05 address",
+                normal.bold(),
+            );
             doc.push("Use a trusted source. Never enter private keys.", warning);
             doc.push(
                 &format!(
@@ -100,19 +118,7 @@ pub(crate) fn render_friend(
             };
             doc.push(&format!("Devices {} · {status}", row.devices.len()), normal);
             for (index, control) in Control::for_contact(row).iter().enumerate() {
-                let selected = index == state.selected;
-                let start = doc.lines.len();
-                doc.push(
-                    control.label(),
-                    if selected {
-                        normal.bg(theme.blue).bold()
-                    } else {
-                        normal
-                    },
-                );
-                if selected {
-                    selection = Some((start, doc.lines.len()));
-                }
+                option(&mut doc, index, control.label());
             }
             doc.push("Use x in Contacts to remove all access.", muted);
             "Tab Move  Enter  PgUp/Dn  Esc Close"
@@ -126,7 +132,47 @@ pub(crate) fn render_friend(
             }
             "Enter Save   Esc Cancel"
         }
-        Page::Preparing | Page::PreparingName(_) => "Esc Cancel",
+        Page::Preparing | Page::PreparingName(_) | Page::PreparingCandidate(_) => "Esc Cancel",
+        Page::Indexes {
+            query,
+            choices,
+            selected,
+        } => {
+            doc.push(
+                &format!("Search text · {:?}", query.as_str()),
+                normal.bold(),
+            );
+            doc.push("Selected operators see this text and your IP. Profiles only. No devices or contacts.", warning);
+            doc.push("Press a number to allow one search, including DNS.", muted);
+            for (index, relay) in choices.iter().enumerate() {
+                let mark = if selected.contains(relay) { "x" } else { " " };
+                doc.push(
+                    &format!("{} [{mark}] {}", index + 1, relay.as_str()),
+                    normal,
+                );
+            }
+            allowed = (1..=MAX_RELAYS).contains(&selected.len());
+            if allowed {
+                "Enter Search   PgUp/Dn   Esc Cancel"
+            } else {
+                doc.push(&format!("Select 1 to {MAX_RELAYS} relays."), warning);
+                "Number Select   PgUp/Dn   Esc Cancel"
+            }
+        }
+        Page::Candidates(rows, sources) => {
+            doc.push(
+                "Anyone can use the same name. Check the full key with your friend.",
+                warning,
+            );
+            doc.push("PgDn to read source results below.", muted);
+            for (index, row) in rows.iter().enumerate() {
+                option(&mut doc, index, &row.label);
+            }
+            for source in sources {
+                doc.push(source, normal);
+            }
+            "Tab Move  Enter Preview  PgUp/Dn  Esc"
+        }
         Page::Destinations(dest, selected) => {
             if let Some(name) = &dest.name {
                 doc.push(&format!("HTTPS · {name}"), normal.bold());
@@ -142,7 +188,8 @@ pub(crate) fn render_friend(
                 "Relay operators see your IP and the public key being searched. No posting or approval.",
                 warning,
             );
-            if dest.profile_only {
+            let candidate = dest.mode == LookupMode::Candidate;
+            if dest.mode == LookupMode::ProfileOnly {
                 doc.push("One profile check only. No devices, address lookup or changes to daily permission.", normal);
             } else {
                 doc.push(
@@ -150,12 +197,19 @@ pub(crate) fn render_friend(
                     normal,
                 );
             }
+            if candidate {
+                doc.push("Profile and devices on search relays", normal.bold());
+            }
             for relay in &dest.configured {
                 doc.push(relay.as_str(), normal);
             }
             if !dest.hints.is_empty() {
                 doc.push(
-                    "Extra hints · press a number to allow once, including DNS",
+                    if candidate {
+                        "Optional index · profile only. Press a number to share the key once, including DNS."
+                    } else {
+                        "Extra hints · press a number to allow once, including DNS"
+                    },
                     muted,
                 );
                 for (i, hint) in dest.hints.iter().enumerate() {
@@ -165,10 +219,17 @@ pub(crate) fn render_friend(
                         normal,
                     );
                 }
-                doc.push(&format!("Extra hints selected · {}", selected.len()), muted);
+                doc.push(
+                    &format!("Extra relays selected · {}", selected.len()),
+                    muted,
+                );
             }
             let count = dest.configured.len() + selected.len();
-            if count == 0 {
+            if candidate && dest.configured.is_empty() {
+                doc.push("Enable Search in Relays for the device lookup.", warning);
+                allowed = false;
+                "PgUp/Dn Read   Esc Cancel"
+            } else if count == 0 {
                 doc.push(
                     if dest.hints.is_empty() {
                         "No relay selected. Enable Search in Relays."
@@ -186,13 +247,13 @@ pub(crate) fn render_friend(
                 );
                 allowed = false;
                 "PgUp/Dn Read   Esc Cancel"
-            } else if dest.profile_only {
+            } else if dest.mode == LookupMode::ProfileOnly {
                 "Enter Check once   Esc Cancel"
             } else {
                 "Enter Search   PgUp/Dn   Esc Cancel"
             }
         }
-        Page::Searching(_) => {
+        Page::Searching(_) | Page::SearchingNames => {
             doc.push(
                 "Searching… Return to chat with f and press f again for results.",
                 normal,
@@ -289,9 +350,13 @@ pub(crate) fn render_friend(
         false,
     );
     let hint = if !viewport.enabled
-        && matches!(state.page, Page::Review { .. } | Page::Destinations(..))
-    {
+        && matches!(
+            state.page,
+            Page::Review { .. } | Page::Destinations(..) | Page::Indexes { .. }
+        ) {
         "PgDn Read more   Esc Cancel"
+    } else if !viewport.enabled && matches!(state.page, Page::Candidates(..)) {
+        "Tab Move   PgUp/Dn Read   Esc Cancel"
     } else {
         hint
     };

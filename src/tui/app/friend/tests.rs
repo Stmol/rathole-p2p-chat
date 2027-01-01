@@ -15,6 +15,8 @@ use crate::{
 };
 use crossterm::event::{Event, KeyCode::*, KeyEvent, KeyModifiers};
 
+mod names;
+
 fn apply(app: &mut TuiApp, update: FriendUpdate) {
     app.apply_command(UiCommand::Friend(update));
 }
@@ -42,7 +44,7 @@ fn prepare(app: &mut TuiApp, text: &str) -> FriendId {
 }
 fn destinations(name: Option<&str>) -> Destinations {
     Destinations {
-        profile_only: false,
+        mode: LookupMode::Direct,
         account: name.is_none().then(account_id),
         name: name.map(String::from),
         configured: vec![Relay::saved("wss://source.example.org").unwrap()],
@@ -389,7 +391,7 @@ fn one_time_name_check_previews_only_the_pinned_key_and_search_relays() {
     let target = row.id();
     app.apply_command(UiCommand::ContactsReplaced(vec![row]));
     let mut dest = destinations(None);
-    dest.profile_only = true;
+    dest.mode = LookupMode::ProfileOnly;
     dest.configured
         .push(Relay::saved("wss://second.example.org").unwrap());
     app.data.profile.sources = dest.configured.clone();
@@ -459,16 +461,20 @@ fn name_status_distinguishes_stale_and_confirmed_results_under_a_local_alias() {
     assert!(!frame(&mut app, 120, 26).contains("Check name once"));
 }
 
-#[test]
-fn matching_names_keep_distinct_keys_across_reorder_and_rename() {
-    use crate::domain::identity::AccountId;
-    let other = AccountId::from_public_key(
+fn other_account() -> crate::domain::identity::AccountId {
+    crate::domain::identity::AccountId::from_public_key(
         nostr::key::PublicKey::from_hex(
             "3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d",
         )
         .unwrap(),
     )
-    .unwrap();
+    .unwrap()
+}
+
+#[test]
+fn matching_names_keep_distinct_keys_across_reorder_and_rename() {
+    use crate::domain::identity::AccountId;
+    let other = other_account();
     let public = Alias::new("同名の友達との会話".into()).unwrap();
     let mut first = approved(None, None).with_profile(Some(public.clone()), None);
     first.approval_required = true;

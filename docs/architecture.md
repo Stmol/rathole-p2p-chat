@@ -46,7 +46,9 @@ SQLite v2 gives each independent device and each verified account a profile-loca
 
 An application conversion requires separate confirmation of an exact verified roster matching one independent contact. It preserves the contact ID and alias and replaces the independent permission with fresh signed grants in one transaction. Neither CLI approval command authorises conversion.
 
-Friend search commits authenticated discovery history before offering a decision. Cancellation leaves that history intact. The session owns the one-use decision and its exact snapshot. It pins a public identifier before dispatch. An address requires a separate independent comparison of the full account key. The TUI receives the proposed action and permission differences, never a proof it can substitute at commit.
+Public name search holds the text, candidate keys and signed version identifiers in a single foreground request. It checks retained history without writing to it. Selecting a result starts a separate lookup by author. The selected key remains a filter through review and commit. A relay response cannot pin it.
+
+Account lookup commits authenticated discovery history before offering a decision. Cancellation leaves that history intact. The session owns the one-use decision and its exact snapshot. A supplied trusted public identifier pins a key before dispatch. Both a new address and a selected name result require independent comparison of the full account key. The TUI receives the proposed action and permission differences, never a proof it can substitute at commit.
 
 The same search reads a signed kind 0 profile alongside the device roster.
 The metadata reader validates display labels independently of address

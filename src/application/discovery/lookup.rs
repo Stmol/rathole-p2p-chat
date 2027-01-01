@@ -5,6 +5,8 @@
 //! A decision owns the post-search snapshot until cancellation or a single
 //! commit. The profile lock stays with the session throughout human review.
 
+pub(crate) mod names;
+
 use crate::{
     application::contacts::{ContactBook, WriteFailure},
     domain::{
@@ -14,7 +16,7 @@ use crate::{
         },
         identity::AccountId,
         nostr::{Relay, RelayHint, SearchRelays},
-        profile::PublicProfile,
+        profile::{PublicProfile, contains_encoded_key, contains_secret},
     },
     invitation::VerifiedInvitation,
     network::{
@@ -33,6 +35,7 @@ use tokio::{sync::watch, time::Instant};
 
 enum Target {
     Public(PublicProfile),
+    Candidate(names::Selected),
     Name(Identifier),
     Refresh(ContactId, Binding),
 }
@@ -47,37 +50,46 @@ pub struct Search {
 struct Request {
     cancelled: watch::Receiver<()>,
     configured: SearchRelays,
+    index: Option<RelayHint>,
 }
 
-fn policy(book: &ContactBook) -> Result<SearchRelays> {
-    Ok(book
-        .lock
-        .settings(book.profile)?
-        .inspect()?
-        .1
-        .nostr()
-        .search())
+fn policy(book: &ContactBook) -> Result<(SearchRelays, Option<RelayHint>)> {
+    let (_, settings) = book.lock.settings(book.profile)?.inspect()?;
+    let policy = settings.nostr();
+    Ok((policy.search(), policy.additional_name_index()))
 }
 
 impl Request {
+    fn new(book: &mut ContactBook) -> Result<Self> {
+        book.cancel_lookup();
+        let (configured, index) = policy(book)?;
+        Ok(Self {
+            configured,
+            index,
+            cancelled: book.lookup.subscribe(),
+        })
+    }
+
     fn check(&self, book: &ContactBook) -> Result<()> {
         ensure!(
             self.cancelled.same_channel(&book.lookup.subscribe())
                 && !self.cancelled.has_changed()?,
             ApprovalRefusal::Stale
         );
-        ensure!(policy(book)? == self.configured, ApprovalRefusal::Stale);
+        let (configured, index) = policy(book)?;
+        ensure!(
+            configured == self.configured && index == self.index,
+            ApprovalRefusal::Stale
+        );
         Ok(())
     }
 }
 
 impl ContactBook {
     pub fn preview_search(&mut self, text: &str) -> Result<Search> {
-        ensure!(
-            !crate::domain::profile::contains_secret(text),
-            "expected a public identifier"
-        );
+        ensure!(!contains_secret(text), "expected a public identifier");
         let target = if text.contains('@') {
+            ensure!(!contains_encoded_key(text), "expected a public address");
             let name = Identifier::parse(text)?;
             // Re-entering an existing name cannot authorise disclosing its
             // replacement key. Use the same pinned check as explicit refresh.
@@ -115,17 +127,8 @@ impl ContactBook {
     }
 
     fn preview(&mut self, target: Target) -> Result<Search> {
-        self.cancel_lookup();
-        let configured = policy(self)?;
-        Ok(Search {
-            remaining: self.current()?.discovery.evidence.remaining(),
-            target,
-            relays: configured.clone(),
-            request: Request {
-                configured,
-                cancelled: self.lookup.subscribe(),
-            },
-        })
+        let request = Request::new(self)?;
+        request.preview(self, target)
     }
 
     pub fn bound_name(&self, id: ContactId) -> Result<Option<&str>> {
@@ -139,11 +142,22 @@ impl ContactBook {
     }
 }
 
+impl Request {
+    fn preview(self, book: &ContactBook, target: Target) -> Result<Search> {
+        Ok(Search {
+            remaining: book.current()?.discovery.evidence.remaining(),
+            target,
+            relays: self.configured.clone(),
+            request: self,
+        })
+    }
+}
+
 impl Search {
     pub(crate) fn recheck(&self) -> Option<(ContactId, &str)> {
         match &self.target {
             Target::Refresh(id, binding) => Some((*id, binding.name.as_str())),
-            Target::Name(_) | Target::Public(_) => None,
+            Target::Name(_) | Target::Public(_) | Target::Candidate(_) => None,
         }
     }
 
@@ -154,7 +168,7 @@ impl Search {
         match &self.target {
             Target::Public(profile) => Some(profile.account()),
             Target::Refresh(_, binding) => Some(binding.account),
-            Target::Name(_) => None,
+            Target::Name(_) | Target::Candidate(_) => None,
         }
     }
     pub(crate) fn name(&self) -> Option<&str> {
@@ -162,17 +176,31 @@ impl Search {
     }
     fn identifier(&self) -> Option<&Identifier> {
         match &self.target {
-            Target::Public(_) => None,
+            Target::Public(_) | Target::Candidate(_) => None,
             Target::Refresh(_, binding) => Some(&binding.name),
             Target::Name(name) => Some(name),
         }
     }
     pub fn destinations(&self) -> &[Relay] {
-        self.relays.relays()
+        self.roster_relays().relays()
+    }
+    fn roster_relays(&self) -> &SearchRelays {
+        if matches!(self.target, Target::Candidate(_)) {
+            &self.request.configured
+        } else {
+            &self.relays
+        }
+    }
+    pub(crate) fn candidate(&self) -> Option<AccountId> {
+        match &self.target {
+            Target::Candidate(selected) => Some(selected.account),
+            _ => None,
+        }
     }
     pub fn hints(&self) -> &[RelayHint] {
         match &self.target {
             Target::Public(p) => p.hints(),
+            Target::Candidate(selected) => selected.index.as_slice(),
             _ => &[],
         }
     }
@@ -211,13 +239,12 @@ impl Search {
     ) -> Result<Completion> {
         // A single current request owns this budget. A replacement cancels
         // the previous generation before it can apply any observations.
-        let rows_per_kind = self.relays.relays().len() * discovery::MAX_MESSAGES;
-        let with_profile = self.identifier().is_some() || rows_per_kind * 2 <= self.remaining;
-        let needed = if with_profile {
-            rows_per_kind * 2
-        } else {
-            rows_per_kind
-        };
+        let roster_rows = self.destinations().len() * discovery::MAX_MESSAGES;
+        ensure!(roster_rows > 0, "no roster destinations selected");
+        let profile_rows = self.relays.relays().len() * discovery::MAX_MESSAGES;
+        let with_profile = !matches!(self.target, Target::Public(_))
+            || roster_rows + profile_rows <= self.remaining;
+        let needed = roster_rows + if with_profile { profile_rows } else { 0 };
         ensure!(
             needed <= self.remaining,
             "discovery requires {needed} free evidence rows, only {} remain",
@@ -229,7 +256,8 @@ impl Search {
             let name = self.identifier();
             let account = match &self.target {
                 Target::Public(profile) => profile.account(),
-                _ => {
+                Target::Candidate(selected) => selected.account,
+                Target::Name(_) | Target::Refresh(..) => {
                     let resolved = tokio::time::timeout_at(
                         deadline,
                         resolve(name.expect("address search").clone()),
@@ -255,8 +283,13 @@ impl Search {
                 expected.is_none_or(|key| key == account),
                 "discovery key does not match expected npub"
             );
-            let observations =
-                discovery::collect(&self.relays, account, with_profile, deadline).await;
+            let observations = discovery::collect(
+                self.roster_relays(),
+                account,
+                with_profile.then_some(&self.relays),
+                deadline,
+            )
+            .await;
             Ok(Reply::Collected(account, observations))
         };
         let reply = tokio::select! {
@@ -305,15 +338,16 @@ impl Completion {
         } = self.search;
         request.check(book)?;
         let current = book.current()?;
-        let (name, refresh) = match target {
-            Target::Public(_) => (None, None),
-            Target::Name(name) => (Some(name), None),
+        let (name, refresh, selected) = match target {
+            Target::Public(_) => (None, None, None),
+            Target::Candidate(selected) => (None, None, Some(selected)),
+            Target::Name(name) => (Some(name), None, None),
             Target::Refresh(id, binding) => {
                 ensure!(
                     current.discovery.evidence.bindings.get(&id) == Some(&binding),
                     "address association changed during refresh"
                 );
-                (Some(binding.name), Some(id))
+                (Some(binding.name), Some(id), None)
             }
         };
         let (key, observations) = match self.reply {
@@ -350,6 +384,19 @@ impl Completion {
             .map_or(&[][..], Vec::as_slice);
         let now = Timestamp::now();
         let mut selection = observations.select(local, history, now)?;
+        if let Some(selected) = &selected {
+            ensure!(selected.account == key, ApprovalRefusal::Stale);
+            selection.profile = selection.profile.and_then(|candidate| {
+                if let Some(proof) = &candidate {
+                    let event = proof.event();
+                    ensure!(
+                        event.id == selected.id || event.created_at > selected.created_at,
+                        "profile conflicts with or predates the selected index event"
+                    );
+                }
+                Ok(candidate)
+            });
+        }
         if key == current.local.account() {
             super::friend_profile::retain_latest_profiles(&mut selection.barriers);
         }
@@ -366,7 +413,16 @@ impl Completion {
             .map(|peer| current.owner(peer).expect("active grant").contact);
         let mut profile =
             book.friend_profile(key, &mut selection.barriers, selection.profile, now)?;
-        if !selection
+        if let Some(selected) = selected {
+            if let Some(cache) = &profile.cache {
+                if cache.metadata().id() != selected.id {
+                    profile.warning =
+                        Some("Profile changed since the name search. Review the current details.");
+                }
+            } else if profile.warning.is_none() {
+                profile.warning = Some("Name from the index could not be confirmed by key.");
+            }
+        } else if !selection
             .sources
             .iter()
             .any(|source| source.kind == Kind::Metadata)

@@ -6,7 +6,7 @@ The first client is a Rust terminal application. Future compatible clients may b
 
 ## Current MVP
 
-- Each profile has a local Nostr account. Press `p` to see your public ID and device role. In Contacts, press `f` to add a friend by public account.
+- Each profile has a local Nostr account. Press `p` to see your public ID and device role. In Contacts, press `f` to find a friend by Nostr ID, address or public name.
 - Contacts are local and one-way. Adding a contact stores an ID locally; it does not prove that the peer is online or reachable.
 - All approved devices of a verified contact share one conversation, draft and unread count on this installation. A connected marker means at least one device completed a local handshake. It does not imply reciprocal approval.
 - Each contact session reconnects on its own. A failed connection attempt or a lost connection schedules a bounded, jittered retry, and the session recovers without a restart once the peer becomes reachable again.
@@ -65,24 +65,59 @@ Sharing never publishes a device list.
 
 ### Find and approve a friend (unreleased)
 
-1. In normal mode, press `1` for Contacts, then `f`. Type or paste a trusted `npub`, `nprofile`
-   or NIP-05 address such as `amy@example.org`. Input stays hidden.
-   Press `Enter` to preview destinations offline.
-2. Read the configured search relays. Their operators can see your IP
-   and the public key you search for. An address lookup also sends the
-   local name to the address domain. Press a hint's number to permit that
-   extra relay, including DNS, for this request only. Use `PgUp` and
-   `PgDn` to review the list. At least one relay must be selected.
-3. Press `Enter` to look up devices and the signed public name. Search
-   grants no access and never publishes. A missing profile still allows
-   lookup by key. An address requires a matching signed profile.
+In normal mode, press `1` for Contacts, then `f`. Type or paste a public
+identifier or name. Input stays hidden until you press `Enter` for an
+offline preview. Never enter private keys. Use `PgUp` and `PgDn` to read
+each preview to the end. Press `Esc` to cancel.
+
+**If you know the ID or address**, enter a trusted `npub`, `nprofile`
+or NIP-05 address such as `amy@example.org`. This works independently
+of name indexes. An address lookup sends the local name to the address
+domain. Press a profile hint's number to allow that extra relay,
+including DNS, for this request only. Continue to the key lookup below.
+
+**If you only know a public name**, enter it in the same field.
+
+1. Check the search text. Press each relay's number to select up to
+   eight destinations, then `Enter` to search. Your configured search
+   relays and the optional Ditto index (`wss://relay.ditto.pub/`) start
+   unchecked every time. Disabling **Search** on a saved Ditto row
+   removes the one-time option too. With no search rows enabled, you
+   can still browse if the one-time index is available.
+   Selected operators see your IP and search text.
+   This step requests only public profiles. Rathole keeps the text and
+   candidate list in memory and sends no contact list.
+2. Read the source results below the matches. Some relays lack text
+   search or return incomplete results. Up to 20 accounts can match
+   a display name or handle. Different accounts can use the same name.
+   Use the key suffixes to distinguish them, move with `Tab` or the
+   arrow keys and press `Enter` to preview a separate key lookup.
+3. Review the full `npub`. At least one configured search relay must
+   be enabled for the device check. If an extra index appears, press its
+   number only if you also want it to receive the key for a profile
+   check. This separate choice starts unchecked and excludes devices.
+
+Public searches on Ditto found existing Latin and Cyrillic names.
+In a local two-relay test, the second relay found new names after
+the owner published the profiles there. A receipt elsewhere cannot
+guarantee indexing, replication or visibility on Ditto.
+
+**Look up the key and review access**
+
+1. Check the destinations. Relay operators see your IP and the public
+   key you search for. Press `Enter` to look up devices and the signed
+   public name. Search grants no access and never publishes.
+   A missing profile still allows lookup by key. An address requires
+   a matching signed profile.
+   A name may have changed since indexing or remain unconfirmed.
+   Without a usable signed Rathole device list you cannot approve access.
    Press `f` to chat while waiting. In Contacts, press `f` again to see the result.
    Press `Esc` in the search or review screen to cancel. Check each
    source's result. Even a successful relay can omit a newer record.
-4. Anyone can choose a public name, including one that looks like an
-   address. Compare the full `npub` with your friend. For an address, verify it
-   through an independent channel, for example in person, then press
-   `v` only if it matches. Check the revision, expiry and every device.
+2. Anyone can choose a public name, including one that looks like an
+   address. Compare the full `npub` with your friend through an independent
+   channel, for example in person. For a name result or a new address,
+   press `v` only if it matches. Check the revision, expiry and every device.
    **A newer roster can restore access you removed locally.** After
    reading the whole review, press `y` for the displayed action.
    **Add friend** grants access locally. **Link contact** replaces the
@@ -251,8 +286,9 @@ preferences and keeps the selected relay. If you remove it, selection
 moves to the next row or the previous one at the end of the list.
 
 - `s` toggles **Search**. Search operators can see your IP and the public
-  key you look up. If no rows are enabled for search, add or enable one
-  before looking up a friend, or approve a one-time profile hint.
+  key you look up. Sending a text query requires a separate selection.
+  If no rows are enabled for search, add or enable one before a device
+  check. For direct `nprofile` lookup you can approve a one-time hint.
   Adding a search relay never includes it in daily checks. Disabling
   Search or removing a relay withdraws its daily permission before the
   settings file changes. Even if saving then fails, restoring that

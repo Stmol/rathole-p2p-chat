@@ -30,6 +30,32 @@ pub(super) fn retain_latest_profiles(barriers: &mut Vec<Evidence>) {
 }
 
 impl ContactBook {
+    /// Browsing must honor the same local barriers as a committed name
+    /// refresh without recording any observation of its own.
+    pub(super) fn check_friend_profile(
+        &self,
+        account: AccountId,
+        proof: &Evidence,
+        now: Timestamp,
+    ) -> Result<()> {
+        let event = proof.event();
+        ensure!(event.created_at <= now, "future signed profile");
+        ensure!(
+            self.unsafe_profiles
+                .get(&account)
+                .is_none_or(|at| event.created_at > *at),
+            super::metadata::UNSAFE
+        );
+        if let Some(cache) = self.current()?.profiles.cached(account) {
+            ensure!(
+                event.id == cache.metadata().id()
+                    || event.created_at > cache.metadata().created_at(),
+                "profile conflicts with current cache or predates it"
+            );
+        }
+        Ok(())
+    }
+
     /// The caller merges the full retained history before selection and
     /// persists the resulting safe barriers regardless of the label outcome.
     pub(super) fn friend_profile(
@@ -55,21 +81,7 @@ impl ContactBook {
 
         let proof = latest.and_then(|candidate| {
             if let Some(proof) = &candidate {
-                let event = proof.event();
-                ensure!(event.created_at <= now, "future signed profile");
-                ensure!(
-                    self.unsafe_profiles
-                        .get(&account)
-                        .is_none_or(|at| event.created_at > *at),
-                    super::metadata::UNSAFE
-                );
-                if let Some(cache) = snapshot.profiles.cached(account) {
-                    ensure!(
-                        event.id == cache.metadata().id()
-                            || event.created_at > cache.metadata().created_at(),
-                        "profile conflicts with current cache or predates it"
-                    );
-                }
+                self.check_friend_profile(account, proof, now)?;
             }
             Ok(candidate)
         });
