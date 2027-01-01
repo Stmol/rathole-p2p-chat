@@ -57,6 +57,27 @@ Both people follow these steps. **Publishing a device list publicly links your N
 | Open the context menu | `x` |
 | Leave the editor, then quit | `Esc` then `q` |
 
+## Feature map
+
+### Available now
+
+- [x] Create a Nostr account automatically on first launch.
+- [x] Exchange signed invitations from the command line without publishing your device list.
+- [x] Publish your name and device list separately from your primary device, on relays you choose.
+- [x] Find friends by public name, Nostr ID or NIP-05 address.
+- [x] Set private aliases and opt into daily checks for changes to friends' public names.
+- [x] Link or revoke devices from the command line. Each friend must accept the updated device list for changes to take effect on their side.
+- [x] See messages from a friend's approved devices in one conversation on this device.
+- [x] Check delivery status and reconnect automatically after a dropped connection.
+- [x] Configure chat relays separately from Nostr search and publication.
+
+### Proposed features
+
+- [ ] Keep chat history on this device after you quit.
+- [ ] Search saved messages by text.
+- [ ] Review changes to your contacts over time.
+- [ ] Choose which contacts can see when you're online.
+
 ## FAQ
 
 ### Can we chat without publishing?
