@@ -22,6 +22,7 @@ fn review(
         expected: Box::new(book.current().unwrap().clone()),
         event: event.clone(),
         binding,
+        profile: None,
     })
 }
 

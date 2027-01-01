@@ -6,6 +6,7 @@ use nostr::{
     nips::nip19::{FromBech32, Nip19Profile, ToBech32},
     types::url::RelayUrl,
 };
+use unicode_width::UnicodeWidthChar;
 
 use super::{
     contact::Alias,
@@ -34,15 +35,21 @@ pub fn contains_secret(text: &str) -> bool {
 /// the hexadecimal transport identity hidden by the application.
 pub(crate) fn public_name(value: String) -> Result<Alias> {
     let label = Alias::new(value)?;
-    let text = label.as_str();
     ensure!(
-        !contains_secret(text)
-            && !text
-                .split(|c: char| !c.is_ascii_hexdigit())
-                .any(|run| run.len() >= 64),
-        "public names cannot contain keys"
+        can_display_publicly(&label),
+        "public names must be visible and cannot contain keys"
     );
     Ok(label)
+}
+
+pub(crate) fn can_display_publicly(label: &Alias) -> bool {
+    let text = label.as_str();
+    text.chars()
+        .any(|c| !c.is_whitespace() && c.width().is_some_and(|cells| cells > 0))
+        && !contains_secret(text)
+        && !text
+            .split(|c: char| !c.is_ascii_hexdigit())
+            .any(|run| run.len() >= 64)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

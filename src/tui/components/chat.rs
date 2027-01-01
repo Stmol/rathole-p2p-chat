@@ -41,7 +41,7 @@ pub fn render_chat(
     config: &ChatConfig,
     theme: &UiTheme,
 ) {
-    let title = chat_title(&props);
+    let title = chat_title(&props, area.width);
     let block = panel_block_with_theme(theme, title, props.focused);
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -81,14 +81,18 @@ pub fn render_chat(
 }
 
 /// Approval warnings stay visible across typing and connection changes.
-fn chat_title(props: &ChatProps<'_>) -> Line<'static> {
-    match props.contact {
-        Some(contact) if contact.approval_required => {
-            Line::from(format!(" Approval needed · {} ", contact.compact_label()))
-        }
-        Some(contact) => Line::from(format!(" {} ", contact.compact_label())),
-        None => Line::from(" Chat "),
-    }
+fn chat_title(props: &ChatProps<'_>, width: u16) -> Line<'static> {
+    let Some(contact) = props.contact else {
+        return Line::from(" Chat ");
+    };
+    let prefix = if contact.approval_required {
+        " Approval needed · "
+    } else {
+        " "
+    };
+    let cells = usize::from(width).saturating_sub(Span::raw(prefix).width() + 3);
+    let label = contact.fitted_label(cells);
+    Line::from(format!("{prefix}{label} "))
 }
 
 /// Renders the newest messages that fit in the transcript rectangle.

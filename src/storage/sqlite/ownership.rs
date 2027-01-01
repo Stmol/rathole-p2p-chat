@@ -5,7 +5,7 @@ use anyhow::{Context, Result, ensure};
 use nostr::types::Timestamp;
 use rusqlite::{Connection, params};
 
-use super::{Conversion, Edit, Repository, Snapshot, evidence::Binding};
+use super::{Conversion, Edit, Repository, Snapshot, evidence::Binding, profiles::CachedProfile};
 use crate::{
     domain::{
         contact::{ContactId, ContactKind, Grant, GrantId, LocalContact},
@@ -145,6 +145,7 @@ impl Repository {
         &mut self,
         review: Conversion,
         binding: Option<&Binding>,
+        profile: Option<&CachedProfile>,
         now: impl Fn() -> Timestamp,
     ) -> Result<Snapshot> {
         self.edit(|db, current| {
@@ -174,6 +175,9 @@ impl Repository {
             }
             if let Some(binding) = binding {
                 binding.save(db, current, grant.contact)?;
+            }
+            if let Some(profile) = profile {
+                profile.save_for(db, current, event.account())?;
             }
             Ok(())
         })

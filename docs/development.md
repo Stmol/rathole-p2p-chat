@@ -351,8 +351,11 @@ freshness.
 SQLite keeps the latest authenticated events, competing IDs and necessary
 predecessors separately from grants. The profile limit is 2,048 evidence
 rows. Before network access the client checks for 64 free rows per selected
-subscription so even conflicting responses fit. The full eight-relay search
-by name requires 1,024 free rows. Explicit approvals, conversions and device
+subscription so even conflicting responses fit. An eight-relay search
+for both event kinds requires 1,024 free rows. If only the roster set
+fits, direct key lookup omits the optional name request and reports it.
+Address lookup requires both sets before contacting the domain.
+Explicit approvals, conversions and device
 link updates check retained roster history. Discovery alone never unlinks
 a device. Named approvals check signed profile history.
 A storage failure or exceeded limit prevents review. Never delete
@@ -367,8 +370,17 @@ request is later cancelled. Only a matching HTTPS assignment and a
 confirmed signed profile restore it. Entering a bound address in Add
 friend also rechecks it against its original account. Reassignment
 warnings identify the original address and contact number. A new search
-is required to look up the replacement. Refreshing devices uses the pinned
-npub and never consults the address domain.
+is required to look up the replacement. Refreshing the name and devices
+uses the pinned npub and never consults the address domain. A signed
+successor that drops or changes the address clears its current badge.
+
+An interactive key search asks the selected relays for kind 0 alongside
+the roster. A missing or unusable name leaves a valid roster reviewable.
+Public labels must be nonblank and at most 128 UTF-8 bytes, without
+terminal controls, directional formatting or embedded keys. The reader
+accepts a display name without a handle or address. A confirmed newer
+profile without labels clears a cached name. No contact list is scanned
+for names on upgrade.
 
 Search alone cannot grant access or restore a removed endpoint. The TUI
 retains a single review for explicit confirmation. For NIP-05, compare

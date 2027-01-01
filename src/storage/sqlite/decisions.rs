@@ -104,11 +104,7 @@ impl Repository {
                 binding.save(db, current, id)?;
             }
             if let Some(profile) = profile {
-                ensure!(
-                    profile.metadata().account() == next.account(),
-                    "profile belongs to another account"
-                );
-                profile.save(db, current)?;
+                profile.save_for(db, current, next.account())?;
             }
             Ok(())
         })

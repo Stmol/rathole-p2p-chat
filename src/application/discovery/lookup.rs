@@ -18,16 +18,16 @@ use crate::{
     },
     invitation::VerifiedInvitation,
     network::{
-        discovery::{self, DEADLINE, Observations, Profile, Source},
+        discovery::{self, DEADLINE, Observations, Source},
         nip05::Identifier,
     },
     storage::{
         account,
-        sqlite::{Conversion, Snapshot, evidence::Binding},
+        sqlite::{Conversion, Snapshot, evidence::Binding, profiles::CachedProfile},
     },
 };
 use anyhow::{Context, Result, bail, ensure};
-use nostr::types::Timestamp;
+use nostr::{event::Kind, types::Timestamp};
 use std::future::Future;
 use tokio::{sync::watch, time::Instant};
 
@@ -211,13 +211,13 @@ impl Search {
     ) -> Result<Completion> {
         // A single current request owns this budget. A replacement cancels
         // the previous generation before it can apply any observations.
-        let subscriptions = self.relays.relays().len()
-            * if matches!(self.target, Target::Public(_)) {
-                1
-            } else {
-                2
-            };
-        let needed = subscriptions * discovery::MAX_MESSAGES;
+        let rows_per_kind = self.relays.relays().len() * discovery::MAX_MESSAGES;
+        let with_profile = self.identifier().is_some() || rows_per_kind * 2 <= self.remaining;
+        let needed = if with_profile {
+            rows_per_kind * 2
+        } else {
+            rows_per_kind
+        };
         ensure!(
             needed <= self.remaining,
             "discovery requires {needed} free evidence rows, only {} remain",
@@ -256,7 +256,7 @@ impl Search {
                 "discovery key does not match expected npub"
             );
             let observations =
-                discovery::collect(&self.relays, account, name.is_some(), deadline).await;
+                discovery::collect(&self.relays, account, with_profile, deadline).await;
             Ok(Reply::Collected(account, observations))
         };
         let reply = tokio::select! {
@@ -286,6 +286,7 @@ pub struct Completion {
 pub struct Report {
     pub sources: Vec<Source>,
     pub outcome: Outcome,
+    pub(crate) profile_warning: Option<&'static str>,
 }
 
 pub enum Outcome {
@@ -319,6 +320,7 @@ impl Completion {
             Reply::Unavailable(error) => {
                 return Ok(Report {
                     sources: vec![],
+                    profile_warning: None,
                     outcome: Outcome::Unavailable(refresh.expect("refresh only"), error),
                 });
             }
@@ -327,6 +329,7 @@ impl Completion {
                 book.offline(|db, snapshot| db.set_binding(snapshot, id, None))?;
                 return Ok(Report {
                     sources: vec![],
+                    profile_warning: None,
                     outcome: Outcome::Reassigned(id),
                 });
             }
@@ -342,7 +345,8 @@ impl Completion {
             .history
             .get(&key)
             .map_or(&[][..], Vec::as_slice);
-        let selection = observations.select(local, history, name.as_ref(), Timestamp::now())?;
+        let now = Timestamp::now();
+        let mut selection = observations.select(local, history, now)?;
         if key == current.local.account()
             && let super::metadata::Preflight::Withdraw =
                 super::metadata::check_history(current, &selection.barriers)?
@@ -350,12 +354,27 @@ impl Completion {
             book.stop_publication(crate::domain::account_profile::Kind::Metadata)?;
             bail!(super::metadata::UNSAFE);
         }
-        book.remember_history(key, &selection.barriers)?;
+        let active = current
+            .approval(key)
+            .is_some_and(|approval| !approval.active().is_empty());
+        let mut profile =
+            book.friend_profile(key, &mut selection.barriers, selection.profile, now)?;
+        if !selection
+            .sources
+            .iter()
+            .any(|source| source.kind == Kind::Metadata)
+        {
+            profile.warning = Some("Name lookup skipped. Insufficient evidence space");
+        }
+        book.remember_history(
+            key,
+            &selection.barriers,
+            profile.cache.as_ref().filter(|_| active),
+        )?;
         let binding = name
             .map(|name| -> Result<Binding> {
-                let Profile::Matching(proof) = selection.profile? else {
-                    bail!("missing signed profile")
-                };
+                let proof = profile.proof?.context("missing signed profile")?;
+                proof.check_binding(&name)?;
                 Ok(Binding {
                     account: key,
                     name,
@@ -382,6 +401,7 @@ impl Completion {
                         pinned,
                         event,
                         binding,
+                        profile: profile.cache,
                         request,
                         expected: Box::new(snapshot.clone()),
                     }))
@@ -390,6 +410,7 @@ impl Completion {
         };
         Ok(Report {
             sources: selection.sources,
+            profile_warning: profile.warning,
             outcome,
         })
     }
@@ -400,6 +421,7 @@ pub struct Review {
     pinned: Option<AccountId>,
     event: VerifiedInvitation,
     binding: Option<Binding>,
+    profile: Option<CachedProfile>,
     request: Request,
     expected: Box<Snapshot>,
 }
@@ -457,6 +479,11 @@ impl Review {
         let preview = ApprovalPreview {
             account,
             name: self.name().map(str::to_owned),
+            public_name: self
+                .profile
+                .as_ref()
+                .and_then(|profile| profile.metadata().preferred_name())
+                .cloned(),
             revision: self.event.revision(),
             expires_at: self.event.expires_at(),
             action,
@@ -549,7 +576,12 @@ impl Decision {
                 ApprovalAction::Link(id) => {
                     let conversion = Conversion::review(*review.expected, confirmed, now())?;
                     ensure!(conversion.grant().contact == id, ApprovalRefusal::Stale);
-                    db.convert(conversion, review.binding.as_ref(), now)
+                    db.convert(
+                        conversion,
+                        review.binding.as_ref(),
+                        review.profile.as_ref(),
+                        now,
+                    )
                 }
                 ApprovalAction::Add
                 | ApprovalAction::Update(_)
@@ -558,7 +590,7 @@ impl Decision {
                     confirmed,
                     action,
                     review.binding.as_ref(),
-                    None,
+                    review.profile.as_ref(),
                     now,
                 ),
             }

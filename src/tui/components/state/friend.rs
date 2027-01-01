@@ -78,7 +78,7 @@ impl Control {
         match self {
             Self::Edit => "Edit alias",
             Self::Copy => "Copy Nostr ID",
-            Self::Refresh => "Refresh devices",
+            Self::Refresh => "Refresh name and devices",
             Self::Recheck => "Recheck address",
         }
     }

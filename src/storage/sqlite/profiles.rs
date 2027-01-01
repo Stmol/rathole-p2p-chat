@@ -102,6 +102,19 @@ impl CachedProfile {
         self.fetched_at
     }
 
+    pub(super) fn save_for(
+        &self,
+        db: &Connection,
+        current: &Snapshot,
+        account: AccountId,
+    ) -> Result<()> {
+        ensure!(
+            self.metadata.account() == account,
+            "profile belongs to another account"
+        );
+        self.save(db, current)
+    }
+
     pub(super) fn save(&self, db: &Connection, current: &Snapshot) -> Result<()> {
         let profile = &self.metadata;
         if let Some(previous) = current.profiles.cached(profile.account()) {

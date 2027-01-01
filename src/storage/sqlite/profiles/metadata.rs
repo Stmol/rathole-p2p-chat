@@ -14,7 +14,7 @@ use crate::{
     domain::{
         contact::Alias,
         identity::AccountId,
-        profile::{contains_secret, has_secret_prefix},
+        profile::{can_display_publicly, contains_secret, has_secret_prefix},
     },
     network::{discovery::evidence::Evidence, nip05::Identifier},
 };
@@ -227,6 +227,23 @@ impl Metadata {
     }
     pub fn display_name(&self) -> Option<&str> {
         self.labels.display_name.as_ref().map(Alias::as_str)
+    }
+    pub(crate) fn preferred_name(&self) -> Option<&Alias> {
+        [self.labels.display_name.as_ref(), self.labels.name.as_ref()]
+            .into_iter()
+            .flatten()
+            .find(|label| can_display_publicly(label))
+    }
+
+    pub(crate) fn ensure_presentable(&self) -> Result<()> {
+        ensure!(
+            [self.labels.display_name.as_ref(), self.labels.name.as_ref()]
+                .into_iter()
+                .flatten()
+                .all(can_display_publicly),
+            "invalid public profile label"
+        );
+        Ok(())
     }
     pub fn json(&self) -> &str {
         &self.json

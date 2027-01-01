@@ -1,6 +1,7 @@
 //! Explicit Nostr operations. CLI lookup never opens a local profile. CLI publishing
 //! holds the same exclusive lock as offline roster issuance through relay OK.
 
+mod friend_profile;
 pub mod lookup;
 pub(in crate::application) mod metadata;
 pub mod publication;

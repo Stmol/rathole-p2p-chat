@@ -40,6 +40,7 @@ tracing = "0.1"
 # The JSON format is selected so the Iroh trace beside the application JSONL can
 # be filtered and joined with jq; the text format would need a hand-written parser.
 tracing-subscriber = { version = "0.3", features = ["json"] }
+unicode-width = { version = "0.2.3", default-features = false }
 url = "2.5"
 webpki-roots = "1"
 zeroize = "1"

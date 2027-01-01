@@ -73,11 +73,14 @@ Sharing never publishes a device list.
    local name to the address domain. Press a hint's number to permit that
    extra relay, including DNS, for this request only. Use `PgUp` and
    `PgDn` to review the list. At least one relay must be selected.
-3. Press `Enter` to search. Search grants no access and never publishes.
+3. Press `Enter` to look up devices and the signed public name. Search
+   grants no access and never publishes. A missing profile still allows
+   lookup by key. An address requires a matching signed profile.
    Press `f` to chat while waiting. In Contacts, press `f` again to see the result.
    Press `Esc` in the search or review screen to cancel. Check each
    source's result. Even a successful relay can omit a newer record.
-4. Compare the full `npub` with your friend. For an address, verify it
+4. Anyone can choose a public name, including one that looks like an
+   address. Compare the full `npub` with your friend. For an address, verify it
    through an independent channel, for example in person, then press
    `v` only if it matches. Check the revision, expiry and every device.
    **A newer roster can restore access you removed locally.** After
@@ -90,13 +93,21 @@ Sharing never publishes a device list.
    For two-way chat, your friend must also approve you.
 
 Select a contact and press `d` for **Friend details**. Use `Tab` then
-`Enter` to choose an action. **Edit alias** sets a local label. Save
-an empty value to clear it. A verified address takes priority over a
-shortened public key when there is no alias. **Copy Nostr ID** copies
-the selected friend's bare `npub`. **Refresh devices** searches by that
-pinned key, even during an address outage. **Recheck address** verifies
-the binding separately. Verification is unavailable after restart or
-an unsuccessful check. Reassignment removes the binding and keeps the
+`Enter` to choose an action. **Edit alias** sets a private label. Save
+an empty value to clear it. Without an alias, Rathole shows the public
+`display_name`, then `name`, then a currently verified address, then
+the shortened `npub`. Matching friend names include a key suffix.
+Device-only contacts without aliases keep their local contact numbers.
+**Copy Nostr ID** copies the selected friend's full `npub`.
+
+**Refresh name and devices** searches by the pinned key after you review
+the destinations. Existing friends' names can change as soon as a search
+completes, even if you decline device changes. Your alias, conversation
+and permissions stay intact. Startup uses saved names without searching.
+
+**Recheck address** verifies the binding separately. Verification is
+unavailable after restart, an unsuccessful check or a signed update that
+drops the address. Reassignment removes the binding and keeps the
 original account and permissions. To revoke all access, press `Esc`,
 open the Contacts menu with `x` and confirm **Remove contact**.
 

@@ -78,7 +78,10 @@ pub(crate) fn render_friend(
             );
             if let Some(account) = row.account_id {
                 doc.push(&account.npub(), normal);
-                doc.push(&row.address_status(), normal);
+                if let Some(name) = &row.public_name {
+                    doc.push(&format!("Public name · {:?}", name.as_str()), normal);
+                }
+                doc.push(&format!("NIP-05 · {}", row.address_status()), normal);
             } else {
                 doc.push("Device only", muted);
             }
@@ -131,6 +134,10 @@ pub(crate) fn render_friend(
                 "Relay operators see your IP and the public key being searched. No posting or approval.",
                 warning,
             );
+            doc.push(
+                "Look up public name and devices. Existing friends' names can update without device approval.",
+                normal,
+            );
             for relay in &dest.configured {
                 doc.push(relay.as_str(), normal);
             }
@@ -179,8 +186,11 @@ pub(crate) fn render_friend(
             confirmation,
             sources,
         } => {
+            if let Some(name) = &preview.public_name {
+                doc.push(&format!("Public name · {:?}", name.as_str()), normal);
+            }
             if let Some(name) = &preview.name {
-                doc.push(name, normal.bold());
+                doc.push(&format!("NIP-05 · Verified · {name}"), normal.bold());
             }
             doc.push(&preview.account.npub(), normal.bold());
             doc.push(
@@ -193,7 +203,11 @@ pub(crate) fn render_friend(
             );
             if let Some(row) = contact {
                 doc.push(
-                    &format!("Existing contact #{} · {}", row.id().get(), row.label()),
+                    &format!(
+                        "Existing contact #{} · {}",
+                        row.id().get(),
+                        row.compact_label()
+                    ),
                     normal,
                 );
             } else if restoring {
@@ -330,6 +344,9 @@ mod tests {
                 preview: ApprovalPreview {
                     action: ApprovalAction::Link(row.id()),
                     name: None,
+                    public_name: Some(
+                        crate::domain::contact::Alias::new("amy@example.org".into()).unwrap(),
+                    ),
                     account: account_id(),
                     revision: 123,
                     expires_at: 2_000_000_000,
@@ -341,6 +358,8 @@ mod tests {
         );
         let (wide, view) = draw(&state, &row, 120, 32);
         assert!(view.enabled && wide.contains("yLinkcontact"));
+        assert!(wide.contains("Publicname·\"amy@example.org\""));
+        assert!(!wide.contains("Verified"));
         for label in [
             &account_id().npub(),
             "Revision123",

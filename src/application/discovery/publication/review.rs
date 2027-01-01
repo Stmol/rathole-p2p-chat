@@ -277,7 +277,7 @@ impl CheckedRequest {
                     sources,
                 } = *selection;
                 if let Some(evidence) = evidence {
-                    book.remember_history(self.prior.local.account(), &evidence)?;
+                    book.remember_history(self.prior.local.account(), &evidence, None)?;
                 }
                 let SignedSelection { devices, name } = signed?;
                 book.commit_review(devices, name, sources, Timestamp::now())
@@ -296,11 +296,12 @@ impl ContactBook {
         &mut self,
         account: crate::domain::identity::AccountId,
         evidence: &[Evidence],
+        profile: Option<&crate::storage::sqlite::profiles::CachedProfile>,
     ) -> Result<()> {
         if self.current()?.supersedes_publication(account, evidence)? {
             self.cancel_kind(Kind::Metadata);
         }
-        self.offline(|db, expected| db.remember(expected, account, evidence))
+        self.offline(|db, expected| db.remember_with_profile(expected, account, evidence, profile))
     }
 
     fn commit_review(

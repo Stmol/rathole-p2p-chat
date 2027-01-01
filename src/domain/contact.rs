@@ -144,7 +144,9 @@ pub(crate) struct ReviewedDevice {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ApprovalPreview {
     pub account: AccountId,
+    /// NIP-05 proof requires independent key comparison even if the public name matches.
     pub name: Option<String>,
+    pub public_name: Option<Alias>,
     pub revision: u64,
     pub expires_at: u64,
     pub action: ApprovalAction,

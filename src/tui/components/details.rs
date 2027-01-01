@@ -118,6 +118,14 @@ fn contact_details(props: &DetailsProps<'_>, theme: &UiTheme) -> Text<'static> {
         theme.muted,
     )];
     if let Some(account) = row.account_id {
+        if let Some(name) = &row.public_name {
+            lines.push(labeled(
+                "Public name",
+                format!("{:?}", name.as_str()),
+                theme.text,
+                theme.muted,
+            ));
+        }
         lines.extend([
             labeled("Verified account", account.npub(), theme.text, theme.muted),
             labeled("NIP-05", row.address_status(), theme.text, theme.muted),
@@ -440,7 +448,10 @@ mod tests {
 
     #[test]
     fn approved_contact_displays_full_account_and_device_label_without_endpoint() {
-        let contact = crate::tui::tests::verified_contact(9);
+        let contact = crate::tui::tests::verified_contact(9).with_profile(
+            Some(crate::domain::contact::Alias::new("amy@example.org".into()).unwrap()),
+            None,
+        );
         let account = crate::tui::tests::account_id();
         let config = UiConfig::default();
         let text = render_details_text(
@@ -460,6 +471,8 @@ mod tests {
             24,
         );
         let compact: String = text.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+        assert!(compact.contains("Publicnameamyexampleorg"), "{text}");
+        assert!(compact.contains("NIP05Noaddresslinked"), "{text}");
         assert!(text.contains("Verified account"));
         assert!(compact.contains(&account.npub()), "{text}");
         assert!(text.contains("Primary #9"));

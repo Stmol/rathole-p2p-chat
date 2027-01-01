@@ -4313,6 +4313,7 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "unicode-width",
  "url",
  "webpki-roots 1.0.12",
  "zeroize",

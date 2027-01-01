@@ -7,6 +7,8 @@
 
 use std::{collections::BTreeMap, time::Instant};
 
+mod labels;
+
 use crate::domain::{
     account_profile::{ProfileRole, ProfileView},
     connection::{ContactConnectionState, ContactRecovery, SelectedPath},
@@ -53,7 +55,9 @@ impl DeviceView {
 pub struct ContactView {
     id: ContactId,
     label: String,
+    key_suffix: Option<String>,
     pub alias: Option<Alias>,
+    pub public_name: Option<Alias>,
     pub address: Option<Address>,
     pub account_id: Option<AccountId>,
     pub devices: Vec<DeviceView>,
@@ -76,7 +80,9 @@ impl ContactView {
         Self {
             id,
             label: contact_label(id, alias.as_ref(), account_id),
+            key_suffix: None,
             alias,
+            public_name: None,
             address: None,
             account_id,
             devices,
@@ -85,7 +91,13 @@ impl ContactView {
         }
     }
 
-    pub fn with_address(mut self, address: Option<Address>) -> Self {
+    pub(crate) fn with_profile(
+        mut self,
+        public_name: Option<Alias>,
+        address: Option<Address>,
+    ) -> Self {
+        assert!(self.account_id.is_some() || (public_name.is_none() && address.is_none()));
+        self.public_name = public_name;
         self.address = address;
         self
     }
@@ -107,13 +119,10 @@ impl ContactView {
         state
     }
 
-    pub fn compact_label(&self) -> String {
-        fit_label(self.label(), 15)
-    }
-
     pub fn label(&self) -> &str {
-        match (&self.alias, &self.address) {
-            (None, Some(Address::Verified(name))) => name,
+        match (&self.alias, &self.public_name, &self.address) {
+            (None, Some(name), _) => name.as_str(),
+            (None, None, Some(Address::Verified(name))) => name,
             _ => &self.label,
         }
     }
@@ -268,25 +277,6 @@ impl TuiData {
     }
 }
 
-pub fn fit_label(value: &str, max_chars: usize) -> String {
-    let chars: Vec<char> = value.chars().collect();
-    if chars.len() <= max_chars {
-        return value.to_owned();
-    }
-    if max_chars == 0 {
-        return String::new();
-    }
-    if max_chars == 1 {
-        return "…".to_owned();
-    }
-    let available = max_chars - 1;
-    let head = available.div_ceil(2);
-    let tail = available / 2;
-    let first: String = chars.iter().take(head).collect();
-    let last: String = chars[chars.len() - tail..].iter().collect();
-    format!("{first}…{last}")
-}
-
 /// Formats a Unix-millisecond timestamp as a UTC `HH:MM:SS` label.
 pub fn utc_time_label(unix_ms: i64) -> String {
     let seconds = unix_ms.div_euclid(1_000);
@@ -298,17 +288,6 @@ pub fn utc_time_label(unix_ms: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn fit_label_uses_available_width() {
-        let value = crate::tui::tests::ENDPOINT;
-        assert_eq!(fit_label(value, value.chars().count()), value);
-        let fitted = fit_label(value, 31);
-        assert_eq!(fitted.chars().count(), 31);
-        assert!(fitted.contains('…'));
-        assert!(fitted.starts_with("890456a6bd153"));
-        assert!(fitted.ends_with("f06cec88"));
-    }
 
     #[test]
     fn utc_time_label_uses_utc_clock_fields_without_a_timezone_dependency() {

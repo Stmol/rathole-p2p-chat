@@ -143,7 +143,7 @@ fn exhausted_counters_rollback_creation_and_partially_written_conversion() {
     let reviewed =
         Conversion::review(before.clone(), event.confirm(account, now).unwrap(), now).unwrap();
     let changes = repo.connection.as_ref().unwrap().total_changes();
-    let failure = repo.convert(reviewed, None, || now).unwrap_err();
+    let failure = repo.convert(reviewed, None, None, || now).unwrap_err();
     assert!(format!("{failure:#}").contains("allocate grant ID"));
     assert!(repo.connection.as_ref().unwrap().total_changes() > changes);
     assert_eq!(Repository::open(&path).unwrap().load().unwrap(), before);

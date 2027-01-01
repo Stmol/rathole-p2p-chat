@@ -115,14 +115,27 @@ impl<R: ContactRepository> SessionRuntime<R> {
             return Ok(());
         };
         let book = self.repository.book();
-        let report = match completion.apply(book) {
+        let result = completion.apply(book);
+        let snapshot = book.current()?;
+        // A reconciled write can have committed a profile or binding even
+        // when the overall operation reports an error.
+        self.contacts.replace(Contacts::from_snapshot(snapshot));
+        for (&contact, binding) in &snapshot.discovery.evidence.bindings {
+            if book
+                .unsafe_profiles
+                .get(&binding.account)
+                .is_some_and(|at| *at >= binding.proof.event().created_at)
+            {
+                self.contacts.address(
+                    contact,
+                    Some(Address::Unavailable(binding.name.as_str().to_owned())),
+                );
+            }
+        }
+        let report = match result {
             Ok(report) => report,
             Err(error) => {
-                // A reconciled write can have committed a binding change even
-                // when the overall operation reports an error.
-                let snapshot = book.current()?;
                 let warning = refresh.and_then(|target| target.reconciled(snapshot, &error));
-                self.contacts.replace(Contacts::from_snapshot(snapshot));
                 self.publish_contacts();
                 self.refuse(id, warning.as_deref().unwrap_or(
                 "Could not apply search. Check settings and stored evidence, then search again"
@@ -130,7 +143,10 @@ impl<R: ContactRepository> SessionRuntime<R> {
                 return Ok(());
             }
         };
-        let lines = coverage(&report.sources);
+        let mut lines = coverage(&report.sources);
+        if let Some(warning) = report.profile_warning {
+            lines.push(warning.into());
+        }
         let update = match report.outcome {
             Outcome::Search(result) => match result.and_then(|review| review.decision()) {
                 Ok(decision) => {
@@ -151,7 +167,6 @@ impl<R: ContactRepository> SessionRuntime<R> {
                 let name = book.bound_name(contact)?.expect("just verified address");
                 self.contacts
                     .address(contact, Some(Address::Verified(name.into())));
-                self.publish_contacts();
                 FriendUpdate::Finished(id, "Address verified".into(), lines)
             }
             Outcome::Unavailable(_, _) => FriendUpdate::Failed(
@@ -162,11 +177,10 @@ impl<R: ContactRepository> SessionRuntime<R> {
             Outcome::Reassigned(contact) => {
                 let target = refresh.expect("reassignment requires a pinned address");
                 assert_eq!(contact, target.contact);
-                self.contacts.address(contact, None);
-                self.publish_contacts();
                 FriendUpdate::Finished(id, target.reassignment(), lines)
             }
         };
+        self.publish_contacts();
         self.notify_friend(update);
         Ok(())
     }

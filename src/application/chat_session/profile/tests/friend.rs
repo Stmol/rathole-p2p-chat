@@ -57,7 +57,7 @@ impl Fixture {
 
     async fn answer(&mut self, relay: &LocalRelay, roster: &VerifiedInvitation) {
         timeout(LIMIT, async {
-            tokio::join!(self.collect(), relay.read(KIND, Some(roster.event())))
+            tokio::join!(self.collect(), relay.friend(Some(roster.event()), None))
         })
         .await
         .unwrap();
@@ -93,7 +93,7 @@ async fn review_targets_are_single_use_and_stale_results_never_reopen_them() {
     let (late, ()) = timeout(LIMIT, async {
         tokio::join!(
             app.session.friend.next(),
-            server.read(KIND, Some(roster.event()))
+            server.friend(Some(roster.event()), None)
         )
     })
     .await
@@ -179,9 +179,31 @@ async fn live_link_retains_pending_delivery_but_retires_independent_permission()
     let roster = test_roster(&keys, &[&primary, &remote], &[], now.as_secs() - 1)
         .into_verified(now)
         .unwrap();
-    app.answer(&server, &roster).await;
+    let profile = EventBuilder::new(Kind::Metadata, json!({"display_name":"Боб"}).to_string())
+        .finalize(&keys)
+        .unwrap();
+    timeout(LIMIT, async {
+        tokio::join!(
+            app.collect(),
+            server.friend(Some(roster.event()), Some(&profile))
+        )
+    })
+    .await
+    .unwrap();
     let action = ApprovalAction::Link(id);
-    assert!(matches!(app.result(), Update::Review(_, preview, _) if preview.action == action));
+    assert!(
+        matches!(app.result(), Update::Review(_, preview, _) if preview.action == action
+        && preview.public_name.as_ref().map(Alias::as_str) == Some("Боб"))
+    );
+    assert!(
+        app.session
+            .repository
+            .current()
+            .unwrap()
+            .profiles
+            .cached(key)
+            .is_none()
+    );
     app.session.send_text(id, "once".into()).await;
     let UiCommand::OutgoingQueued { message_id, .. } = app.commands.try_recv().unwrap() else {
         panic!("not admitted")
@@ -201,6 +223,7 @@ async fn live_link_retains_pending_delivery_but_retires_independent_permission()
     assert_eq!(linked.contact, id);
     assert_ne!(linked.id, old.id);
     let views = app.session.contacts.views();
+    assert_eq!(views[0].label(), "Боб");
     let device = views[0]
         .devices
         .iter()
@@ -264,8 +287,6 @@ async fn live_link_retains_pending_delivery_but_retires_independent_permission()
 
 #[tokio::test]
 async fn named_approval_loses_its_badge_on_restart_or_outage_and_never_follows_reassignment() {
-    use futures_util::SinkExt;
-    use tokio_tungstenite::tungstenite::Message;
     let home = tempfile::tempdir().unwrap();
     let keys = Keys::generate();
     let roster =
@@ -273,28 +294,14 @@ async fn named_approval_loses_its_badge_on_restart_or_outage_and_never_follows_r
     let key = roster.account();
     let (book, server, _) = setup(&home, key).await;
     let name = "amy@example.test";
-    let profile = EventBuilder::new(Kind::Metadata, json!({"nip05":name}).to_string())
-        .finalize(&keys)
-        .unwrap();
-    let serve = || async {
-        let (one, two) = tokio::join!(server.request(), server.request());
-        for (mut socket, request) in [one, two] {
-            assert_eq!(request[0], "REQ");
-            assert_eq!(request[2]["authors"], json!([key.hex()]));
-            let event = if request[2]["kinds"][0] == json!(KIND) {
-                roster.event()
-            } else {
-                &profile
-            };
-            let sub = &request[1];
-            for answer in [json!(["EVENT", sub, event]), json!(["EOSE", sub])] {
-                socket
-                    .send(Message::text(answer.to_string()))
-                    .await
-                    .unwrap();
-            }
-        }
-    };
+    let profile = EventBuilder::new(
+        Kind::Metadata,
+        json!({"nip05":name, "name":"amy"}).to_string(),
+    )
+    .custom_created_at(Timestamp::from_secs(100))
+    .finalize(&keys)
+    .unwrap();
+    let serve = || server.friend(Some(roster.event()), Some(&profile));
     let mut app = Fixture::start(book).await;
     app.session.friend.resolver = Some(FixtureResolver::Mapping(key));
     app.start_search(Intent::Preview(FriendId(1), MaskedInput::new(name.into())))
@@ -316,9 +323,52 @@ async fn named_approval_loses_its_badge_on_restart_or_outage_and_never_follows_r
     let verified = Some(Address::Verified(name.into()));
     let unavailable = Some(Address::Unavailable(name.into()));
     assert_eq!(app.session.contacts.views()[0].address, verified);
+    assert_eq!(app.session.contacts.views()[0].label(), "amy");
+    for (request, body, expected) in [
+        (
+            2,
+            json!({"name":"A","display_name":"Renamed"}),
+            Some("Renamed"),
+        ),
+        (3, json!({}), None),
+        (
+            4,
+            json!({"nip05":name,"name":"Amy again"}),
+            Some("Amy again"),
+        ),
+    ] {
+        let next = EventBuilder::new(Kind::Metadata, body.to_string())
+            .custom_created_at(Timestamp::from_secs(100 + request))
+            .finalize(&keys)
+            .unwrap();
+        app.start_search(Intent::Refresh(FriendId(request), grant.contact))
+            .await;
+        timeout(LIMIT, async {
+            tokio::join!(
+                app.collect(),
+                server.friend(Some(roster.event()), Some(&next))
+            )
+        })
+        .await
+        .unwrap();
+        assert!(matches!(app.result(), Update::Finished(..)));
+        let rows = app.session.contacts.views();
+        assert_eq!(rows[0].public_name.as_ref().map(Alias::as_str), expected);
+        assert_eq!(rows[0].address, unavailable);
+        assert_eq!(app.session.contacts.owner(roster.primary()), Some(grant));
+    }
     app.close().await;
     let mut app = Fixture::start(open(&home)).await;
     assert_eq!(app.session.contacts.views()[0].address, unavailable);
+    assert_eq!(app.session.contacts.views()[0].label(), "Amy again");
+    let current = EventBuilder::new(
+        Kind::Metadata,
+        json!({"nip05":name, "name":"Amy again"}).to_string(),
+    )
+    .custom_created_at(Timestamp::from_secs(104))
+    .finalize(&keys)
+    .unwrap();
+    let serve = || server.friend(Some(roster.event()), Some(&current));
     let id = grant.contact;
     // A delayed HTTPS reassignment from the previous search policy cannot
     // remove the binding after the same list is reinstated.
@@ -436,7 +486,7 @@ async fn source_failures_report_partial_coverage_and_never_grant_access() {
         app.start_search(Intent::Preview(FriendId(id), MaskedInput::new(key.npub())))
             .await;
         timeout(LIMIT, async {
-            tokio::join!(app.collect(), server.read(KIND, event))
+            tokio::join!(app.collect(), server.friend(event, None))
         })
         .await
         .unwrap();

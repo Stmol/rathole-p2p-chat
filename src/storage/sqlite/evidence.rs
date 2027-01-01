@@ -152,6 +152,26 @@ pub(super) fn read(db: &Connection, snapshot: &Snapshot) -> Result<State> {
 }
 
 impl Snapshot {
+    /// Only a live badge can survive reconciliation. A conflict or a signed
+    /// successor dropping the address requires another explicit recheck.
+    pub(crate) fn can_keep_verification(&self, id: ContactId) -> bool {
+        let state = &self.discovery.evidence;
+        let Some(binding) = state.bindings.get(&id) else {
+            return false;
+        };
+        let mut successors = state
+            .same_kind(binding.account, binding.proof.event())
+            .filter(|proof| proof.event().created_at >= binding.proof.event().created_at);
+        match successors.next() {
+            None => true,
+            Some(next) => {
+                next.event().created_at > binding.proof.event().created_at
+                    && successors.next().is_none()
+                    && next.check_binding(&binding.name).is_ok()
+            }
+        }
+    }
+
     /// An authenticated successor or competing profile makes a retry unsafe
     /// even when this lookup cannot supply a reviewable replacement.
     pub(crate) fn supersedes_publication(
@@ -182,6 +202,16 @@ impl Repository {
         account: AccountId,
         events: &[Evidence],
     ) -> Result<Snapshot> {
+        self.remember_with_profile(expected, account, events, None)
+    }
+
+    pub(crate) fn remember_with_profile(
+        &mut self,
+        expected: &Snapshot,
+        account: AccountId,
+        events: &[Evidence],
+        profile: Option<&super::profiles::CachedProfile>,
+    ) -> Result<Snapshot> {
         self.edit(|db, current| {
             ensure!(current == expected, "discovery state changed during lookup");
             if current.supersedes_publication(account, events)? {
@@ -196,6 +226,15 @@ impl Repository {
                     "INSERT INTO discovery_evidence(account,id,event) VALUES(?1,?2,?3)",
                     params![account.npub(), event.event().id.to_hex(), event.json()],
                 )?;
+            }
+            if let Some(profile) = profile {
+                ensure!(
+                    events
+                        .iter()
+                        .any(|e| e.event().id == profile.metadata().id()),
+                    "profile missing from retained evidence"
+                );
+                profile.save_for(db, current, account)?;
             }
             Ok(())
         })

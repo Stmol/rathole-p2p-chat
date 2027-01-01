@@ -8,7 +8,7 @@ use crate::{
     domain::{
         account_profile::ProfileRole,
         connection::{ContactConnectionState, ContactRecovery, SelectedPath},
-        contact::{ContactId, ContactKind, Grant, GrantId, LocalContact},
+        contact::{Alias, ContactId, ContactKind, Grant, GrantId, LocalContact},
         friend::Address,
         identity::{AccountId, PeerId},
     },
@@ -45,7 +45,9 @@ pub(crate) struct Contacts(BTreeMap<ContactId, Conversation>);
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Conversation {
     local: LocalContact,
+    public_name: Option<Alias>,
     address: Option<Address>,
+    can_keep_verification: bool,
     primary: PeerId,
     devices: Vec<Destination>,
     preferred: Option<GrantId>,
@@ -113,6 +115,15 @@ impl Contacts {
                     };
                     Conversation {
                         local: local.clone(),
+                        public_name: match local.kind {
+                            ContactKind::Device(_) => None,
+                            ContactKind::Verified(account) => snapshot
+                                .profiles
+                                .cached(account)
+                                .and_then(|profile| profile.metadata().preferred_name())
+                                .cloned(),
+                        },
+                        can_keep_verification: snapshot.can_keep_verification(grant.contact),
                         address: snapshot
                             .discovery
                             .evidence
@@ -169,7 +180,7 @@ impl Contacts {
                     devices,
                     approval,
                 )
-                .with_address(row.address.clone())
+                .with_profile(row.public_name.clone(), row.address.clone())
             })
             .collect()
     }
@@ -239,6 +250,7 @@ impl Contacts {
                 (&old.address, &row.address)
                 && previous == current
                 && old.local.kind == row.local.kind
+                && row.can_keep_verification
             {
                 row.address = old.address;
             }
@@ -354,7 +366,6 @@ impl Conversation {
 pub(super) mod tests {
     use super::*;
     use crate::{
-        domain::contact::Alias,
         invitation::test_roster,
         network::identity::peer_id_from_secret,
         storage::{ProfileLock, StorageProfile, account},
@@ -484,7 +495,9 @@ pub(super) mod tests {
             local.id,
             Conversation {
                 local,
+                public_name: None,
                 address: None,
+                can_keep_verification: false,
                 primary: peer.clone(),
                 devices: vec![connecting(peer, grant)],
                 preferred: None,

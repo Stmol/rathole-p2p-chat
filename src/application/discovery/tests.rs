@@ -44,7 +44,33 @@ impl LocalRelay {
     }
 
     pub(in crate::application) async fn read(&self, kind: Kind, event: Option<&Event>) {
-        let (mut ws, message) = self.request().await;
+        let (ws, message) = self.request().await;
+        self.respond(ws, message, kind, event).await;
+    }
+
+    pub(in crate::application) async fn friend(
+        &self,
+        roster: Option<&Event>,
+        profile: Option<&Event>,
+    ) {
+        let (first, second) = tokio::join!(self.request(), self.request());
+        let (devices, metadata) = if first.1[2]["kinds"] == json!([KIND]) {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        self.respond(devices.0, devices.1, KIND, roster).await;
+        self.respond(metadata.0, metadata.1, Kind::Metadata, profile)
+            .await;
+    }
+
+    async fn respond(
+        &self,
+        mut ws: tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+        message: Value,
+        kind: Kind,
+        event: Option<&Event>,
+    ) {
         assert_eq!(message[0], "REQ");
         assert_eq!(message[2]["authors"], json!([self.account.hex()]));
         assert_eq!(message[2]["kinds"], json!([kind]));

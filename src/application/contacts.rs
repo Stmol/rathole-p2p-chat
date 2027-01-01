@@ -17,7 +17,10 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use nostr::types::Timestamp;
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
 
 #[cfg(test)]
 mod tests;
@@ -28,6 +31,7 @@ pub struct ContactBook {
     pub(super) publications: tokio::sync::watch::Sender<()>,
     pub(super) submissions: BTreeMap<(Kind, Relay), tokio::sync::watch::Sender<()>>,
     pub(super) lookup: tokio::sync::watch::Sender<()>,
+    pub(super) unsafe_profiles: HashMap<AccountId, Timestamp>,
     snapshot: Option<Snapshot>,
 }
 
@@ -65,6 +69,7 @@ impl ContactBook {
             publications: tokio::sync::watch::Sender::new(()),
             submissions: BTreeMap::new(),
             lookup: tokio::sync::watch::Sender::new(()),
+            unsafe_profiles: HashMap::new(),
             snapshot: Some(snapshot),
         }
     }
@@ -208,6 +213,6 @@ impl ConversionReview<'_> {
 
     fn confirm_at(self, now: impl Fn() -> Timestamp) -> Result<()> {
         self.book
-            .offline(|db, _| db.convert(self.review, None, now))
+            .offline(|db, _| db.convert(self.review, None, None, now))
     }
 }

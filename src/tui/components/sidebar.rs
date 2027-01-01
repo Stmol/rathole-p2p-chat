@@ -19,7 +19,7 @@ use crate::tui::{
     action::SidebarTab,
     components::props::SidebarProps,
     config::SidebarConfig,
-    model::{TransportMode, fit_label},
+    model::TransportMode,
     theme::{UiTheme, panel_block_with_theme},
 };
 
@@ -118,6 +118,7 @@ fn render_contacts(
             };
             let hint = contact
                 .account_id
+                .filter(|_| !contact.shows_key_suffix())
                 .map(|account| {
                     let npub = account.npub();
                     let prefix: String = npub
@@ -130,10 +131,7 @@ fn render_contacts(
                 })
                 .unwrap_or_default();
             let available = columns.saturating_sub(marker.width() + unread.len() + hint.len());
-            let mut label = contact.compact_label();
-            while Span::raw(label.as_str()).width() > available {
-                label = fit_label(contact.label(), label.chars().count() - 1);
-            }
+            let mut label = contact.fitted_label(available);
             label.push_str(&unread);
             ListItem::new(Line::from(vec![
                 marker,
@@ -482,7 +480,7 @@ mod tests {
                 config.layout.sidebar_width,
                 12,
             );
-            let peer = fit_label(contacts[0].label(), peer_width);
+            let peer = contacts[0].fitted_label(peer_width);
             assert!(text.contains(&format!("{peer} (1) @uy8jwk")), "{text}");
         }
     }

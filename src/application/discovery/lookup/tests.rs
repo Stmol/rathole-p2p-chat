@@ -41,6 +41,34 @@ fn configure(book: &mut ContactBook, listeners: &[&TcpListener]) {
 
 struct RequestSocket(WebSocketStream<TcpStream>, Value);
 impl RequestSocket {
+    async fn pair(
+        listener: &TcpListener,
+        roster: &Event,
+        complete: bool,
+        profile: Option<(&Event, bool)>,
+    ) {
+        let (one, two) = tokio::join!(Self::accept(listener), Self::accept(listener));
+        let (devices, metadata) = if one.1[2]["kinds"][0] == json!(KIND) {
+            (one, two)
+        } else {
+            (two, one)
+        };
+        devices.answer(roster, complete).await;
+        if let Some((profile, complete)) = profile {
+            metadata.answer(profile, complete).await;
+        } else {
+            metadata.empty(Kind::Metadata).await;
+        }
+    }
+
+    async fn empty(mut self, kind: Kind) {
+        assert_eq!(self.1[2]["kinds"][0], json!(kind));
+        self.0
+            .send(Message::text(json!(["EOSE", self.1[1]]).to_string()))
+            .await
+            .unwrap();
+    }
+
     async fn accept(listener: &TcpListener) -> Self {
         let mut ws = accept_async(listener.accept().await.unwrap().0)
             .await
@@ -91,9 +119,10 @@ async fn incomplete_withdrawal_survives_restart_and_invalidates_replay() {
     .unwrap();
     let search = book.preview_search(&account.npub()).unwrap();
     let pair = async {
-        let (one, two) = tokio::join!(RequestSocket::accept(&a), RequestSocket::accept(&b));
-        one.answer(initial.event(), true).await;
-        two.answer(withdrawn.event(), false).await;
+        tokio::join!(
+            RequestSocket::pair(&a, initial.event(), true, None),
+            RequestSocket::pair(&b, withdrawn.event(), false, None)
+        );
     };
     let (result, ()) =
         tokio::time::timeout(DEADLINE, async { tokio::join!(search.run(None), pair) })
@@ -101,7 +130,7 @@ async fn incomplete_withdrawal_survives_restart_and_invalidates_replay() {
             .unwrap();
     let report = result.unwrap().apply(&mut book).unwrap();
     assert!(matches!(report.outcome, Outcome::Search(Err(_))));
-    assert_eq!(report.sources.len(), 2);
+    assert_eq!(report.sources.len(), 4);
     drop(book);
     let mut book = open(&directory);
     configure(&mut book, &[&a]);
@@ -113,12 +142,10 @@ async fn incomplete_withdrawal_survives_restart_and_invalidates_replay() {
     );
     for (event, accepted) in [(&initial, false), (&withdrawn, true)] {
         let search = book.preview_search(&account.npub()).unwrap();
-        let (result, ()) = tokio::join!(search.run(None), async {
-            RequestSocket::accept(&a)
-                .await
-                .answer(event.event(), true)
-                .await
-        });
+        let (result, ()) = tokio::join!(
+            search.run(None),
+            RequestSocket::pair(&a, event.event(), true, None)
+        );
         let report = result.unwrap().apply(&mut book).unwrap();
         assert_eq!(matches!(report.outcome, Outcome::Search(Ok(_))), accepted);
         assert_eq!(book.current().unwrap().grants().count(), 0);
@@ -161,10 +188,14 @@ async fn requests_are_cancellable_and_unapproved_hints_and_secrets_never_leave_t
     assert_eq!(search.pinned_account(), Some(key));
     assert_eq!(search.hints().len(), 1);
     let client = tokio::spawn(search.run(None));
-    let mut socket = RequestSocket::accept(&listener).await;
+    let (mut socket, mut second) = tokio::join!(
+        RequestSocket::accept(&listener),
+        RequestSocket::accept(&listener)
+    );
     book.cancel_lookup();
     assert!(client.await.unwrap().is_err());
     assert!(!matches!(socket.0.next().await, Some(Ok(_))));
+    assert!(!matches!(second.0.next().await, Some(Ok(_))));
     let search = book.preview_search(&key.npub()).unwrap();
     let client = tokio::spawn(search.run(None));
     let _socket = RequestSocket::accept(&listener).await;
@@ -194,20 +225,7 @@ async fn address_refresh_never_follows_a_reassigned_key_or_changes_grants() {
     let profile = EventBuilder::new(Kind::Metadata, json!({"nip05":name}).to_string())
         .finalize(&keys)
         .unwrap();
-    let serve = || async {
-        let (a, b) = tokio::join!(
-            RequestSocket::accept(&listener),
-            RequestSocket::accept(&listener)
-        );
-        for socket in [a, b] {
-            let event = if socket.1[2]["kinds"][0] == json!(KIND) {
-                roster.event()
-            } else {
-                &profile
-            };
-            socket.answer(event, true).await;
-        }
-    };
+    let serve = || RequestSocket::pair(&listener, roster.event(), true, Some((&profile, true)));
     for stale in [true, false] {
         let search = book.preview_search(name).unwrap();
         let (result, ()) = tokio::join!(
@@ -294,12 +312,10 @@ async fn removal_cancels_pending_refresh_and_blocks_a_resigned_replay() {
     assert_ne!(resigned.sig, roster.event().sig);
     resigned.verify().unwrap();
     let search = book.preview_search(&key.npub()).unwrap();
-    let (result, ()) = tokio::join!(search.run(None), async {
-        RequestSocket::accept(&listener)
-            .await
-            .answer(&resigned, true)
-            .await
-    });
+    let (result, ()) = tokio::join!(
+        search.run(None),
+        RequestSocket::pair(&listener, &resigned, true, None)
+    );
     let Outcome::Search(Err(error)) = result.unwrap().apply(&mut book).unwrap().outcome else {
         panic!("resigned replay offered for review")
     };
@@ -333,6 +349,15 @@ async fn capacity_check_counts_names_and_final_hint_selection_before_io() {
         _=listener.accept()=>panic!("insufficient evidence capacity reached relay"),
         result=search.run(None)=>assert!(result.err().unwrap().to_string().contains("evidence rows")),
     }
+    let mut search = book.preview_search(&encoded).unwrap();
+    search.remaining = discovery::MAX_MESSAGES;
+    let (result, ()) = tokio::join!(search.run(None), async {
+        RequestSocket::accept(&listener).await.empty(KIND).await;
+    });
+    let report = result.unwrap().apply(&mut book).unwrap();
+    assert_eq!(report.sources.len(), 1);
+    assert!(report.profile_warning.unwrap().contains("skipped"));
 }
 
 mod approval;
+mod names;

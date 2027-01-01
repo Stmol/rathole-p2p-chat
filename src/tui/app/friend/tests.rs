@@ -52,6 +52,7 @@ fn preview(action: ApprovalAction, name: Option<&str>) -> ApprovalPreview {
     ApprovalPreview {
         action,
         name: name.map(String::from),
+        public_name: None,
         account: account_id(),
         revision: 3,
         expires_at: 2_000_000_000,
@@ -189,12 +190,17 @@ fn independent_name_check_is_explicit_and_never_reused_after_expiry() {
             FriendUpdate::Destinations(id, destinations(Some(name))),
         );
         assert!(frame(&mut app, 40, 12).contains("HTTPS · amy@example.org"));
+        let destinations = frame(&mut app, 120, 26);
+        assert!(destinations.contains("public name and devices"));
+        assert!(destinations.contains("without device approval"));
         keys(&mut app, &[PageDown, Enter]);
         assert_eq!(intent(&mut app), FriendIntent::Search(id, vec![]));
-        apply(
-            &mut app,
-            FriendUpdate::Review(id, preview(ApprovalAction::Add, Some(name)), vec![]),
-        );
+        let mut review = preview(ApprovalAction::Add, Some(name));
+        review.public_name = Some(Alias::new("other@example.org".into()).unwrap());
+        apply(&mut app, FriendUpdate::Review(id, review, vec![]));
+        let review = frame(&mut app, 40, 12);
+        assert!(review.contains("NIP-05 · Verified · amy@example.org"));
+        assert!(review.contains("Public name · \"other@example.org\""));
         keys(&mut app, &[Char('v'), PageDown, PageDown, Enter, Char('y')]);
         assert!(app.take_effect().is_none());
         assert!(frame(&mut app, 40, 12).contains("v I compared"));
@@ -237,7 +243,7 @@ fn approved(alias: Option<&str>, address: Option<Address>) -> ContactView {
         row.devices,
         false,
     )
-    .with_address(address)
+    .with_profile(None, address)
 }
 
 #[test]
@@ -339,16 +345,99 @@ fn inactive_account_can_be_restored_but_a_missing_live_grant_blocks_review() {
 }
 
 #[test]
+fn matching_names_keep_distinct_keys_across_reorder_and_rename() {
+    use crate::domain::identity::AccountId;
+    let other = AccountId::from_public_key(
+        nostr::key::PublicKey::from_hex(
+            "3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d",
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let public = Alias::new("同名の友達との会話".into()).unwrap();
+    let mut first = approved(None, None).with_profile(Some(public.clone()), None);
+    first.approval_required = true;
+    let row = crate::tui::tests::verified_contact(3);
+    let second = ContactView::new(row.id(), Some(public), Some(other), row.devices, false);
+    let mut app = TuiApp::demo();
+    app.apply_command(UiCommand::ContactsReplaced(vec![
+        first.clone(),
+        second.clone(),
+    ]));
+    let list = frame(&mut app, 40, 12);
+    for key in [account_id(), other] {
+        let npub = key.npub();
+        assert!(
+            list.contains(&format!("·{}", &npub[AccountId::NPUB_LEN - 6..])),
+            "{list}"
+        );
+    }
+    let imitation = app.data.contacts[0].compact_label();
+    let third_key = AccountId::from_public_key(
+        nostr::key::PublicKey::from_hex(
+            "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let row = crate::tui::tests::verified_contact(4);
+    let third = ContactView::new(row.id(), None, Some(third_key), row.devices, false)
+        .with_profile(Some(Alias::new(imitation.clone()).unwrap()), None);
+    app.apply_command(UiCommand::ContactsReplaced(vec![
+        first.clone(),
+        second.clone(),
+        third,
+    ]));
+    let rendered = frame(&mut app, 40, 12);
+    let third_suffix = &third_key.npub()[AccountId::NPUB_LEN - 6..];
+    assert!(rendered.contains(&format!("·{third_suffix}")), "{rendered}");
+    assert_ne!(app.data.contacts[2].compact_label(), imitation);
+    keys(&mut app, &[Tab, Char('i'), Char('Z'), Esc]);
+    app.apply_command(UiCommand::IncomingMessage {
+        contact_id: first.id(),
+        message_id: crate::protocol::MessageId::new([2; 16]),
+        sent_at_unix_ms: 0,
+        body: "same conversation".into(),
+    });
+    app.apply_command(UiCommand::ContactsReplaced(vec![
+        second.clone(),
+        first.clone(),
+    ]));
+    let chat = frame(&mut app, 40, 12);
+    assert!(
+        chat.contains("Approval needed") && chat.contains("·08laer"),
+        "{chat}"
+    );
+    let renamed = first.with_profile(Some(Alias::new("Amy".into()).unwrap()), None);
+    app.apply_command(UiCommand::ContactsReplaced(vec![second, renamed]));
+    assert!(frame(&mut app, 40, 12).contains("Approval needed · Amy "));
+    assert_eq!(app.chat_props().draft, "Z");
+    assert_eq!(app.chat_props().messages[0].body, "same conversation");
+}
+
+#[test]
 fn alias_and_address_status_do_not_change_unread_or_copy_target() {
     let name = "amy@example.org";
     let mut app = TuiApp::demo();
     let verified = Some(Address::Verified(name.into()));
-    let row = approved(Some("Amy"), verified.clone());
+    let public = Some(Alias::new("Bob".into()).unwrap());
+    let row = approved(Some("Amy"), None).with_profile(public.clone(), verified.clone());
     let contact_id = row.id();
     app.apply_command(UiCommand::ContactsReplaced(vec![contact(3), row]));
-    app.data.contacts[1].unread_count = 3;
     assert_eq!(app.data.contacts[1].label(), "Amy");
+    keys(&mut app, &[Down, Char('d')]);
+    let text = frame(&mut app, 120, 24);
+    assert!(text.contains("#2 · Amy"));
+    assert!(text.contains("Public name · \"Bob\""));
+    assert!(text.contains("NIP-05 · Verified · amy@example.org"));
+    assert!(text.contains("Refresh name and devices"));
+    keys(&mut app, &[Esc, Up]);
+    app.data.contacts[1].unread_count = 3;
     for (row, expected) in [
+        (
+            approved(None, None).with_profile(public, verified.clone()),
+            "Bob".to_owned(),
+        ),
         (approved(None, verified.clone()), name.to_owned()),
         (
             approved(None, Some(Address::Unavailable(name.into()))),

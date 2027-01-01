@@ -157,7 +157,8 @@ pub struct TuiApp {
 }
 
 impl TuiApp {
-    pub(crate) fn new(data: TuiData, config: UiConfig) -> Self {
+    pub(crate) fn new(mut data: TuiData, config: UiConfig) -> Self {
+        ContactView::distinguish(&mut data.contacts);
         Self {
             should_quit: false,
             focus: Panel::List,
@@ -983,6 +984,7 @@ impl TuiApp {
     }
 
     fn replace_contacts(&mut self, mut contacts: Vec<ContactView>) {
+        ContactView::distinguish(&mut contacts);
         let active = self.active_id();
         // A whole-contact confirmation must not extend to an unseen grant.
         let selection = active.and_then(|id| contacts.iter().position(|row| row.id() == id));

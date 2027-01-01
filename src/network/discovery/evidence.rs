@@ -83,7 +83,7 @@ pub(crate) enum SelectionFailure {
 
 pub(crate) struct Selection {
     pub roster: Result<VerifiedInvitation>,
-    pub profile: Result<Profile>,
+    pub profile: Result<Option<Evidence>>,
     pub barriers: Vec<Evidence>,
     pub sources: Vec<Source>,
 }
@@ -142,15 +142,7 @@ impl Observations {
             sources,
         } = self.merge(history)?;
         retain_profiles(&profiles, &mut barriers);
-        let latest = latest(&profiles).and_then(|winner| {
-            if let Some(event) = winner {
-                ensure!(
-                    complete.contains(&event.0.id),
-                    SelectionFailure::IncompleteProfile
-                );
-            }
-            Ok(winner.cloned())
-        });
+        let latest = confirmed_profile(&profiles, &complete);
         Ok(ProfileSelection {
             latest,
             barriers,
@@ -162,7 +154,6 @@ impl Observations {
         self,
         local: Option<&VerifiedInvitation>,
         barriers: &[Evidence],
-        name: Option<&Identifier>,
         now: Timestamp,
     ) -> Result<Selection> {
         ensure!(
@@ -184,18 +175,7 @@ impl Observations {
             Ok(winner)
         });
         retain_profiles(&profiles, &mut barriers);
-        let profile = match name {
-            None => Ok(Profile::Missing),
-            Some(name) => profile(&profiles, name.as_str(), now).and_then(|result| {
-                if let Some(last) = profiles.last() {
-                    ensure!(
-                        complete.contains(&last.0.id),
-                        SelectionFailure::IncompleteProfile
-                    );
-                }
-                Ok(result)
-            }),
-        };
+        let profile = confirmed_profile(&profiles, &complete);
         Ok(Selection {
             roster,
             profile,
@@ -203,6 +183,20 @@ impl Observations {
             sources,
         })
     }
+}
+
+fn confirmed_profile(
+    profiles: &[Evidence],
+    complete: &HashSet<EventId>,
+) -> Result<Option<Evidence>> {
+    let winner = latest(profiles)?;
+    if let Some(event) = winner {
+        ensure!(
+            complete.contains(&event.0.id),
+            SelectionFailure::IncompleteProfile
+        );
+    }
+    Ok(winner.cloned())
 }
 
 fn retain_profiles(profiles: &[Evidence], barriers: &mut Vec<Evidence>) {

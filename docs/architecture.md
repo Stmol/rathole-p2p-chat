@@ -48,6 +48,21 @@ An application conversion requires separate confirmation of an exact verified ro
 
 Friend search commits authenticated discovery history before offering a decision. Cancellation leaves that history intact. The session owns the one-use decision and its exact snapshot. It pins a public identifier before dispatch. An address requires a separate independent comparison of the full account key. The TUI receives the proposed action and permission differences, never a proof it can substitute at commit.
 
+The same search reads a signed kind 0 profile alongside the device roster.
+The metadata reader validates display labels independently of address
+verification. An active friend's confirmed profile is committed with the
+evidence even when a device update still needs approval. For any other
+friend, approval or conversion stores the eligible profile together with
+the grants. The session projects the public name from that cache and
+preserves a current badge only while the signed evidence permits it.
+
+Secret-bearing metadata cannot be saved as evidence. Safe competing
+events remain in the database. The contact book keeps the rejected
+event's timestamp in memory to block equal or older names and address
+claims during this session. SQLite v5 requires complete signed events,
+so this extra protection ends at restart. Address badges also expire
+when the session ends.
+
 Confirmation checks the current request, search policy, account, signed roster, import window, and the complete reviewed state including grant instances and evidence. A changed snapshot requires a new search. The locked writer saves any reviewed address proof in the same SQLite transaction as the grants. Reconciliation compares the whole snapshot including the binding before publishing permissions. A repeated active roster can gain a reviewed address without replacing any grant. An identical roster cannot restore a local removal.
 
 Each active local contact has one sidebar row, draft, unread count and transcript keyed by ContactId. The application groups the verified active grants and their individual connection diagnostics under that identity. Equal labels do not merge contacts. Inspecting a device changes neither routing nor authority. A confirmed contact removal revokes every grant together, including reconnecting account devices. For an independent device the application rechecks the live connection state and refuses removal while connecting.

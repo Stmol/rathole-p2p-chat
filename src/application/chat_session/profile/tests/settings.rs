@@ -191,7 +191,7 @@ async fn changed_then_restored_policy_cannot_revalidate_pending_work() {
         .await
         .unwrap();
     let (late, ()) = timeout(LIMIT, async {
-        tokio::join!(app.session.friend.next(), server.read(KIND, None))
+        tokio::join!(app.session.friend.next(), server.friend(None, None))
     })
     .await
     .unwrap();

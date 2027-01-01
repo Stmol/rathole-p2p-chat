@@ -282,7 +282,7 @@ async fn stronger_signed_evidence_survives_bad_tails_and_requires_a_complete_suc
             if reverse {
                 observations.subscriptions.reverse();
             }
-            let result = observations.select(None, &[], None, now).unwrap();
+            let result = observations.select(None, &[], now).unwrap();
             assert!(result.roster.is_err());
             assert!(result.sources.iter().any(|s| matches!(
                 s.status,
@@ -297,7 +297,7 @@ async fn stronger_signed_evidence_survives_bad_tails_and_requires_a_complete_suc
                 )
                 .await;
                 assert_eq!(
-                    next.select(None, &result.barriers, None, now)
+                    next.select(None, &result.barriers, now)
                         .unwrap()
                         .roster
                         .is_ok(),
@@ -337,7 +337,7 @@ async fn stronger_signed_evidence_survives_bad_tails_and_requires_a_complete_suc
     ] {
         let result = query_pair(account, first.clone(), vec![reply(&event)], KIND)
             .await
-            .select(None, &[], None, now)
+            .select(None, &[], now)
             .unwrap();
         assert_eq!(result.roster.is_ok(), accepted);
         if accepted {
@@ -356,7 +356,7 @@ async fn stronger_signed_evidence_survives_bad_tails_and_requires_a_complete_suc
         KIND,
     )
     .await
-    .select(Some(&r2), &[], None, now)
+    .select(Some(&r2), &[], now)
     .unwrap();
     assert!(result.roster.is_err());
     let conflict = query_pair(
@@ -366,7 +366,7 @@ async fn stronger_signed_evidence_survives_bad_tails_and_requires_a_complete_suc
         KIND,
     )
     .await
-    .select(None, &[], None, now)
+    .select(None, &[], now)
     .unwrap();
     assert!(conflict.roster.is_err());
     assert_eq!(conflict.barriers.len(), 2);
@@ -403,9 +403,12 @@ async fn a_name_requires_unique_latest_signed_metadata_and_its_own_complete_sour
         )
         .await;
         let result = observations
-            .select(None, &[], Some(&name), Timestamp::from_secs(101))
+            .select(None, &[], Timestamp::from_secs(101))
             .unwrap();
-        assert_eq!(matches!(result.profile, Ok(Profile::Matching(_))), accepted);
+        assert_eq!(
+            matches!(result.profile, Ok(Some(proof)) if proof.check_binding(&name).is_ok()),
+            accepted
+        );
     }
 }
 
